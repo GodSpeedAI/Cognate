@@ -4,6 +4,14 @@ import type { Principal, SemanticRef } from "@godspeedai/cognate-kernel-api";
 import type { Assignment, AssignmentEvent, AssignmentEventName, BudgetBreach, Currency, SpendEntry } from "./assignment.ts";
 import type { StateUpdate } from "./state.ts";
 
+export interface SeaAssignmentRef {
+  /** Exact SEA delegation link; reissued links for an assignment are distinct. */
+  readonly linkId: string;
+  readonly caseId: string;
+  readonly assignmentId: string;
+  readonly episodeRef: string;
+}
+
 // ── Case context (FDE semantic exhaust, WP-15) ─────────────────────────────────
 
 /**
@@ -267,7 +275,7 @@ export interface RuntimeService {
    * passes its session id, and the runtime records it at start — the run cannot change it afterwards, and nothing an
    * agent emits can either.
    */
-  startRun(caller: Caller, request: { readonly agent: string; readonly input: Json; readonly idempotencyKey: string; readonly correlationId?: string; readonly state?: Json; readonly caseContext?: CaseContext; readonly assignment?: Assignment; readonly linkExpiresAt?: string; readonly scopeId?: string }): Promise<RunView>;
+  startRun(caller: Caller, request: { readonly agent: string; readonly input: Json; readonly idempotencyKey: string; readonly correlationId?: string; readonly state?: Json; readonly caseContext?: CaseContext; readonly assignment?: Assignment; readonly linkExpiresAt?: string; readonly scopeId?: string; readonly assignmentLinkId?: string; readonly assignmentRef?: SeaAssignmentRef }): Promise<RunView>;
   getRun(caller: Caller, request: { readonly runId: string }): Promise<RunView>;
   cancelRun(caller: Caller, request: { readonly runId: string; readonly reason: string; readonly idempotencyKey: string }): Promise<RunView>;
   /**
