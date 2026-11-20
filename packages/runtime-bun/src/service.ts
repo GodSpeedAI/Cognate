@@ -1,7 +1,7 @@
 // In-process RuntimeService (ADR-0011): authorization, tenancy, and typed errors over the durable core.
 import { randomUUID } from "node:crypto";
 import type { ContinuationRecord, TransitionOutcome } from "@godspeedai/cognate-continuations";
-import { ConcurrencyError, fingerprint, IdempotencyMismatchError, readProjectionSnapshot, RecordConflictError, type Json, type StoredEvent } from "@godspeedai/cognate-events";
+import { CommitDeadlineError, ConcurrencyError, fingerprint, IdempotencyMismatchError, readProjectionSnapshot, RecordConflictError, type CommitRequest, type Json, type StoredEvent } from "@godspeedai/cognate-events";
 import { applyStateUpdate, AssignmentRefusedError, caseContextIssues, type Caller, spendOf, validateAssignment, type ContinuationView, foldState, type ObservationInput, type ObservationView, RLM_AGENT_ID, type RunView, type RuntimeService, ServiceError, type ServiceErrorCode, StatePatchError } from "@godspeedai/cognate-runtime-api";
 import { acceptLifecycleEvent, settleTerminalRun, finalizeStoppedRun, APPEND_MAX_ATTEMPTS, appendBackoffMs, assignmentMetadata, ASSIGNMENTS, foldAssignment, lifecycleEvent, readLifecycle } from "./assignment.ts";
 import type { Core } from "./core.ts";
@@ -206,9 +206,12 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
           })()
         : [];
       try {
-        // A verified external link must still be live after authorization and immediately before commit.
-        if (request.assignmentLinkId !== undefined && (!request.linkExpiresAt || !Number.isFinite(Date.parse(request.linkExpiresAt)) || Date.parse(request.linkExpiresAt) <= Date.now())) throw new ServiceError("permission_denied", "assignment admission denied");
-        const outcome = await store.commit({
+        const expiresAtMs = request.assignmentLinkId === undefined ? undefined : Date.parse(request.linkExpiresAt ?? "");
+        const commitBefore = store.commitBefore;
+        if (expiresAtMs !== undefined && (!commitBefore || !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now())) {
+          throw new ServiceError("permission_denied", "assignment admission denied");
+        }
+        const decision: CommitRequest = {
           idempotency: {
             scope: runStartScope,
             key: request.idempotencyKey,
@@ -266,7 +269,10 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
             ...lifecycle.flatMap((event, i) => core.outboxFor({ ...event, streamId: runStream(runId), recordedAt: event.occurredAt, streamSequence: i + 2 })),
           ],
           result: { runId },
-        });
+        };
+        const outcome = expiresAtMs === undefined
+          ? await store.commit(decision)
+          : await commitBefore!.call(store, decision, expiresAtMs);
         core.kick();
         return (await readRun(caller, (outcome.result as { runId: string }).runId)).view;
       } catch (error) {
@@ -275,6 +281,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
           if (error.streamId === "$erasures") throw new ServiceError("failed_precondition", "rlm-request-erased: the admitted request was erased while starting");
           throw new ServiceError("failed_precondition", `agent.rlm start lost a compare-and-set: the control stream changed while it was starting (${error.message})`);
         }
+        if (error instanceof CommitDeadlineError) throw new ServiceError("permission_denied", "assignment admission denied");
         if (assignment && error instanceof RecordConflictError) throw new AssignmentRefusedError("ASSIGNMENT_ID_INVALID", `${assignment.assignment_id} was already issued to a run; resume it, or take a new k`);
         throw error;
       }
