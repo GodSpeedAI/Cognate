@@ -150,3 +150,14 @@ test("a hard connection drop mid-transaction rolls back cleanly and the store co
   const all = await store.readAll();
   expect(all.map((e) => [e.position, e.eventType])).toEqual([[1, "w.1"]]);
 });
+
+test("erasure racing erasure of one event: the loser records nothing and does not throw (found by the RLM model on PostgreSQL)", async () => {
+  const { store } = await open();
+  await store.commit({ appends: [{ streamId: "s", expectedVersion: 0, events: [event(1)] }] });
+  const id = (await store.readStream("s"))[0]!.eventId;
+  const outcomes = await Promise.allSettled(Array.from({ length: 6 }, () => store.erasePayload(id, "dsar", "operator")));
+  expect(outcomes.map((o) => o.status)).toEqual(Array(6).fill("fulfilled"));
+  expect((await store.getEvent(id))?.erasure?.reason).toBe("dsar");
+  const tombstones = (await store.readStream("$erasures")).filter((e) => e.eventType === "erasure.recorded");
+  expect(tombstones.length).toBe(1);
+});

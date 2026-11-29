@@ -126,6 +126,7 @@ function testProvider(id: string, mode: ProviderMode, options: ProviderOptions =
         if (mode === "lostFailed") views.set(ctx.runId, view("failed", req.invocationId));
         if (mode === "lostUnknown") views.set(ctx.runId, view("unknown", req.invocationId));
         if (mode === "lostUntied") views.set(ctx.runId, view("completed"));
+        if (mode === "lostRunning") views.set(ctx.runId, view("running", req.invocationId)); // a tied running view: the work may still be live
         throw new Error("provider response lost");
       }
       if (mode === "fail") {
@@ -320,6 +321,16 @@ describe("RLM component (I1)", () => {
       if (view.status === status) return view;
       if ((view.status === "failed" || view.status === "cancelled") && view.status !== status) throw new Error(`run ${runId} ${view.status}: ${view.error ?? ""}`);
       if (Date.now() > deadline) throw new Error(`run ${runId} did not reach ${status} (last ${view.status})`);
+      await Bun.sleep(5);
+    }
+  }
+
+  /** Waits for the durable settlement of a provider cancel (not merely for the provider to have been called). */
+  async function cancelSettled(rt: Runtime, parentRunId: string, outcome: "cancelled" | "failed" | "not-dispatched", ms = 5_000): Promise<void> {
+    const deadline = Date.now() + ms;
+    for (;;) {
+      if ((await rt.store.readStream(rlmControlStream(parentRunId))).some((e) => e.eventType === "rlm.cancel.settled" && (e.metadata as { outcome?: string } | null)?.outcome === outcome)) return;
+      if (Date.now() > deadline) throw new Error(`no ${outcome} cancel settlement for ${parentRunId}`);
       await Bun.sleep(5);
     }
   }
@@ -1397,7 +1408,7 @@ describe("RLM component (I1)", () => {
     const registry = createRlmRegistry();
     registry.register({ provider: { ...testProvider("test-provider", "complete"), invoke: async () => { calls.push("invoke"); return { runId: "x" }; } } as RlmProvider, label: "last-look" });
     const input = { invocationId: INV, providerId: "test-provider", runId: "parent-run", depth: 1, maxDepth: 2, attempt: 1, task: { purpose: "p", acceptance: [], contextRefs: [], contextDigest: DIGEST }, authority: { tools: [], mode: "read-only" }, budget: { currency: "time", limit: "unknown" } } as unknown as Json;
-    const envelope = { tenant: alice.tenant, correlationId: "c", scopeId: "s" };
+    const envelope = { tenant: alice.tenant, correlationId: "c", scopeId: "s", cause: "parent-started" };
     const store = fakeStore({
       "run-child-run": [{ eventType: "run.started", metadata: { rlmProtocol: 2 }, ...envelope }],
       "run-parent-run": [{ eventType: "run.started", metadata: {}, ...envelope }],
@@ -1839,7 +1850,9 @@ describe("RLM component (I1)", () => {
     await inspectUntil(rt, run.runId, INV, "completed");
     const events = await rt.store.readStream(rlmControlStream(run.runId));
     expect(events.length).toBeGreaterThanOrEqual(4);
-    expect(events[0]!.causationId).toBeNull();
+    // the first control event is caused by the parent's own run.started; each later one by the one before it
+    const parentStarted = (await rt.store.readStream(`run-${run.runId}`))[0]!;
+    expect(events[0]!.causationId).toBe(parentStarted.eventId);
     for (let i = 1; i < events.length; i++) expect(events[i]!.causationId).toBe(events[i - 1]!.eventId);
   });
 
@@ -1955,7 +1968,9 @@ describe("RLM component (I1)", () => {
       const ambiguous = await continuation(rt, child.runId, "ambiguous-invocation");
       await rt.service.resolveContinuation(alice, { continuationId: ambiguous.id, action: "resume", input: {}, idempotencyKey: `empty-go-${stops}` });
       await until(rt, child.runId, "failed");
+      await cancelSettled(rt, run.runId, stops ? "cancelled" : "failed"); // the settlement is durable before the parent asks for a successor
       expect(provider.cancels).toBeGreaterThanOrEqual(1); // delivered from state by whichever worker saw the request first
+      expect(JSON.stringify((await rt.store.readStream(`run-${child.runId}`)).map((e) => e.payload))).toContain("provider-view:running"); // reconciliation saw the tied running view
       await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: `probe-${stops}` });
       const refusal = ((await until(rt, run.runId, "completed")).output as unknown as { refusal?: string | null; invocationId?: string });
       if (stops) expect(refusal.refusal ?? null).toBeNull();

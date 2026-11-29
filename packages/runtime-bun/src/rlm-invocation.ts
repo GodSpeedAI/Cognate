@@ -166,12 +166,13 @@ export function evolve(state: ParentState, event: StoredEvent): ParentState {
         if (!lid || state.attempts.has(lid)) continue;
         state.attempts.set(lid, {
           invocationId: lid, attempt: 1, childRunId: str(x.childRunId, ""), taskKey: `legacy:${lid}`, providerId: str(x.providerId, ""), requestFingerprint: "legacy", principalId: "", principalKind: "agent",
-          caseContextFingerprint: "", protocolVersion: 1, depth: 1, budgetLimit: "unknown", admittedAt: event.occurredAt, admissionEventId: event.eventId, legacy: true, phase: "dispatching", aborted: false, legacyReleased: false,
+          caseContextFingerprint: "", protocolVersion: 1, depth: 1, budgetLimit: "unknown", admittedAt: event.occurredAt, admissionEventId: event.eventId, legacy: true, phase: "dispatching", aborted: false, legacyReleased: x.released === true,
         });
       }
-      for (const raw of Array.isArray(m.revoked) ? (m.revoked as unknown[]) : []) {
-        const x = obj(raw);
-        if (typeof x.key === "string") state.revoked.set(x.key, str(x.reason, "revoked under the pre-change protocol"));
+      // Keys are in metadata; the reasons are erasable content, so a fold after erasure still enforces each revocation (generically).
+      const reasons = obj(obj(event.payload).reasons);
+      for (const key of Array.isArray(m.revokedKeys) ? (m.revokedKeys as unknown[]) : []) {
+        if (typeof key === "string") state.revoked.set(key, str(reasons[key], "revoked under the pre-change protocol"));
       }
       break;
     }
@@ -239,13 +240,13 @@ export type Command =
   | { readonly kind: "StartChild"; readonly invocationId: string }
   | { readonly kind: "IntendDispatch"; readonly invocationId: string; readonly requestFingerprint: string; readonly childRunId: string }
   | { readonly kind: "RecordDispatchAborted"; readonly invocationId: string; readonly reason: string }
-  | { readonly kind: "AcceptOutcome"; readonly invocationId: string; readonly status: string; readonly observed: "terminal" | "operator"; readonly viewRef?: string }
+  | { readonly kind: "AcceptOutcome"; readonly invocationId: string; readonly status: string; readonly observed: "terminal" | "operator"; readonly viewRef?: string; /** An operator-observed outcome while the provider is not seen terminal: the stop request commits in the same transition. */ readonly stopProvider?: string }
   | { readonly kind: "RecordOperatorDisposition"; readonly invocationId: string; readonly disposition: string }
   | { readonly kind: "RequestCancel"; readonly invocationId: string; readonly reason: string }
   | { readonly kind: "SettleCancel"; readonly invocationId: string; readonly outcome: CancelOutcome; readonly errorClass?: string }
   | { readonly kind: "CancelParent"; readonly reason: string }
   | { readonly kind: "Revoke"; readonly key: string; readonly reason: string }
-  | { readonly kind: "ImportLegacy"; readonly attempts: readonly { invocationId: string; childRunId: string; providerId: string }[]; readonly revoked: readonly { key: string; reason: string }[]; readonly source: string }
+  | { readonly kind: "ImportLegacy"; readonly attempts: readonly { invocationId: string; childRunId: string; providerId: string; released?: boolean }[]; readonly revoked: readonly { key: string; reason: string }[]; readonly source: string }
   | { readonly kind: "ReleaseLegacy"; readonly invocationId: string };
 
 /** A refusal is a decision, not a failure: the command's precondition is not a state of the aggregate. */
@@ -331,7 +332,9 @@ export function decide(state: ParentState, command: Command): Decision | Refusal
       const a = need(command.invocationId);
       if (a instanceof Refusal) return a;
       if (a.accepted) return { events: [], attempt: a };
-      return { events: [planned(RLM_EVENTS.outcomeAccepted, { invocationId: a.invocationId, attempt: a.attempt, status: command.status, observed: command.observed }, command.viewRef ? { viewRef: command.viewRef } : {})], attempt: a };
+      const accepted = planned(RLM_EVENTS.outcomeAccepted, { invocationId: a.invocationId, attempt: a.attempt, status: command.status, observed: command.observed }, command.viewRef ? { viewRef: command.viewRef } : {});
+      const stop = command.stopProvider && !a.cancel && !a.legacy ? [planned(RLM_EVENTS.cancelRequested, { invocationId: a.invocationId, attempt: a.attempt }, { reason: command.stopProvider })] : [];
+      return { events: [accepted, ...stop], attempt: a };
     }
     case "RecordOperatorDisposition": {
       const a = need(command.invocationId);
@@ -366,7 +369,8 @@ export function decide(state: ParentState, command: Command): Decision | Refusal
       return { events: [planned(RLM_EVENTS.revoked, { key: command.key }, { reason: command.reason })] };
     case "ImportLegacy": {
       if (state.legacyImported) return { events: [] };
-      return { events: [planned(RLM_EVENTS.legacyImported, { source: command.source, attempts: command.attempts as unknown as Json, revoked: command.revoked as unknown as Json })] };
+      // Ids and keys are routing facts (metadata); the free-text revocation reasons are content (erasable payload).
+      return { events: [planned(RLM_EVENTS.legacyImported, { source: command.source, attempts: command.attempts as unknown as Json, revokedKeys: command.revoked.map((r) => r.key) }, { reasons: Object.fromEntries(command.revoked.map((r) => [r.key, r.reason])) })] };
     }
     case "ReleaseLegacy": {
       const a = need(command.invocationId);
@@ -381,16 +385,16 @@ export function decide(state: ParentState, command: Command): Decision | Refusal
 // ── the only writer ─────────────────────────────────────────────────────────────────────────────────────────
 
 /** The tenant, correlation and scope every control event of a parent carries, taken from the parent's own `run.started`. */
-export async function controlEnvelope(store: DurableStore, parentRunId: string): Promise<{ tenant: string; correlationId: string; scopeId: string }> {
+export async function controlEnvelope(store: DurableStore, parentRunId: string): Promise<{ tenant: string; correlationId: string; scopeId: string; cause: string }> {
   const first = (await store.readStream(runStream(parentRunId)))[0];
   if (!first) throw new Error(`run ${parentRunId} does not exist`);
-  return { tenant: first.tenant, correlationId: first.correlationId, scopeId: first.scopeId };
+  return { tenant: first.tenant, correlationId: first.correlationId, scopeId: first.scopeId, cause: first.eventId };
 }
 
-/** Control events of one commit, each caused by the one before it (the first by the stream's last event). */
-export function buildControlEvents(envelope: { tenant: string; correlationId: string; scopeId: string }, parentRunId: string, events: readonly Planned[], lastEventId: string | null): NewEvent[] {
+/** Control events of one commit, each caused by the one before it (the first by the stream's last event, or by the parent's `run.started` on an empty stream). */
+export function buildControlEvents(envelope: { tenant: string; correlationId: string; scopeId: string; cause: string }, parentRunId: string, events: readonly Planned[], lastEventId: string | null): NewEvent[] {
   const out: NewEvent[] = [];
-  let cause = lastEventId;
+  let cause: string | null = lastEventId ?? envelope.cause;
   for (const input of events) {
     const eventId = crypto.randomUUID();
     out.push({

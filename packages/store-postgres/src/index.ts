@@ -831,6 +831,11 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
         const originals = await tx`${eventSelect} WHERE e.event_id = ${eventId}`;
         if (originals.length === 0) throw new NotFoundError(`event ${eventId} not found`);
         const original = originals[0]!;
+        // Erasure is idempotent: two propagators racing on one event (a caller and a runtime resuming a pending erasure job) both
+        // read it as not yet erased. The row lock makes the loser see the winner's erasure; it records nothing (the events table
+        // refuses a second erasure of a row, spec §9.2).
+        const lock = await tx`SELECT erasure_reason FROM ${t.events} WHERE event_id = ${eventId} FOR UPDATE`;
+        if (lock[0]!.erasure_reason !== null) return null;
         const erasedAt = new Date().toISOString();
         await tx`DELETE FROM ${t.payloads} WHERE event_id = ${eventId}`;
         await tx`UPDATE ${t.events} SET erasure_reason = ${reason}, erasure_at = ${erasedAt} WHERE event_id = ${eventId}`;
@@ -878,6 +883,7 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
       // PostgreSQL MVCC keeps the deleted payload's bytes in dead tuples and WAL until vacuuming; every
       // read path returns the erased state, but physical scrubbing is an operator action
       // (`VACUUM <schema>.payloads`) — see README (spec §32 note).
+      if (tombstone === null) return;
       if (cursorReady) cursor = Math.max(cursor, tombstone.position);
       for (const listener of listeners) listener([tombstone]);
     },

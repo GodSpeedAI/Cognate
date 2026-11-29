@@ -298,6 +298,8 @@ export interface RlmEffectDeps {
   readonly service: () => RuntimeService;
   readonly store: () => DurableStore;
   readonly startChild: () => ((parentRunId: string, invocationId: string) => Promise<unknown>) | undefined;
+  /** False once the owning runtime is shutting down: a closed worker delivers no further effect. */
+  readonly alive?: () => boolean;
 }
 
 export function createEffectRunner(deps: RlmEffectDeps) {
@@ -307,11 +309,13 @@ export function createEffectRunner(deps: RlmEffectDeps) {
       const errors = new Map<string, unknown>();
       const tried = new Set<string>();
       for (let round = 0; round < 12; round++) {
+        if (deps.alive && !deps.alive()) break;
         const store = deps.store();
         const state = await readParent(store, parentRunId);
         let acted = false;
         for (const a of state.attempts.values()) {
           if (a.legacy) continue;
+          if (deps.alive && !deps.alive()) break;
           // start the child: only after `admitted` committed and nothing withdrew it (re-checked on THIS fold)
           if (a.phase === "admitted" && !a.cancel && !withdrawnReason(state, a.invocationId) && !tried.has(`start:${a.invocationId}`)) {
             tried.add(`start:${a.invocationId}`);
@@ -331,7 +335,8 @@ export function createEffectRunner(deps: RlmEffectDeps) {
             tried.add(`cancel:${a.invocationId}`);
             acted = true;
             const dispatched = a.phase === "dispatching" && !a.aborted;
-            if (a.phase !== "admitted") {
+            if (a.phase !== "admitted" && !a.accepted) {
+              // (an accepted outcome means the child is completing from it: only the provider still needs stopping)
               try {
                 const caller = { actor: { id: a.principalId, kind: a.principalKind as "user" | "agent" | "system" }, tenant: (await store.readStream(runStream(parentRunId)))[0]!.tenant };
                 await deps.service().cancelRun(caller, { runId: a.childRunId, reason: a.cancel.reason, idempotencyKey: `rlm.cancel.child:${fingerprint([parentRunId, a.childRunId] as unknown as Json)}` });
@@ -367,31 +372,35 @@ export type RlmEffectRunner = ReturnType<typeof createEffectRunner>;
 
 // ── pre-change (v1) state: evidence to be imported and inspected, never driven ───────────────────────────────
 
-async function legacyFacts(service: RuntimeService, caller: Caller, parentRunId: string): Promise<{ attempts: { invocationId: string; childRunId: string; providerId: string }[]; revoked: { key: string; reason: string }[] }> {
+/** Is `childRunId` really this parent's pre-change child for `invocationId` (from its own history), and is it finished? */
+async function verifyLegacyChild(service: RuntimeService, caller: Caller, parentRunId: string, invocationId: string, childRunId: string): Promise<{ verified: boolean; finished: boolean }> {
+  try {
+    const events = [];
+    for await (const event of service.events(caller, { runId: childRunId })) events.push(event);
+    const first = events[0];
+    const input = first && isObject(first.payload) && isObject(first.payload.input) ? first.payload.input : {};
+    const verified = !!first && (first.metadata as { agent?: string } | null)?.agent === RLM_AGENT_ID && (first.metadata as { rlmProtocol?: unknown } | null)?.rlmProtocol === undefined && input.invocationId === invocationId && input.runId === parentRunId;
+    const run = foldRun(childRunId, events);
+    return { verified, finished: verified && !!run && (run.status === "completed" || run.status === "failed" || run.status === "cancelled") };
+  } catch {
+    return { verified: false, finished: false };
+  }
+}
+
+async function legacyFacts(service: RuntimeService, caller: Caller, parentRunId: string): Promise<{ attempts: { invocationId: string; childRunId: string; providerId: string; released?: boolean }[]; revoked: { key: string; reason: string }[] }> {
   const state = await foldRunState(service, caller, parentRunId);
   const root = isObject(state) && isObject(state.rlm) ? state.rlm : {};
-  const attempts: { invocationId: string; childRunId: string; providerId: string }[] = [];
+  const attempts: { invocationId: string; childRunId: string; providerId: string; released?: boolean }[] = [];
   if (isObject(root.invocations)) {
     for (const [key, raw] of Object.entries(root.invocations)) {
       const b = readInvocationBinding({ rlm: { invocations: { [key]: raw } } } as unknown as Json, key);
       if (!b) continue;
       // Verified from the child's own durable history: a modern or foreign run is not a pre-change child. A verified, terminal child
-      // is finished; anything else (running, unverifiable, pending, planted) is an unresolved attempt that blocks.
-      let finished = false;
-      if (b.runId) {
-        try {
-          const events = [];
-          for await (const event of service.events(caller, { runId: b.runId })) events.push(event);
-          const first = events[0];
-          const input = first && isObject(first.payload) && isObject(first.payload.input) ? first.payload.input : {};
-          const verified = first && (first.metadata as { agent?: string } | null)?.agent === RLM_AGENT_ID && (first.metadata as { rlmProtocol?: unknown } | null)?.rlmProtocol === undefined && input.invocationId === key && input.runId === parentRunId;
-          const run = foldRun(b.runId, events);
-          finished = !!verified && !!run && (run.status === "completed" || run.status === "failed" || run.status === "cancelled");
-        } catch {
-          finished = false;
-        }
-      }
-      if (!finished) attempts.push({ invocationId: key, childRunId: b.runId, providerId: b.providerId });
+      // is finished: it is imported as a RELEASED record (the id stays reserved, nothing blocks a new id for the task); anything
+      // else (running, unverifiable, pending, planted) is an unresolved attempt that blocks.
+      const checked = b.runId ? await verifyLegacyChild(service, caller, parentRunId, key, b.runId) : { verified: false, finished: false };
+      const finished = checked.verified && checked.finished;
+      attempts.push({ invocationId: key, childRunId: b.runId, providerId: b.providerId, ...(finished ? { released: true } : {}) });
     }
   }
   const revoked: { key: string; reason: string }[] = [];
@@ -426,12 +435,14 @@ export function createRlmComponent(options: RlmComponentOptions): Component {
   const contract = (id: string) => ({ id, version: "1.0.0", ...(options.semanticRef ? { semanticRef: options.semanticRef } : {}) });
   const service = () => options.getService();
   const store = () => options.getStore();
-  const effects = createEffectRunner({ registry: options.registry, service, store, startChild: () => { try { return options.getStartChild(); } catch { return undefined; } } });
+  let closed = false;
+  const effects = createEffectRunner({ registry: options.registry, service, store, alive: () => !closed, startChild: () => { try { return options.getStartChild(); } catch { return undefined; } } });
   // Every worker delivers effects from state: a committed control event schedules a reconcile of its parent, and a restarted worker
   // reconciles every parent that has an unfinished transition.
   let listening = false;
+  let unsubscribe: (() => void) | undefined;
   const listen = (): void => {
-    if (listening) return;
+    if (listening || closed) return;
     let db: DurableStore;
     try {
       db = store();
@@ -439,12 +450,13 @@ export function createRlmComponent(options: RlmComponentOptions): Component {
       return;
     }
     listening = true;
-    db.onCommitted((events) => {
+    unsubscribe = db.onCommitted((events) => {
+      if (closed) return;
       for (const e of events) {
         if (!e.streamId?.startsWith("rlm-control/")) continue;
         if (e.eventType === "rlm.admitted" || e.eventType === "rlm.cancel.requested" || e.eventType === "rlm.parent.cancelled" || e.eventType === "rlm.cancel.settled") {
           const parent = e.streamId.slice("rlm-control/".length);
-          setTimeout(() => void effects.reconcile(parent).catch(() => undefined), 0);
+          setTimeout(() => { if (!closed) void effects.reconcile(parent).catch(() => undefined); }, 0);
         }
       }
     });
@@ -459,18 +471,25 @@ export function createRlmComponent(options: RlmComponentOptions): Component {
           if (e.streamId?.startsWith("rlm-control/")) parents.add(e.streamId.slice("rlm-control/".length));
         }
       }
-      for (const parent of parents) await effects.reconcile(parent).catch(() => undefined);
+      for (const parent of parents) if (!closed) await effects.reconcile(parent).catch(() => undefined);
     })().catch(() => undefined);
   };
-  const ready = setInterval(() => {
-    try {
-      listen();
-    } catch {
-      clearInterval(ready); // the store is gone (closed runtime): nothing to listen to
-    }
-    if (listening) clearInterval(ready);
-  }, 5);
-  (ready as unknown as { unref?: () => void }).unref?.();
+  let ready: ReturnType<typeof setInterval> | undefined;
+  // The store is late-bound: poll until it can be listened to (stopped on shutdown, re-armed by a re-activation).
+  const arm = (): void => {
+    if (ready) clearInterval(ready);
+    const timer = setInterval(() => {
+      try {
+        listen();
+      } catch {
+        clearInterval(timer); // the store is gone (closed runtime): nothing to listen to
+      }
+      if (listening || closed) clearInterval(timer);
+    }, 5);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    ready = timer;
+  };
+  arm();
 
   const admissionTable = (): RlmAdmission => {
     const governance = options.admission?.governance ?? "off";
@@ -611,8 +630,9 @@ export function createRlmComponent(options: RlmComponentOptions): Component {
       // attempt is released once the child is seen terminal (or, for an unverifiable entry, by the parent owner's explicit cancel).
       const seen = a.childRunId ? await statusOf(svc, caller, a) : { status: "unknown" as RlmInvocationStatus };
       if (a.childRunId && !isTerminalInvocationStatus(seen.status)) {
-        const first = await svc.getRun(caller, { runId: a.childRunId }).catch(() => undefined);
-        if (first && first.agent === RLM_AGENT_ID) await svc.cancelRun(caller, { runId: a.childRunId, reason, idempotencyKey: `rlm.cancel.legacy:${fingerprint([parentRunId, a.childRunId] as unknown as Json)}` }).catch(() => undefined);
+        // Only a child verified from its own history as THIS parent's pre-change child for THIS invocation is touched; otherwise just the record is released.
+        const owned = await verifyLegacyChild(svc, caller, parentRunId, a.invocationId, a.childRunId);
+        if (owned.verified) await svc.cancelRun(caller, { runId: a.childRunId, reason, idempotencyKey: `rlm.cancel.legacy:${fingerprint([parentRunId, a.childRunId] as unknown as Json)}` }).catch(() => undefined);
       }
       unwrap(await execute(db, parentRunId, { kind: "ReleaseLegacy", invocationId: a.invocationId }));
       return { status: "cancelled", dispatched: false, providerCancel: "not-dispatched" } as unknown as Json;
@@ -632,6 +652,17 @@ export function createRlmComponent(options: RlmComponentOptions): Component {
     id: "rlm",
     provides: [contract(RLM_CAPABILITIES.providers), contract(RLM_CAPABILITIES.invoke), contract(RLM_CAPABILITIES.inspect), contract(RLM_CAPABILITIES.cancel)],
     activate(fiber) {
+      // Shutdown stops this worker: no more commits are heard and no scheduled or in-flight reconcile delivers an effect, so a runtime
+      // that takes over the same store is the only one acting on it.
+      closed = false;
+      listening = false;
+      arm();
+      fiber.effects.register(() => {
+        closed = true;
+        if (ready) clearInterval(ready);
+        unsubscribe?.();
+        unsubscribe = undefined;
+      }, "rlm-worker");
       fiber.provide<unknown, Json>(contract(RLM_CAPABILITIES.providers), async () => (await providers()) as unknown as Json);
       fiber.provide<unknown, Json>(contract(RLM_CAPABILITIES.invoke), invoke);
       fiber.provide<unknown, Json>(contract(RLM_CAPABILITIES.inspect), inspect);
@@ -686,8 +717,6 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
     version: "1.0.0",
     async run(input, ctx): Promise<Json> {
       const child = input as unknown as RlmChildInput;
-      const entry = options.registry.get(child.providerId);
-      if (!entry) throw new RlmRefusedError("rlm-provider-unknown", `provider ${child.providerId} is not registered`);
       const attempt = child.attempt ?? 1;
       const request: RlmInvokeRequest = {
         invocationId: child.invocationId, providerId: child.providerId, runId: child.runId, depth: child.depth, maxDepth: child.maxDepth, attempt, task: child.task, authority: child.authority, budget: child.budget,
@@ -711,9 +740,12 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
           return { runId: ctx.runId, status: held.accepted.status, ...(held.disposition ? { reconciled: true } : {}) } as unknown as Json;
         }
       }
+      // An unresolved child needs its provider; a child whose outcome is already accepted (replayed above) does not.
+      const entry = options.registry.get(child.providerId);
+      if (!entry) throw new RlmRefusedError("rlm-provider-unknown", `provider ${child.providerId} is not registered`);
       const record = (o: Parameters<typeof outcomeRecord>[0]): Promise<Json> => ctx.step("rlm.outcome", async () => toJson({ rlmOutcome: outcomeRecord(o) }));
-      const accept = async (status: RlmInvocationStatus, observed: "terminal" | "operator", viewStep?: string): Promise<void> => {
-        unwrap(await command({ kind: "AcceptOutcome", invocationId: child.invocationId, status, observed, ...(viewStep ? { viewRef: viewStep } : {}) }));
+      const accept = async (status: RlmInvocationStatus, observed: "terminal" | "operator", viewStep?: string, stopProvider?: string): Promise<void> => {
+        unwrap(await command({ kind: "AcceptOutcome", invocationId: child.invocationId, status, observed, ...(viewStep ? { viewRef: viewStep } : {}), ...(stopProvider ? { stopProvider } : {}) }));
       };
 
       // 1. Intent: only for a history this protocol admitted, with a provider still available at execution time, and only if the
@@ -747,7 +779,8 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
       if (legacy) dispatch = { returned: false, errorClass: "legacy-history" };
       else {
         try {
-          dispatch = (await ctx.step("rlm.dispatch.result", async (): Promise<Json> => {
+          // An erased step result reads back as null: missing evidence (the intent still forbids a second invoke), never a crash.
+          dispatch = ((await ctx.step("rlm.dispatch.result", async (): Promise<Json> => {
             if (!fresh) throw new ReentryWithoutResult();
             // One synchronous fold-read immediately before the call: a cancel, revocation or parent cancellation ordered after the intent
             // is delivered to the provider by the effect runner (a cancel for a run it has not started must stick), so do not start it.
@@ -769,7 +802,7 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
               if (c.kind === "refusal") return toJson({ returned: false, refused: true, refusalCode: c.code });
               return toJson({ returned: false, errorClass: c.errorClass });
             }
-          })) as unknown as DispatchRecord;
+          })) as unknown as DispatchRecord | null) ?? { returned: false, errorClass: "result-erased" };
         } catch (error) {
           if (!(error instanceof ReentryWithoutResult)) throw error;
           dispatch = { returned: false, errorClass: "reentered-without-result" };
@@ -795,12 +828,12 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
         }
       };
       const invokedNow = fresh && dispatch.returned;
-      const recorded = (await ctx.step("rlm.dispatch.view", async () => {
+      const recorded = ((await ctx.step("rlm.dispatch.view", async () => {
         const snap = await askProvider(invokedNow)();
         const view = asView(snap)!;
         const tied = view.invocationId === child.invocationId || (invokedNow && view.invocationId === undefined);
         return toJson({ view: snap, closed: tied && isTerminalInvocationStatus(view.status) });
-      })) as unknown as { view: Json; closed: boolean };
+      })) as unknown as { view: Json; closed: boolean } | null) ?? { view: unverified("view erased"), closed: false };
       const view = asView(recorded.view) ?? asView(unverified("foreign view ignored"))!;
       const threw = dispatch.errorClass ? [`provider-invoke-threw:${dispatch.errorClass}`] : [];
       if (recorded.closed) {
@@ -816,7 +849,7 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
         condition: { kind: "ambiguous_invocation", capability: RLM_CAPABILITIES.invoke, invocationId: child.invocationId, providerId: child.providerId },
         payload: toJson({ invocationId: child.invocationId, providerId: child.providerId, runId: ctx.runId }),
       })) as { readonly failure?: unknown; readonly result?: unknown; readonly override?: unknown } | null;
-      const latestRaw = (await ctx.step("rlm.reconcile.view", async () => toJson({ view: await askProvider(false)() }))) as unknown as { view: Json };
+      const latestRaw = ((await ctx.step("rlm.reconcile.view", async () => toJson({ view: await askProvider(false)() }))) as unknown as { view: Json } | null) ?? { view: unverified("view erased") };
       const latest = asView(latestRaw.view) ?? asView(unverified("foreign view ignored"))!;
       const latestTied = latest.invocationId === child.invocationId;
       const providerTerminal = latestTied && isTerminalInvocationStatus(latest.status);
@@ -845,8 +878,8 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
       await record({ status, notes: finalNotes, ...(viewStep ? { viewStep } : {}), reconciled: true });
       if (providerTerminal) await accept(status, "terminal", viewStep);
       else {
-        await accept(status, "operator", viewStep);
-        await stopProvider("operator disposition while the provider is not seen terminal");
+        // one transition: the accepted outcome AND the request to stop the provider, so a crash between them cannot lose the stop
+        await accept(status, "operator", viewStep, "operator disposition while the provider is not seen terminal");
       }
       return { runId: ctx.runId, status, reconciled: true };
     },

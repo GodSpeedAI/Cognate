@@ -125,9 +125,10 @@ async function restartScenario(name: string, after: InvocationView["status"], ti
     return runtime;
   };
 
-  let runtime = await open();
+  let runtime!: Runtime;
   let closing: Promise<void> | undefined;
   try {
+    runtime = await open();
     const run = await runtime.service.startRun(caller, { agent: "agent.parent", input: {}, idempotencyKey: `${name}-parent` });
     const childOf = async (rt: Runtime) => (await rt.service.listRuns(caller, { correlationId: `rlm:${run.runId}:${INV}` }))[0];
     // The child has recorded its intent and is inside the one provider.invoke.
@@ -141,9 +142,15 @@ async function restartScenario(name: string, after: InvocationView["status"], ti
     await check(runtime, child.runId, counts);
     expect(counts.invokes).toBe(1);
   } finally {
-    await (closing ?? runtime.close());
-    await database.dropSchema();
-    await database.close();
+    try {
+      await (closing ?? runtime?.close());
+    } finally {
+      try {
+        await database.dropSchema();
+      } finally {
+        await database.close();
+      }
+    }
   }
 }
 

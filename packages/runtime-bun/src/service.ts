@@ -214,16 +214,20 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
 
     async cancelRun(caller, request) {
       await authorize(caller, "run.cancel", request.runId);
-      // A generic cancel of an admitted rlm child is the owning invocation's cancel: it is requested on the parent's control stream
-      // (the same compare-and-set that orders dispatch), then the run is cancelled as usual; the provider cancel is delivered from state.
+      // A generic cancel of an admitted rlm child is the owning invocation's cancel. The caller must be able to see the run first (a
+      // run of another tenant is not_found and nothing is written); the request then commits on the owning parent's control stream IN
+      // THE SAME transaction as `run.cancelled` and its idempotency record, so a reused key cannot cancel another child's provider.
+      await readRun(caller, request.runId);
       const first = (await store.readStream(runStream(request.runId)))[0];
-      if (first && (first.metadata as { rlmProtocol?: unknown } | null | undefined)?.rlmProtocol === RLM_PROTOCOL) {
-        const route = /^rlm:([^:]+):(.*)$/.exec(first.correlationId);
-        if (route) {
-          const outcome = await execute(store, route[1]!, (state) => (state.attempts.get(route[2]!)?.childRunId === request.runId ? { kind: "RequestCancel", invocationId: route[2]!, reason: request.reason } : new Refusal("unknown", "not an admitted child")));
-          if (!outcome.ok && outcome.refusal.code !== "unknown") throw new ServiceError("failed_precondition", outcome.refusal.reason);
-        }
-      }
+      const route = first && (first.metadata as { rlmProtocol?: unknown } | null | undefined)?.rlmProtocol === RLM_PROTOCOL ? /^rlm:([^:]+):(.*)$/.exec(first.correlationId) : null;
+      const ownerCancel = async (): Promise<{ streamId: string; expectedVersion: number; events: ReturnType<typeof buildControlEvents> } | undefined> => {
+        if (!route) return undefined;
+        const ps = await readParent(store, route[1]!);
+        if (ps.attempts.get(route[2]!)?.childRunId !== request.runId) return undefined;
+        const d = decide(ps, { kind: "RequestCancel", invocationId: route[2]!, reason: request.reason });
+        if (d instanceof Refusal || d.events.length === 0) return undefined;
+        return { streamId: rlmControlStream(route[1]!), expectedVersion: ps.version, events: buildControlEvents(await controlEnvelope(store, route[1]!), route[1]!, d.events, ps.lastEventId) };
+      };
       // Bounded retries with the same jittered backoff as the assignment controls (DEBT-033); a cancel that cannot commit
       // is refused, never reported as done, and leaves the run (and its executing pass) untouched.
       let committed = false;
@@ -233,6 +237,8 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
         const view = foldRun(request.runId, events)!;
         // Already ended (possibly by the executor or a breach, or after losing a race here): abort the stale pass and report.
         if (isTerminal(view)) {
+          // The run is over, so there is no run.cancelled to commit with; a provider that may still be live is still asked to stop.
+          if (route) await execute(store, route[1]!, (state) => (state.attempts.get(route[2]!)?.childRunId === request.runId ? { kind: "RequestCancel", invocationId: route[2]!, reason: request.reason } : new Refusal("unknown", "not an admitted child"))).catch(() => undefined);
           core.controllers.get(request.runId)?.abort(new Error("run ended"));
           await settleTerminalRun(core, request.runId);
           return view;
@@ -278,7 +284,8 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
         // commit as `run.cancelled`; any worker then delivers the provider cancels from state.
         const rlmState = await readParent(store, request.runId);
         const rlmDecision = decide(rlmState, { kind: "CancelParent", reason: request.reason });
-        const rlmCancel = rlmDecision instanceof Refusal ? [] : buildControlEvents({ tenant: view.tenant, correlationId: view.correlationId, scopeId: events[0]!.scopeId }, request.runId, rlmDecision.events, rlmState.lastEventId);
+        const rlmCancel = rlmDecision instanceof Refusal ? [] : buildControlEvents({ tenant: view.tenant, correlationId: view.correlationId, scopeId: events[0]!.scopeId, cause: events[0]!.eventId }, request.runId, rlmDecision.events, rlmState.lastEventId);
+        const owner = await ownerCancel();
         try {
           await store.commit({
             idempotency: { scope: `${caller.tenant}:${caller.actor.id}:run.cancel`, key: request.idempotencyKey, fingerprint: fingerprint({ runId: request.runId, reason: request.reason }) },
@@ -286,6 +293,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
             // won the race is seen on the next attempt, and a control can never land after this.
             appends: [
               { streamId: rlmControlStream(request.runId), expectedVersion: rlmState.version, events: rlmCancel },
+              ...(owner ? [owner] : []),
               ...(cancelledAssignment ? [{ streamId: assignmentControlStream(request.runId), expectedVersion: control.length, events: [cancelledAssignment] }] : []),
               {
                 streamId: runStream(request.runId),
