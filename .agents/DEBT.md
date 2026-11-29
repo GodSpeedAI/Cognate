@@ -309,13 +309,9 @@ Format: `## DEBT-NNN — title`, then **Status**, **Requirement(s)**, **Observed
 
 ---
 
-## DEBT-035 — Cancelling a parent run does not call `provider.cancel` for a child that already dispatched
+## DEBT-035 — Cancelling a parent run did not cancel its dispatched RLM children's providers
 
-**Status:** Open 2026-11-26, narrowed 2026-11-28 by the delta-5 structural fix — found in review of PR #94 (ticket #113, Cognate half).
-**Requirement(s):** None.
-**Observed (2026-11-28):** `RuntimeService.cancelRun` on a parent now appends `rlm.parent.cancelled` to the parent's RLM control stream in the same commit, so a child that has not recorded its dispatch intent refuses to dispatch. A child whose intent is already committed is not cancelled and its provider is not asked to cancel: nothing reaches `provider.cancel` unless someone calls `rlm.cancel`.
-**Consequence:** A cancelled parent can leave a provider process running and spending.
-**Exit criterion:** Cancelling a parent cancels every non-terminal dispatched child through the `rlm.cancel` path (request, settlement, retry). Proven by flipping `test.failing` to `test` for `cancelling the parent after dispatch reaches provider.cancel for its child` in `packages/runtime-bun/test/rlm.test.ts`.
+**Status:** Resolved 2026-11-28 by the invocation aggregate: `cancelRun` of a parent commits `rlm.parent.cancelled` together with a `rlm.cancel.requested` for every unreleased attempt, and any worker's effect runner delivers `provider.cancel` and records the settlement from state. Proven by `cancelling the parent after dispatch reaches provider.cancel for its child (closes DEBT-035)` in `packages/runtime-bun/test/rlm.test.ts`, the named regression `#9`, and invariant I7 of the model test in `packages/runtime-bun/test/rlm-model.test.ts`.
 
 ---
 
@@ -331,4 +327,5 @@ Format: `## DEBT-NNN — title`, then **Status**, **Requirement(s)**, **Observed
 **Requirement(s):** None.
 **Observed (2026-11-28):** `RlmTask.contextRefs` are opaque strings and nothing in the runtime resolves them, so the runtime cannot recompute the digest of the resolved context the caller declares in `RlmTask.contextDigest` (the contract comment claimed it was re-computed at child start; no such code exists). Attempt exclusion therefore uses a task key the runtime computes itself from purpose, acceptance and context references, and ignores the declared digest.
 **Consequence:** Two invocations that differ only in the content their references resolve to (same references, same text) are treated as the same task; a caller that wants a different task must change the references or the text. A wrong declared digest is stored but never checked.
+**Examples (delta-6 review):** two references that resolve to the same artifact (`ctx/a` and `ctx/a/`) get different task keys and can dispatch concurrently; the same reference resolving to a new version of its artifact gets the same task key and blocks genuinely different work.
 **Exit criterion:** A context-resolver port the host implements, so the runtime computes the digest from the resolved artifacts at admission and at child start and refuses a mismatch; the task key then uses that verified digest.
