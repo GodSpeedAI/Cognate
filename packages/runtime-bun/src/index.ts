@@ -117,6 +117,8 @@ export interface Runtime {
   readonly assignments: AssignmentService;
   readonly kernel: Kernel;
   readonly store: DurableStore;
+  /** Runtime-internal: starts the child of an invocation the RLM aggregate admitted. Not part of the public service; there is no public start of agent.rlm. */
+  readonly startRlmChild: (parentRunId: string, invocationId: string) => Promise<RunView>;
   /** Reconstruct machine-readable causal identity for a correlation id (spec §33, §40.M). */
   inspect(correlationId: string): Promise<CausalChain>;
   /** Clear the cognitive index and rebuild it from authoritative events (spec §3.5). */

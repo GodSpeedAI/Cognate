@@ -584,9 +584,11 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     return true;
   }
 
+  const built = createService(core, new Set((options.projections ?? []).filter((p) => p.public).map((p) => p.projection.name)));
   return {
     assignments: createAssignmentService(core, options.assignmentPacing),
-    service: createService(core, new Set((options.projections ?? []).filter((p) => p.public).map((p) => p.projection.name))),
+    service: built.service,
+    startRlmChild: built.startRlmChild,
     kernel,
     store,
 

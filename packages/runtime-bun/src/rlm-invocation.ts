@@ -1,0 +1,478 @@
+// The RLM invocation aggregate: the one owner of an invocation's lifecycle (PR #94, root-cause fix).
+//
+// An RLM invocation is admitted, its child is started, its dispatch is intended, it is cancelled or revoked, its outcome is
+// observed and accepted, and it is released. Before this module those facts were decided by separate entry points (the service's
+// `startRun` and `cancelRun`, the capability handlers, worker recovery, operator resolution, erasure, the legacy fallback), each
+// with its own partial view; every new entry point and every interleaving of two of them was a new bypass.
+//
+// Now there is one aggregate per parent run, folded ONLY from the parent's `rlm-control/<parentRunId>` stream:
+//
+//   evolve(state, event)            pure: how one committed event changes the state
+//   decide(state, command)          pure and total: events to append, or a Refusal; a command's precondition is a state of the
+//                                   aggregate and nothing else
+//   execute(store, parent, command) the ONLY function that appends: fold, decide, append with a compare-and-set on the stream
+//                                   version, re-fold and decide again on a lost race. Any append, even a parent cancel on an
+//                                   empty stream, advances the version.
+//   commitControl                   the one place a control append is built (the service uses it to commit a transition
+//                                   atomically with the run events it belongs to)
+//
+// Effects (start the child run, call the provider, cancel at the provider) are performed by the effect runner in rlm.ts only AFTER
+// the transition that licenses them has committed, and re-check the folded state immediately before the call. Release of an
+// attempt's exclusion is a pure function of the state (`isReleased`), never an effect. Everything a decision depends on (routing
+// and exclusion facts: ids, task-key hash, provider id, request fingerprint, protocol version, child run id, principal) is
+// non-erasable event METADATA; request and view CONTENT are erasable payloads and never an input to `decide`.
+import { ConcurrencyError, fingerprint, type DurableStore, type Json, type NewEvent, type StoredEvent } from "@godspeedai/cognate-events";
+import { runStream } from "./fold.ts";
+
+/** Carried in `run.started` metadata of every child this protocol admitted. A child without it is a pre-change history. */
+export const RLM_PROTOCOL = 2;
+
+export const rlmControlStream = (parentRunId: string): string => `rlm-control/${parentRunId}`;
+
+export const RLM_EVENTS = {
+  admitted: "rlm.admitted",
+  childStarted: "rlm.child.started",
+  dispatchIntended: "rlm.dispatch.intended",
+  dispatchAborted: "rlm.dispatch.aborted",
+  cancelRequested: "rlm.cancel.requested",
+  cancelSettled: "rlm.cancel.settled",
+  revoked: "rlm.revoked",
+  parentCancelled: "rlm.parent.cancelled",
+  outcomeAccepted: "rlm.outcome.accepted",
+  operatorDisposition: "rlm.operator.disposition",
+  legacyImported: "rlm.legacy.imported",
+  legacyReleased: "rlm.legacy.released",
+} as const;
+
+export type CancelOutcome = "cancelled" | "not-dispatched" | "failed";
+
+/** admitted → started → dispatching → (observed terminal | cancel requested → settled); released is derived. */
+export type Phase = "admitted" | "started" | "dispatching";
+
+export interface Attempt {
+  readonly invocationId: string;
+  readonly attempt: number;
+  readonly childRunId: string;
+  readonly taskKey: string;
+  readonly providerId: string;
+  readonly requestFingerprint: string;
+  readonly principalId: string;
+  readonly principalKind: string;
+  readonly caseContextFingerprint: string;
+  readonly protocolVersion: number;
+  readonly depth: number;
+  readonly budgetLimit: number | "unknown";
+  readonly reservationRef?: string;
+  readonly admittedAt: string;
+  /** The id of the `rlm.admitted` event: its payload is the (erasable) request content. */
+  readonly admissionEventId: string;
+  /** An attempt imported from the pre-change `/rlm` state: never driven, only inspected and released. */
+  readonly legacy: boolean;
+  phase: Phase;
+  aborted: boolean;
+  cancel?: { reason: string; settled?: { outcome: CancelOutcome; errorClass?: string } };
+  /** An outcome was accepted; `observed` says whether the provider was seen terminal (release) or an operator said so (not release). */
+  accepted?: { status: string; observed: "terminal" | "operator" };
+  disposition?: string;
+  legacyReleased: boolean;
+}
+
+export interface ParentState {
+  /** The stream version a decision made on this state commits against. */
+  readonly version: number;
+  readonly lastEventId: string | null;
+  readonly attempts: Map<string, Attempt>;
+  readonly revoked: Map<string, string>;
+  parentCancelled?: string;
+  legacyImported: boolean;
+}
+
+const obj = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {});
+const str = (value: unknown, fallback: string): string => (typeof value === "string" ? value : fallback);
+
+export const emptyState = (): ParentState => ({ version: 0, lastEventId: null, attempts: new Map(), revoked: new Map(), legacyImported: false });
+
+/** How one committed event changes the state. Reads routing facts from metadata; payload content never matters. */
+export function evolve(state: ParentState, event: StoredEvent): ParentState {
+  const m = obj(event.metadata);
+  const p = obj(event.payload);
+  const next: ParentState = { ...state, version: state.version + 1, lastEventId: event.eventId };
+  const id = typeof m.invocationId === "string" ? m.invocationId : typeof p.invocationId === "string" ? p.invocationId : undefined;
+  const a = id !== undefined ? state.attempts.get(id) : undefined;
+  switch (event.eventType) {
+    case RLM_EVENTS.admitted: {
+      if (id === undefined || a) break; // the first admission of an invocationId is the only one
+      state.attempts.set(id, {
+        invocationId: id,
+        attempt: Number(m.attempt ?? 1),
+        childRunId: str(m.childRunId, ""),
+        taskKey: str(m.taskKey, `unrouted:${id}`),
+        providerId: str(m.providerId, ""),
+        requestFingerprint: str(m.requestFingerprint, ""),
+        principalId: str(m.principalId, ""),
+        principalKind: str(m.principalKind, "agent"),
+        caseContextFingerprint: str(m.caseContextFingerprint, ""),
+        protocolVersion: Number(m.protocolVersion ?? RLM_PROTOCOL),
+        depth: Number(m.depth ?? 1),
+        budgetLimit: m.budgetLimit === "unknown" ? "unknown" : Number(m.budgetLimit),
+        ...(typeof m.reservationRef === "string" ? { reservationRef: m.reservationRef } : {}),
+        admittedAt: str(m.admittedAt, event.occurredAt),
+        admissionEventId: event.eventId,
+        legacy: false,
+        phase: "admitted",
+        aborted: false,
+        legacyReleased: false,
+      });
+      break;
+    }
+    case RLM_EVENTS.childStarted:
+      if (a && a.phase === "admitted") a.phase = "started";
+      break;
+    case RLM_EVENTS.dispatchIntended:
+      if (a && (a.phase === "started" || a.phase === "admitted")) a.phase = "dispatching";
+      break;
+    case RLM_EVENTS.dispatchAborted:
+      if (a) a.aborted = true;
+      break;
+    case RLM_EVENTS.cancelRequested:
+      if (a && !a.cancel) a.cancel = { reason: str(p.reason, "rlm.cancel") };
+      break;
+    case RLM_EVENTS.cancelSettled:
+      if (a?.cancel) {
+        const held = a.cancel.settled;
+        const outcome = m.outcome as CancelOutcome;
+        // A confirmed settlement is never replaced by a later failure.
+        if (!(held && held.outcome !== "failed" && outcome === "failed")) a.cancel.settled = { outcome, ...(typeof m.errorClass === "string" ? { errorClass: m.errorClass } : {}) };
+      }
+      break;
+    case RLM_EVENTS.revoked:
+      if (typeof m.key === "string") state.revoked.set(m.key, typeof p.reason === "string" ? p.reason : "revoked");
+      break;
+    case RLM_EVENTS.parentCancelled:
+      next.parentCancelled = state.parentCancelled ?? str(p.reason, "parent cancelled");
+      break;
+    case RLM_EVENTS.outcomeAccepted:
+      if (a && !a.accepted) a.accepted = { status: str(m.status, str(p.status, "completed")), observed: m.observed === "operator" ? "operator" : "terminal" };
+      break;
+    case RLM_EVENTS.operatorDisposition:
+      if (a) a.disposition = str(m.disposition, "recorded");
+      break;
+    case RLM_EVENTS.legacyImported: {
+      next.legacyImported = true;
+      const imported = Array.isArray(m.attempts) ? (m.attempts as unknown[]) : [];
+      for (const raw of imported) {
+        const x = obj(raw);
+        const lid = str(x.invocationId, "");
+        if (!lid || state.attempts.has(lid)) continue;
+        state.attempts.set(lid, {
+          invocationId: lid, attempt: 1, childRunId: str(x.childRunId, ""), taskKey: `legacy:${lid}`, providerId: str(x.providerId, ""), requestFingerprint: "legacy", principalId: "", principalKind: "agent",
+          caseContextFingerprint: "", protocolVersion: 1, depth: 1, budgetLimit: "unknown", admittedAt: event.occurredAt, admissionEventId: event.eventId, legacy: true, phase: "dispatching", aborted: false, legacyReleased: false,
+        });
+      }
+      for (const raw of Array.isArray(m.revoked) ? (m.revoked as unknown[]) : []) {
+        const x = obj(raw);
+        if (typeof x.key === "string") state.revoked.set(x.key, str(x.reason, "revoked under the pre-change protocol"));
+      }
+      break;
+    }
+    case RLM_EVENTS.legacyReleased: {
+      const lid = typeof m.invocationId === "string" ? m.invocationId : undefined;
+      const la = lid !== undefined ? state.attempts.get(lid) : undefined;
+      if (la?.legacy) la.legacyReleased = true;
+      break;
+    }
+  }
+  return next;
+}
+
+export function foldParent(events: readonly StoredEvent[]): ParentState {
+  let state = emptyState();
+  for (const event of events) state = evolve(state, event);
+  return state;
+}
+
+export async function readParent(store: DurableStore, parentRunId: string): Promise<ParentState> {
+  return foldParent(await store.readStream(rlmControlStream(parentRunId)));
+}
+
+/**
+ * Whether an attempt no longer excludes a successor of the same task. Derived from state alone: the provider is seen terminal
+ * (an outcome accepted from an observed terminal view), or its cancellation settled (the provider confirmed, or nothing was
+ * dispatched), or the dispatch was refused before the provider was called, or a pre-change attempt was released. An operator's
+ * disposition, a requested-but-unsettled cancel and a terminal child run are none of these.
+ */
+export function isReleased(a: Attempt): boolean {
+  if (a.legacy) return a.legacyReleased;
+  if (a.aborted) return true;
+  if (a.accepted?.observed === "terminal") return true;
+  const settled = a.cancel?.settled;
+  return settled !== undefined && (settled.outcome === "cancelled" || settled.outcome === "not-dispatched");
+}
+
+export function withdrawnReason(state: ParentState, invocationId: string): string | undefined {
+  if (state.parentCancelled !== undefined) return `parent run was cancelled (${state.parentCancelled})`;
+  const reason = state.revoked.get(invocationId) ?? state.revoked.get("*");
+  return reason === undefined ? undefined : `parent authority was revoked (${reason})`;
+}
+
+// ── commands ────────────────────────────────────────────────────────────────────────────────────────────────
+
+export interface AdmitFacts {
+  readonly invocationId: string;
+  readonly attempt: number;
+  readonly childRunId: string;
+  readonly taskKey: string;
+  readonly providerId: string;
+  readonly requestFingerprint: string;
+  readonly principalId: string;
+  readonly principalKind: string;
+  readonly caseContextFingerprint: string;
+  readonly depth: number;
+  readonly budgetLimit: number | "unknown";
+  readonly reservationRef?: string;
+  /** Request content (erasable): the task text and authority the child starts from. Never read by `decide`. */
+  readonly request: Json;
+}
+
+export type Command =
+  | { readonly kind: "Admit"; readonly facts: AdmitFacts; readonly parentCancelledNow: boolean }
+  | { readonly kind: "StartChild"; readonly invocationId: string }
+  | { readonly kind: "IntendDispatch"; readonly invocationId: string; readonly requestFingerprint: string; readonly childRunId: string }
+  | { readonly kind: "RecordDispatchAborted"; readonly invocationId: string; readonly reason: string }
+  | { readonly kind: "AcceptOutcome"; readonly invocationId: string; readonly status: string; readonly observed: "terminal" | "operator"; readonly viewRef?: string }
+  | { readonly kind: "RecordOperatorDisposition"; readonly invocationId: string; readonly disposition: string }
+  | { readonly kind: "RequestCancel"; readonly invocationId: string; readonly reason: string }
+  | { readonly kind: "SettleCancel"; readonly invocationId: string; readonly outcome: CancelOutcome; readonly errorClass?: string }
+  | { readonly kind: "CancelParent"; readonly reason: string }
+  | { readonly kind: "Revoke"; readonly key: string; readonly reason: string }
+  | { readonly kind: "ImportLegacy"; readonly attempts: readonly { invocationId: string; childRunId: string; providerId: string }[]; readonly revoked: readonly { key: string; reason: string }[]; readonly source: string }
+  | { readonly kind: "ReleaseLegacy"; readonly invocationId: string };
+
+/** A refusal is a decision, not a failure: the command's precondition is not a state of the aggregate. */
+export class Refusal extends Error {
+  override readonly name = "Refusal";
+  constructor(readonly code: "unknown" | "withdrawn" | "ambiguous" | "attempt" | "legacy" | "invalid", readonly reason: string) {
+    super(`${code}: ${reason}`);
+  }
+}
+
+export interface Planned {
+  readonly eventType: string;
+  /** Non-erasable routing and exclusion facts: ids and hashes, never content. */
+  readonly metadata: Record<string, Json>;
+  /** Erasable content, and never an input to a decision. */
+  readonly payload: Record<string, Json>;
+}
+
+const planned = (eventType: string, metadata: Record<string, Json>, payload: Record<string, Json> = {}): Planned => ({ eventType, metadata, payload });
+
+export interface Decision {
+  readonly events: readonly Planned[];
+  /** The attempt the command concerns, when it exists (for idempotent re-delivery). */
+  readonly attempt?: Attempt;
+}
+
+/** Pure and total: events for the command, or a Refusal. */
+export function decide(state: ParentState, command: Command): Decision | Refusal {
+  const need = (invocationId: string): Attempt | Refusal => state.attempts.get(invocationId) ?? new Refusal("unknown", `invocation ${invocationId} is not recorded`);
+  switch (command.kind) {
+    case "Admit": {
+      const f = command.facts;
+      const held = state.attempts.get(f.invocationId);
+      if (held) {
+        if (held.legacy) return new Refusal("legacy", `invocation ${f.invocationId} was recorded before the RLM control stream existed; reconcile it (rlm.cancel), a retry needs a new invocationId`);
+        if (held.attempt !== f.attempt) return new Refusal("ambiguous", `invocation ${f.invocationId} already holds attempt ${held.attempt}; a retry needs a new invocationId, grant and reservationRef`);
+        if (held.requestFingerprint !== f.requestFingerprint) return new Refusal("ambiguous", `invocation ${f.invocationId} was admitted for a different request; a different request needs a new invocationId`);
+        return { events: [], attempt: held };
+      }
+      if (state.parentCancelled !== undefined || command.parentCancelledNow) return new Refusal("withdrawn", "parent run was cancelled; no new dispatch");
+      const withdrawn = withdrawnReason(state, f.invocationId);
+      if (withdrawn) return new Refusal("withdrawn", `${withdrawn}; no new dispatch`);
+      const unreleasedLegacy = [...state.attempts.values()].find((x) => x.legacy && !isReleased(x));
+      if (unreleasedLegacy) return new Refusal("legacy", `the pre-change attempt ${unreleasedLegacy.invocationId} of this parent is not settled; reconcile it (rlm.cancel) before a new admission`);
+      for (const other of state.attempts.values()) if (other.taskKey === f.taskKey && !isReleased(other)) return new Refusal("attempt", `attempt ${other.invocationId} for this task is unresolved; reconcile or cancel it (and settle its provider cancel) before a new attempt`);
+      return {
+        events: [planned(RLM_EVENTS.admitted, {
+          invocationId: f.invocationId, attempt: f.attempt, childRunId: f.childRunId, taskKey: f.taskKey, providerId: f.providerId, requestFingerprint: f.requestFingerprint, principalId: f.principalId, principalKind: f.principalKind,
+          caseContextFingerprint: f.caseContextFingerprint, protocolVersion: RLM_PROTOCOL, depth: f.depth, budgetLimit: f.budgetLimit, admittedAt: new Date().toISOString(), ...(f.reservationRef ? { reservationRef: f.reservationRef } : {}),
+        }, { request: f.request })],
+      };
+    }
+    case "StartChild": {
+      const a = need(command.invocationId);
+      if (a instanceof Refusal) return a;
+      if (a.legacy) return new Refusal("legacy", "a pre-change attempt is never started again");
+      if (a.phase !== "admitted") return { events: [], attempt: a };
+      if (a.cancel) return new Refusal("withdrawn", `invocation ${a.invocationId} was cancelled before it started`);
+      const withdrawn = withdrawnReason(state, a.invocationId);
+      if (withdrawn) return new Refusal("withdrawn", withdrawn);
+      return { events: [planned(RLM_EVENTS.childStarted, { invocationId: a.invocationId, attempt: a.attempt, childRunId: a.childRunId })], attempt: a };
+    }
+    case "IntendDispatch": {
+      const a = need(command.invocationId);
+      if (a instanceof Refusal) return a;
+      if (a.legacy) return new Refusal("legacy", "a pre-change attempt is never dispatched");
+      if (a.childRunId !== command.childRunId || a.requestFingerprint !== command.requestFingerprint || a.protocolVersion !== RLM_PROTOCOL) return new Refusal("unknown", `no admission names this run and this request for invocation ${a.invocationId}`);
+      if (a.phase === "dispatching") return { events: [], attempt: a };
+      if (a.phase !== "started") return new Refusal("invalid", `invocation ${a.invocationId} has not started its child`);
+      if (a.cancel) return new Refusal("withdrawn", `cancelled before dispatch (${a.cancel.reason})`);
+      const withdrawn = withdrawnReason(state, a.invocationId);
+      if (withdrawn) return new Refusal("withdrawn", `${withdrawn}; no new dispatch`);
+      if (a.aborted) return new Refusal("withdrawn", "the dispatch was refused");
+      return { events: [planned(RLM_EVENTS.dispatchIntended, { invocationId: a.invocationId, attempt: a.attempt, childRunId: a.childRunId })], attempt: a };
+    }
+    case "RecordDispatchAborted": {
+      const a = need(command.invocationId);
+      if (a instanceof Refusal) return a;
+      if (a.aborted || a.legacy) return { events: [], attempt: a };
+      return { events: [planned(RLM_EVENTS.dispatchAborted, { invocationId: a.invocationId, attempt: a.attempt }, { reason: command.reason })], attempt: a };
+    }
+    case "AcceptOutcome": {
+      const a = need(command.invocationId);
+      if (a instanceof Refusal) return a;
+      if (a.accepted) return { events: [], attempt: a };
+      return { events: [planned(RLM_EVENTS.outcomeAccepted, { invocationId: a.invocationId, attempt: a.attempt, status: command.status, observed: command.observed }, command.viewRef ? { viewRef: command.viewRef } : {})], attempt: a };
+    }
+    case "RecordOperatorDisposition": {
+      const a = need(command.invocationId);
+      if (a instanceof Refusal) return a;
+      return { events: [planned(RLM_EVENTS.operatorDisposition, { invocationId: a.invocationId, attempt: a.attempt, disposition: command.disposition })], attempt: a };
+    }
+    case "RequestCancel": {
+      const a = need(command.invocationId);
+      if (a instanceof Refusal) return a;
+      if (a.cancel) return { events: [], attempt: a };
+      return { events: [planned(RLM_EVENTS.cancelRequested, { invocationId: a.invocationId, attempt: a.attempt }, { reason: command.reason })], attempt: a };
+    }
+    case "SettleCancel": {
+      const a = need(command.invocationId);
+      if (a instanceof Refusal) return a;
+      if (!a.cancel) return new Refusal("invalid", `invocation ${a.invocationId} has no cancel request to settle`);
+      if (command.outcome === "not-dispatched" && a.phase === "dispatching" && !a.aborted) return new Refusal("invalid", "a dispatched attempt cannot be settled as not dispatched");
+      const held = a.cancel.settled;
+      if (held && (held.outcome === command.outcome || (held.outcome !== "failed" && command.outcome === "failed"))) return { events: [], attempt: a };
+      return { events: [planned(RLM_EVENTS.cancelSettled, { invocationId: a.invocationId, attempt: a.attempt, outcome: command.outcome, ...(command.errorClass ? { errorClass: command.errorClass } : {}) })], attempt: a };
+    }
+    case "CancelParent": {
+      // Always an event, so the version advances even on an empty stream: a stale admission's compare-and-set fails. Every attempt
+      // that is not released and has no cancel yet gets its request in the same append, so any worker delivers the provider cancel.
+      const events: Planned[] = [];
+      if (state.parentCancelled === undefined) events.push(planned(RLM_EVENTS.parentCancelled, {}, { reason: command.reason }));
+      else events.push(planned(RLM_EVENTS.parentCancelled, { repeated: true }, { reason: command.reason }));
+      for (const a of state.attempts.values()) if (!a.legacy && !isReleased(a) && !a.cancel) events.push(planned(RLM_EVENTS.cancelRequested, { invocationId: a.invocationId, attempt: a.attempt }, { reason: `parent cancelled: ${command.reason}` }));
+      return { events };
+    }
+    case "Revoke":
+      return { events: [planned(RLM_EVENTS.revoked, { key: command.key }, { reason: command.reason })] };
+    case "ImportLegacy": {
+      if (state.legacyImported) return { events: [] };
+      return { events: [planned(RLM_EVENTS.legacyImported, { source: command.source, attempts: command.attempts as unknown as Json, revoked: command.revoked as unknown as Json })] };
+    }
+    case "ReleaseLegacy": {
+      const a = need(command.invocationId);
+      if (a instanceof Refusal) return a;
+      if (!a.legacy) return new Refusal("invalid", `${a.invocationId} is not a pre-change attempt`);
+      if (a.legacyReleased) return { events: [], attempt: a };
+      return { events: [planned(RLM_EVENTS.legacyReleased, { invocationId: a.invocationId })], attempt: a };
+    }
+  }
+}
+
+// ── the only writer ─────────────────────────────────────────────────────────────────────────────────────────
+
+/** The tenant, correlation and scope every control event of a parent carries, taken from the parent's own `run.started`. */
+export async function controlEnvelope(store: DurableStore, parentRunId: string): Promise<{ tenant: string; correlationId: string; scopeId: string }> {
+  const first = (await store.readStream(runStream(parentRunId)))[0];
+  if (!first) throw new Error(`run ${parentRunId} does not exist`);
+  return { tenant: first.tenant, correlationId: first.correlationId, scopeId: first.scopeId };
+}
+
+/** Control events of one commit, each caused by the one before it (the first by the stream's last event). */
+export function buildControlEvents(envelope: { tenant: string; correlationId: string; scopeId: string }, parentRunId: string, events: readonly Planned[], lastEventId: string | null): NewEvent[] {
+  const out: NewEvent[] = [];
+  let cause = lastEventId;
+  for (const input of events) {
+    const eventId = crypto.randomUUID();
+    out.push({
+      eventId,
+      eventType: input.eventType,
+      schemaVersion: 1,
+      occurredAt: new Date().toISOString(),
+      tenant: envelope.tenant,
+      correlationId: envelope.correlationId,
+      causationId: cause,
+      runId: parentRunId,
+      scopeId: envelope.scopeId,
+      payload: { ...input.payload, at: new Date().toISOString() },
+      metadata: { ...input.metadata, parentRunId },
+    });
+    cause = eventId;
+  }
+  return out;
+}
+
+/**
+ * The one place a control append is built. `extra` lets a caller commit the transition atomically with the run events it belongs
+ * to (the service does that for a child's start and a parent's cancel); the control append carries the compare-and-set.
+ */
+export async function commitControl(store: DurableStore, parentRunId: string, state: ParentState, events: readonly Planned[], extra: { appends?: readonly { streamId: string; expectedVersion: number; events: readonly NewEvent[] }[]; records?: unknown; outbox?: unknown; idempotency?: unknown; result?: unknown } = {}): Promise<void> {
+  const envelope = await controlEnvelope(store, parentRunId);
+  await store.commit({
+    ...(extra as Record<string, unknown>),
+    appends: [{ streamId: rlmControlStream(parentRunId), expectedVersion: state.version, events: buildControlEvents(envelope, parentRunId, events, state.lastEventId) }, ...(extra.appends ?? [])],
+  } as never);
+}
+
+export type Outcome = { readonly ok: true; readonly state: ParentState; readonly attempt?: Attempt; /** true when THIS call appended events (false: the command was already satisfied) */ readonly committed: boolean } | { readonly ok: false; readonly refusal: Refusal };
+
+/** fold → decide → append under a compare-and-set → on a lost race, re-fold and decide again. Returns the committed state. */
+export async function execute(store: DurableStore, parentRunId: string, command: Command | ((state: ParentState) => Command | Refusal)): Promise<Outcome> {
+  for (let tries = 0; tries < 40; tries++) {
+    const state = await readParent(store, parentRunId);
+    const chosen = typeof command === "function" ? command(state) : command;
+    if (chosen instanceof Refusal) return { ok: false, refusal: chosen };
+    const decision = decide(state, chosen);
+    if (decision instanceof Refusal) return { ok: false, refusal: decision };
+    if (decision.events.length === 0) return { ok: true, committed: false, state, ...(decision.attempt ? { attempt: decision.attempt } : {}) };
+    try {
+      await commitControl(store, parentRunId, state, decision.events);
+    } catch (error) {
+      if (error instanceof ConcurrencyError) continue;
+      throw error;
+    }
+    const after = await readParent(store, parentRunId);
+    return { ok: true, committed: true, state: after, ...(decision.attempt ? { attempt: after.attempts.get(decision.attempt.invocationId) } : {}) };
+  }
+  throw new Error(`rlm control stream of run ${parentRunId} is too contended`);
+}
+
+// ── the canonical request ───────────────────────────────────────────────────────────────────────────────────
+
+/** The canonical input of an admitted child: what the admission fingerprints and what the child starts from. */
+export function childInputOf(request: { readonly invocationId: string; readonly providerId: string; readonly parent: { readonly runId: string; readonly depth: number; readonly maxDepth: number }; readonly attempt: number; readonly task: Json; readonly authority: Json; readonly budget: Json; readonly caseContext?: Json }): Json {
+  return {
+    invocationId: request.invocationId,
+    providerId: request.providerId,
+    runId: request.parent.runId,
+    depth: request.parent.depth + 1,
+    maxDepth: request.parent.maxDepth,
+    attempt: request.attempt,
+    task: request.task,
+    authority: request.authority,
+    budget: request.budget,
+    ...(request.caseContext ? { caseContext: request.caseContext } : {}),
+  };
+}
+
+export const requestFingerprint = (childInput: Json): string => fingerprint(childInput);
+
+/**
+ * The exclusion identity of a task: computed by the runtime from the task's own fields. A caller-declared `contextDigest` is
+ * deliberately not part of it (DEBT-037: the runtime has no resolver to verify that digest against the context it names).
+ */
+export function taskKeyOf(task: { readonly purpose?: unknown; readonly acceptance?: unknown; readonly contextRefs?: unknown }): string {
+  return fingerprint({ purpose: (task.purpose ?? null) as Json, acceptance: (task.acceptance ?? null) as Json, contextRefs: (task.contextRefs ?? null) as Json });
+}
+
+/** A key for an internal idempotent write, from a structured tuple (never a joined string a caller could shape). */
+export const structuredKey = (kind: string, ...parts: readonly string[]): string => `${kind}:${fingerprint(parts as unknown as Json)}`;

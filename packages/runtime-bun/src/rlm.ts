@@ -1,34 +1,29 @@
-// RLM component (CognitiveOS convergence I1, design D1/D2/D4/D5).
+// RLM component (CognitiveOS convergence I1, design D1/D2/D4/D5), on the invocation aggregate.
 //
-// Provider-neutral `rlm.providers|invoke|inspect|cancel` over the normal Invoker. An invocation starts
-// exactly one `agent.rlm` child run for the parent run. Every admission, dispatch intent, cancellation, revocation and
-// accepted outcome is an event on the runtime-owned `rlm-control/<parentRunId>` stream (rlm-control.ts), decided with a
-// compare-and-set on its version; the parent's generic run state is no longer authoritative for any of it. Inspect/cancel
-// are addressed by (parentRunId, invocationId) and re-derive everything from that stream, so they survive restart. An
-// `unknown` effect parks the child on the existing `ambiguous-invocation` continuation; there is no `rlm.reconcile`.
+// Provider-neutral `rlm.providers|invoke|inspect|cancel` over the normal Invoker. An invocation starts exactly one `agent.rlm` child
+// run for the parent run. Every fact about an invocation is an event on the runtime-owned `rlm-control/<parentRunId>` stream, and
+// every transition is decided by the one aggregate in rlm-invocation.ts (`execute(decide(fold(stream), command))`); this module
+// holds no decision of its own. It is three things: the capability handlers (each a command or a read of the folded state), the
+// effect runner (start the child, deliver the provider cancel: each only after the transition that licenses it has committed,
+// re-checked against a fresh fold), and the child agent (a sequence of commands around one guarded provider call).
 import type { DurableStore, Json } from "@godspeedai/cognate-events";
-import type { Component, HandlerContext, Principal, SemanticRef } from "@godspeedai/cognate-kernel-api";
+import type { Component, HandlerContext, SemanticRef } from "@godspeedai/cognate-kernel-api";
 import {
   foldState,
-  type RunContext,
   INVOCATION_STATUSES,
-  isDefiniteProviderRefusal,
-  RLM_REFUSAL_CODE_PATTERN,
   isTerminalInvocationStatus,
   RLM_AGENT_ID,
   RLM_CAPABILITIES,
+  RlmProviderRefusal,
   readInvocationBinding,
   unavailableSpawnPort,
   type AgentDefinition,
-  type InvocationView,
   type Caller,
+  type InvocationView,
   type PortGovernance,
   type RlmAdmission,
   type RlmCancelInput,
-  type RlmCancelOutput,
   type RlmInspectInput,
-  type RlmInspectOutput,
-  type RlmInvocationBinding,
   type RlmInvocationStatus,
   type RlmInvokeInput,
   type RlmInvokeRequest,
@@ -37,15 +32,15 @@ import {
   type RlmProviderView,
   type RlmProvidersOutput,
   type RlmRefusalCode,
+  type RunContext,
   type RunView,
   type RuntimeService,
   type StdioSpawnPort,
 } from "@godspeedai/cognate-runtime-api";
-
-import { ConcurrencyError, fingerprint } from "@godspeedai/cognate-events";
 import { Halt } from "./executor.ts";
-import { runStream, toJson } from "./fold.ts";
-import { appendControl, childInputOf, decideControl, readControl, requestFingerprint, RLM_EVENTS, RLM_PROTOCOL, structuredKey, taskKeyOf, withdrawnReason, type RlmControlState, type RlmInvocationFold } from "./rlm-control.ts";
+import { foldRun, runStream, toJson } from "./fold.ts";
+import { childInputOf, execute, isReleased, readParent, Refusal, requestFingerprint, RLM_PROTOCOL, taskKeyOf, withdrawnReason, rlmControlStream, type Attempt, type Command, type Outcome, type ParentState } from "./rlm-invocation.ts";
+import { fingerprint } from "@godspeedai/cognate-events";
 
 /** A typed refusal carrying one of the design D5 codes exactly; the code leads the message so it survives any transport. */
 export class RlmRefusedError extends Error {
@@ -96,7 +91,7 @@ export function createRlmRegistry(): RlmRegistry {
 
 // ── helpers ─────────────────────────────────────────────────────────────────────
 
-const isObject = (value: Json | undefined): value is Record<string, Json> => !!value && typeof value === "object" && !Array.isArray(value);
+const isObject = (value: unknown): value is Record<string, Json> => !!value && typeof value === "object" && !Array.isArray(value);
 
 async function foldRunState(service: RuntimeService, caller: Caller, runId: string): Promise<Json> {
   const events = [];
@@ -104,33 +99,130 @@ async function foldRunState(service: RuntimeService, caller: Caller, runId: stri
   return foldState(events);
 }
 
+const REFUSAL_CODE_BY_REFUSAL: Record<Refusal["code"], RlmRefusalCode> = {
+  unknown: "rlm-invocation-unknown",
+  withdrawn: "rlm-authority-exceeds-parent",
+  ambiguous: "rlm-invocation-ambiguous",
+  attempt: "rlm-attempt-refused",
+  legacy: "rlm-attempt-refused",
+  invalid: "rlm-invocation-ambiguous",
+};
+const refusedFrom = (refusal: Refusal): RlmRefusedError => new RlmRefusedError(REFUSAL_CODE_BY_REFUSAL[refusal.code], refusal.reason);
+function unwrap(outcome: Outcome): { state: ParentState; attempt?: Attempt } {
+  if (!outcome.ok) throw refusedFrom(outcome.refusal);
+  return { state: outcome.state, ...(outcome.attempt ? { attempt: outcome.attempt } : {}) };
+}
+
+// ── the provider boundary: primitives in, one guarded snapshot out ───────────────────────────────────────────
+
 const ERROR_CLASSES = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "TimeoutError", "AbortError"]);
-/**
- * A provider-supplied `Error.name` is writable, and may be an accessor: it is read ONCE, inside a guard, and only an
- * allowlisted class or a fixed fallback is ever persisted (the value validated is the value stored).
- */
-function safeErrorClass(error: unknown): string {
+const REFUSAL_BRAND = Symbol.for("cognate.rlm.providerRefusal");
+const REFUSAL_CODE = /^[a-z0-9._-]{1,48}$/;
+const STEP_ID = /^[A-Za-z0-9._-]{1,128}$/;
+const RESERVED_STEP = /^(rlm\.|ambiguous:)/;
+
+/** The one JSON round trip a provider-supplied value passes through: validation, classification and persistence all use THIS value. */
+function snapshot(value: unknown): Json | undefined {
   try {
-    if (!(error instanceof Error)) return "non-error";
-    const name: unknown = error.name;
-    return typeof name === "string" && ERROR_CLASSES.has(name) ? name : "Error";
+    const text = JSON.stringify(value);
+    return typeof text === "string" ? (JSON.parse(text) as Json) : undefined;
   } catch {
-    return "Error";
+    return undefined;
   }
 }
 
 /**
- * Withdraw a parent's authority for one invocation (or every invocation with `"*"`): later dispatches under it are refused.
- * An event on the control stream, ordered against every dispatch by its compare-and-set, and out of reach of generic state.
+ * What a thrown value is, read once inside one guard that copies only primitives: a declared refusal (the brand and a code that matches
+ * the bounded pattern) or a lost response with an allowlisted class. Any accessor that throws, or returns something else, is a lost
+ * response with the fixed fallback class; no accessor's text ever reaches an event or an error.
+ */
+function classifyThrown(error: unknown): { readonly kind: "refusal"; readonly code: string } | { readonly kind: "lost"; readonly errorClass: string } {
+  try {
+    const e = error as Record<string | symbol, unknown> | null;
+    const isObj = e !== null && typeof e === "object";
+    const real = error instanceof RlmProviderRefusal; // the runtime's own class
+    const brand = isObj ? real || e[REFUSAL_BRAND] === true : false;
+    const rawCode: unknown = brand ? e!.code : undefined;
+    const rawName: unknown = isObj && error instanceof Error ? e!.name : undefined;
+    if (brand && typeof rawCode === "string" && REFUSAL_CODE.test(rawCode)) return { kind: "refusal", code: String(rawCode) };
+    if (real) return { kind: "refusal", code: "refused" }; // a real refusal whose code was overwritten with something unbounded
+    if (!isObj || !(error instanceof Error)) return { kind: "lost", errorClass: "non-error" };
+    return { kind: "lost", errorClass: typeof rawName === "string" && ERROR_CLASSES.has(rawName) ? rawName : "Error" };
+  } catch {
+    return { kind: "lost", errorClass: "Error" };
+  }
+}
+const safeErrorClass = (error: unknown): string => {
+  const c = classifyThrown(error);
+  return c.kind === "lost" ? c.errorClass : "Error";
+};
+
+/** A provider's whole view of the run context: frozen primitives and bound functions; no prototype, no raw emitter, a detached actor. */
+function toProviderFacade(ctx: RunContext): RunContext {
+  const principal = Object.freeze({ id: String(ctx.actor.id), kind: String(ctx.actor.kind) }) as unknown as RunContext["actor"];
+  const checkId = (id: unknown, what: string): string => {
+    if (typeof id !== "string") throw new Error(`${what}: id must be a string`);
+    const primitive: string = `${id}`; // converted once; this value is checked and this value is forwarded
+    if (!STEP_ID.test(primitive) || RESERVED_STEP.test(primitive)) throw new Error(`${what}: id ${primitive} is not available to a provider`);
+    return primitive;
+  };
+  const facade: RunContext = {
+    runId: ctx.runId, agent: ctx.agent, tenant: ctx.tenant, scopeId: ctx.scopeId, correlationId: ctx.correlationId, actor: principal, signal: ctx.signal,
+    step: async <T extends Json>(id: string, fn: () => T | Promise<T>): Promise<T> => ctx.step(checkId(id, "step"), fn),
+    emit: async (eventType: string, payload: Json): Promise<void> => {
+      if (typeof eventType !== "string") throw new Error("emit: event type must be a string");
+      const type = `${eventType}`;
+      if (/^(rlm\.(outcome|dispatch\.)|run\.|observation\.)/.test(type)) throw new Error(`emit: event type ${type} is reserved`);
+      return ctx.emit(type, payload);
+    },
+    invoke: (capability, payload, opts) => ctx.invoke(capability, payload, opts),
+    artifact: (artifact) => ctx.artifact(artifact),
+    waitFor: async (id, spec) => ctx.waitFor(checkId(id, "waitFor"), spec),
+    recall: (id, query) => ctx.recall(id, query),
+    state: (id) => ctx.state(id),
+    sharedState: (id) => ctx.sharedState(id),
+    updateSharedState: (id, update) => ctx.updateSharedState(id, update),
+    remoteOffers: (id) => ctx.remoteOffers(id),
+    invokeRemoteOffer: (id, offerId, payload, opts) => ctx.invokeRemoteOffer(id, offerId, payload, opts),
+  };
+  return Object.freeze(facade);
+}
+
+const DEFAULT_PAYMENT: RlmPayment = { currency: "time", spent: "unknown", basis: "unmeasured" };
+
+interface ViewShape {
+  readonly status: RlmInvocationStatus;
+  readonly invocationId?: string;
+  readonly evidence: readonly string[];
+  readonly payment: RlmPayment;
+  readonly isolation: string;
+  readonly lastEventAt: string;
+  readonly resultRef?: string;
+}
+/** Shape-validates a snapshot of a provider view; a view that fails is not a view. */
+function asView(snap: Json | undefined): ViewShape | undefined {
+  if (!isObject(snap)) return undefined;
+  if (typeof snap.status !== "string" || !(INVOCATION_STATUSES as readonly string[]).includes(snap.status)) return undefined;
+  if (!Array.isArray(snap.evidence) || !snap.evidence.every((x) => typeof x === "string")) return undefined;
+  if (!isObject(snap.payment) || typeof snap.payment.currency !== "string" || !(typeof snap.payment.spent === "number" || snap.payment.spent === "unknown") || typeof snap.payment.basis !== "string") return undefined;
+  if (typeof snap.isolation !== "string" || typeof snap.lastEventAt !== "string") return undefined;
+  if (snap.invocationId !== undefined && typeof snap.invocationId !== "string") return undefined;
+  if (snap.resultRef !== undefined && typeof snap.resultRef !== "string") return undefined;
+  return snap as unknown as ViewShape;
+}
+const unverified = (note: string): Json => toJson({ status: "unknown", evidence: [note], payment: DEFAULT_PAYMENT, isolation: "none", lastEventAt: new Date().toISOString() });
+
+/**
+ * Withdraw a parent's authority for one invocation (or every invocation with `"*"`): a command of the aggregate, ordered against every
+ * dispatch by its compare-and-set, and out of reach of generic state.
  */
 export async function revokeRlmGrant(runtime: { readonly service: RuntimeService; readonly store: DurableStore }, caller: Caller, parentRunId: string, invocationId: string, reason: string): Promise<void> {
   const view = await runtime.service.getRun(caller, { runId: parentRunId });
   if (view.startedBy !== caller.actor.id) throw new RlmRefusedError("rlm-invocation-unknown", `the caller has no standing on run ${parentRunId}`);
-  await decideControl(runtime.store, parentRunId, () => ({ events: [{ eventType: RLM_EVENTS.revoked, payload: { key: invocationId, reason }, metadata: { key: invocationId } }], result: undefined }));
+  unwrap(await execute(runtime.store, parentRunId, { kind: "Revoke", key: invocationId, reason }));
 }
 
-/** The caller's standing on a parent run: same tenant (enforced by `getRun`) and the parent's own starter. */
-async function parentFor(service: RuntimeService, caller: Caller, input: { readonly parentRunId?: string }, ctxRunId: string | undefined, what: string): Promise<{ parentRunId: string; startedBy: string }> {
+async function parentFor(service: RuntimeService, caller: Caller, input: { readonly parentRunId?: string }, ctxRunId: string | undefined, what: string): Promise<string> {
   const parentRunId = input.parentRunId ?? ctxRunId;
   if (!parentRunId) throw new RlmRefusedError("rlm-invocation-unknown", `${what} requires the parent run`);
   let view: RunView;
@@ -140,124 +232,180 @@ async function parentFor(service: RuntimeService, caller: Caller, input: { reado
     throw new RlmRefusedError("rlm-invocation-unknown", `parent run ${parentRunId} is not visible to this caller`);
   }
   if (view.startedBy !== caller.actor.id) throw new RlmRefusedError("rlm-invocation-unknown", `the caller has no standing on run ${parentRunId}`);
-  return { parentRunId, startedBy: view.startedBy };
+  return parentRunId;
 }
 
-/**
- * The invocation a caller names: from the control stream, or, for one admitted before the control stream existed, from the
- * pre-change binding in the parent's state (read-only: it carries no admission, so it is inspected and cancelled but never
- * dispatched, and it does not take part in attempt exclusion).
- */
-async function invocationFor(store: DurableStore, service: RuntimeService, caller: Caller, input: { readonly invocationId: string; readonly parentRunId?: string }, ctxRunId: string | undefined, what: string): Promise<{ parentRunId: string; inv: RlmInvocationFold; legacy: boolean }> {
-  const { parentRunId } = await parentFor(service, caller, input, ctxRunId, what);
-  const control = await readControl(store, parentRunId);
-  const inv = control.invocations.get(input.invocationId);
-  if (inv) return { parentRunId, inv, legacy: false };
-  const binding = readInvocationBinding(await foldRunState(service, caller, parentRunId), input.invocationId);
-  if (!binding) throw new RlmRefusedError("rlm-invocation-unknown", `invocation ${input.invocationId} is not recorded on run ${parentRunId}`);
-  let childRunId = binding.runId;
-  if (!childRunId) for (const run of await service.listRuns(caller, { correlationId: `rlm:${parentRunId}:${binding.invocationId}` })) {
-    const runInput = isObject(run.input) ? run.input : {};
-    if (run.agent === RLM_AGENT_ID && runInput.invocationId === binding.invocationId && runInput.runId === parentRunId) { childRunId = run.runId; break; }
-  }
-  const legacyFold: RlmInvocationFold = {
-    invocationId: binding.invocationId, attempt: binding.attempt ?? 1, childRunId, parentRunId, providerId: binding.providerId, depth: binding.depth,
-    taskKey: "legacy", requestFingerprint: "legacy", budgetLimit: binding.budgetLimit, admittedAt: binding.admittedAt, protocolVersion: 1,
-    started: !!childRunId, dispatchIntended: true,
-    ...(binding.cancellation ? { cancel: { requestedAt: binding.cancellation.requestedAt, reason: binding.cancellation.reason, ...(binding.cancellation.providerCancel === "cancelled" || binding.cancellation.providerCancel === "not-dispatched" ? { settled: { outcome: binding.cancellation.providerCancel, at: binding.cancellation.requestedAt } } : {}) } } : {}),
-  };
-  return { parentRunId, inv: legacyFold, legacy: true };
-}
+// ── the child's status, from ONE snapshot of its events ──────────────────────────────────────────────────────
 
-// ── invocation status (derived from the child run; terminal is stable) ──────────
-
-interface ChildSummary {
-  readonly outcome?: Json;
+interface ChildSnapshot {
+  readonly status: RlmInvocationStatus;
+  readonly outcome?: Record<string, Json>;
   readonly lastEventAt?: string;
+  readonly view?: ViewShape;
+  readonly modern: boolean;
 }
 
-async function childSummary(service: RuntimeService, caller: Caller, childRunId: string): Promise<ChildSummary> {
-  let outcome: Json | undefined;
-  let lastEventAt: string | undefined;
-  let modern = false;
-  let first = true;
-  for await (const event of service.events(caller, { runId: childRunId })) {
-    if (first) {
-      first = false;
-      modern = (event.metadata as { rlmProtocol?: unknown } | null | undefined)?.rlmProtocol === RLM_PROTOCOL;
+async function snapshotChild(service: RuntimeService, caller: Caller, childRunId: string): Promise<ChildSnapshot> {
+  const events = [];
+  for await (const event of service.events(caller, { runId: childRunId })) events.push(event);
+  const run = foldRun(childRunId, events);
+  const modern = (events[0]?.metadata as { rlmProtocol?: unknown } | null | undefined)?.rlmProtocol === RLM_PROTOCOL;
+  let outcome: Record<string, Json> | undefined;
+  let viewStep: Record<string, Json> | undefined;
+  const steps = new Map<string, Record<string, Json>>();
+  for (const event of events) {
+    const stepId = (event.metadata as { stepId?: unknown } | null | undefined)?.stepId;
+    const result = event.eventType === "run.step.completed" && isObject(event.payload) && isObject(event.payload.result) ? event.payload.result : undefined;
+    if (typeof stepId === "string" && result) steps.set(stepId, result);
+  }
+  const named = steps.get("step:rlm.outcome");
+  if (named && isObject(named.rlmOutcome)) outcome = named.rlmOutcome;
+  if (outcome && typeof outcome.viewStep === "string") {
+    const v = steps.get(`step:${outcome.viewStep}`);
+    viewStep = v && isObject(v.view) ? v.view : undefined;
+  }
+  const view = asView(viewStep as Json | undefined);
+  let status: RlmInvocationStatus;
+  if (!run) status = "admitted";
+  else if (run.status === "completed") {
+    const output = run.output;
+    const s = isObject(output) ? output.status : undefined;
+    status = typeof s === "string" && (INVOCATION_STATUSES as readonly string[]).includes(s) ? (s as RlmInvocationStatus) : "completed";
+  } else if (run.status === "failed") status = "failed";
+  else if (run.status === "cancelled") status = "cancelled";
+  else if (run.status === "waiting") status = "unknown";
+  else status = events.some((e) => e.eventType !== "run.started") ? "running" : "admitted";
+  const last = events.at(-1)?.occurredAt;
+  return { status, modern, ...(outcome ? { outcome } : {}), ...(view ? { view } : {}), ...(last ? { lastEventAt: last } : {}) };
+}
+
+/** The status of an attempt: its child's own state, `cancelled` once a cancel is requested and no child ever started. */
+async function statusOf(service: RuntimeService, caller: Caller, a: Attempt): Promise<{ status: RlmInvocationStatus; child?: ChildSnapshot }> {
+  if (a.phase === "admitted" && !a.legacy) return { status: a.cancel ? "cancelled" : "admitted" };
+  if (!a.childRunId) return { status: a.cancel ? "cancelled" : "admitted" };
+  try {
+    const child = await snapshotChild(service, caller, a.childRunId);
+    return { status: child.status, child };
+  } catch {
+    return { status: "unknown" };
+  }
+}
+
+// ── the effect runner: effects only after the licensing transition, re-checked against a fresh fold ─────────
+
+export interface RlmEffectDeps {
+  readonly registry: RlmRegistry;
+  readonly service: () => RuntimeService;
+  readonly store: () => DurableStore;
+  readonly startChild: () => ((parentRunId: string, invocationId: string) => Promise<unknown>) | undefined;
+}
+
+export function createEffectRunner(deps: RlmEffectDeps) {
+  /** Delivers whatever the committed state licenses; returns the start errors, by invocation. */
+  async function reconcile(parentRunId: string): Promise<Map<string, unknown>> {
+    return (async () => {
+      const errors = new Map<string, unknown>();
+      const tried = new Set<string>();
+      for (let round = 0; round < 12; round++) {
+        const store = deps.store();
+        const state = await readParent(store, parentRunId);
+        let acted = false;
+        for (const a of state.attempts.values()) {
+          if (a.legacy) continue;
+          // start the child: only after `admitted` committed and nothing withdrew it (re-checked on THIS fold)
+          if (a.phase === "admitted" && !a.cancel && !withdrawnReason(state, a.invocationId) && !tried.has(`start:${a.invocationId}`)) {
+            tried.add(`start:${a.invocationId}`);
+            try {
+              const start = deps.startChild();
+              if (!start) throw new Error("rlm: no runtime start function is bound");
+              await start(parentRunId, a.invocationId);
+              acted = true;
+            } catch (error) {
+              errors.set(a.invocationId, error);
+            }
+          }
+          // deliver the cancel: only after `cancel.requested` committed; settle from the facts
+          const settled = a.cancel?.settled;
+          const confirmed = settled && (settled.outcome === "cancelled" || settled.outcome === "not-dispatched");
+          if (a.cancel && !confirmed && !tried.has(`cancel:${a.invocationId}`)) {
+            tried.add(`cancel:${a.invocationId}`);
+            acted = true;
+            const dispatched = a.phase === "dispatching" && !a.aborted;
+            if (a.phase !== "admitted") {
+              try {
+                const caller = { actor: { id: a.principalId, kind: a.principalKind as "user" | "agent" | "system" }, tenant: (await store.readStream(runStream(parentRunId)))[0]!.tenant };
+                await deps.service().cancelRun(caller, { runId: a.childRunId, reason: a.cancel.reason, idempotencyKey: `rlm.cancel.child:${fingerprint([parentRunId, a.childRunId] as unknown as Json)}` });
+              } catch {
+                // already terminal or gone: the child run's own state is not what settles the invocation
+              }
+            }
+            if (!dispatched) {
+              await execute(store, parentRunId, { kind: "SettleCancel", invocationId: a.invocationId, outcome: "not-dispatched" });
+            } else {
+              let outcome: "cancelled" | "failed" = "cancelled";
+              let errorClass: string | undefined;
+              try {
+                const entry = deps.registry.get(a.providerId);
+                if (!entry) throw new Error("provider is not registered");
+                await entry.provider.cancel(a.childRunId, a.cancel.reason);
+              } catch (cause) {
+                outcome = "failed";
+                errorClass = safeErrorClass(cause);
+              }
+              await execute(store, parentRunId, { kind: "SettleCancel", invocationId: a.invocationId, outcome, ...(errorClass ? { errorClass } : {}) });
+            }
+          }
+        }
+        if (!acted) break;
+      }
+      return errors;
+    })();
+  }
+  return { reconcile };
+}
+export type RlmEffectRunner = ReturnType<typeof createEffectRunner>;
+
+// ── pre-change (v1) state: evidence to be imported and inspected, never driven ───────────────────────────────
+
+async function legacyFacts(service: RuntimeService, caller: Caller, parentRunId: string): Promise<{ attempts: { invocationId: string; childRunId: string; providerId: string }[]; revoked: { key: string; reason: string }[] }> {
+  const state = await foldRunState(service, caller, parentRunId);
+  const root = isObject(state) && isObject(state.rlm) ? state.rlm : {};
+  const attempts: { invocationId: string; childRunId: string; providerId: string }[] = [];
+  if (isObject(root.invocations)) {
+    for (const [key, raw] of Object.entries(root.invocations)) {
+      const b = readInvocationBinding({ rlm: { invocations: { [key]: raw } } } as unknown as Json, key);
+      if (!b) continue;
+      // Verified from the child's own durable history: a modern or foreign run is not a pre-change child. A verified, terminal child
+      // is finished; anything else (running, unverifiable, pending, planted) is an unresolved attempt that blocks.
+      let finished = false;
+      if (b.runId) {
+        try {
+          const events = [];
+          for await (const event of service.events(caller, { runId: b.runId })) events.push(event);
+          const first = events[0];
+          const input = first && isObject(first.payload) && isObject(first.payload.input) ? first.payload.input : {};
+          const verified = first && (first.metadata as { agent?: string } | null)?.agent === RLM_AGENT_ID && (first.metadata as { rlmProtocol?: unknown } | null)?.rlmProtocol === undefined && input.invocationId === key && input.runId === parentRunId;
+          const run = foldRun(b.runId, events);
+          finished = !!verified && !!run && (run.status === "completed" || run.status === "failed" || run.status === "cancelled");
+        } catch {
+          finished = false;
+        }
+      }
+      if (!finished) attempts.push({ invocationId: key, childRunId: b.runId, providerId: b.providerId });
     }
-    lastEventAt = event.occurredAt;
-    // Only a pre-change history may carry its outcome as an emitted event; a protocol-2 child records the named step only.
-    if (!modern && event.eventType === "rlm.outcome") outcome = event.payload;
-    const named = (event.metadata as { stepId?: unknown } | null | undefined)?.stepId === "step:rlm.outcome";
-    const result = named && event.eventType === "run.step.completed" && isObject(event.payload) && isObject(event.payload.result) ? event.payload.result : undefined;
-    if (result && isObject(result.rlmOutcome)) outcome = result.rlmOutcome;
   }
-  return { ...(outcome !== undefined ? { outcome } : {}), ...(lastEventAt !== undefined ? { lastEventAt } : {}) };
+  const revoked: { key: string; reason: string }[] = [];
+  if (isObject(root.revoked)) for (const [key, reason] of Object.entries(root.revoked)) if (reason !== null && reason !== false) revoked.push({ key, reason: typeof reason === "string" ? reason : "revoked" });
+  return { attempts, revoked };
 }
 
-/** The invocation status: the child run's own state, `unknown` while it awaits reconciliation (D4.7). */
-async function invocationStatus(service: RuntimeService, caller: Caller, childRunId: string): Promise<RlmInvocationStatus> {
-  const child = await service.getRun(caller, { runId: childRunId });
-  if (child.status === "completed") {
-    const output = child.output;
-    const status = output && typeof output === "object" && !Array.isArray(output) ? (output as { readonly status?: unknown }).status : undefined;
-    return typeof status === "string" && (INVOCATION_STATUSES as readonly string[]).includes(status) ? (status as RlmInvocationStatus) : "completed";
-  }
-  if (child.status === "failed") return "failed";
-  if (child.status === "cancelled") return "cancelled";
-  if (child.status === "waiting") return "unknown";
-  // Running or admitted: the observable difference is whether the child has done anything but start. Once the dispatch intent
-  // is durable the provider may be acting: dispatched reads as running (admitted is before that).
-  for await (const event of service.events(caller, { runId: childRunId })) if (event.eventType !== "run.started") return "running";
-  return "admitted";
+/** `ImportLegacy` runs once per parent before its first admission: unresolved v1 attempts and v1 revocations become aggregate facts. */
+async function ensureLegacyImported(store: DurableStore, service: RuntimeService, caller: Caller, parentRunId: string): Promise<void> {
+  if ((await readParent(store, parentRunId)).legacyImported) return;
+  const facts = await legacyFacts(service, caller, parentRunId);
+  if (facts.attempts.length === 0 && facts.revoked.length === 0) return;
+  unwrap(await execute(store, parentRunId, { kind: "ImportLegacy", ...facts, source: "parent run state /rlm (pre-change protocol)" }));
 }
-
-/** The status of an invocation: the child's own state, `cancelled` once a cancellation is recorded and no child exists, else `admitted`. */
-async function statusOf(service: RuntimeService, caller: Caller, inv: RlmInvocationFold): Promise<RlmInvocationStatus> {
-  if (inv.started && inv.childRunId) return invocationStatus(service, caller, inv.childRunId);
-  return inv.cancel ? "cancelled" : "admitted";
-}
-
-/** The provider cancel is settled when the provider confirmed it, or when nothing was ever dispatched to cancel. */
-const cancelSettledOk = (inv: RlmInvocationFold): boolean => {
-  const settled = inv.cancel?.settled;
-  if (settled && (settled.outcome === "cancelled" || settled.outcome === "not-dispatched")) return true;
-  return !inv.dispatchIntended;
-};
-
-/**
- * Positive evidence that a predecessor attempt is finished: its outcome was accepted, its cancellation settled (provider
- * confirmed, or nothing was dispatched), or its child is terminal with no dispatch intent ever recorded. A cancel that is
- * merely requested, a child that is merely terminal after dispatch, or an admission with no child yet, is not evidence.
- */
-async function attemptResolved(service: RuntimeService, caller: Caller, inv: RlmInvocationFold): Promise<boolean> {
-  if (inv.accepted) return true;
-  const settled = inv.cancel?.settled;
-  if (settled && (settled.outcome === "cancelled" || settled.outcome === "not-dispatched")) return true;
-  if (!inv.started) return false;
-  const status = await invocationStatus(service, caller, inv.childRunId);
-  if (!isTerminalInvocationStatus(status)) return false;
-  // A terminal child that never dispatched, or whose dispatch step refused before the provider was called, is finished.
-  if (!inv.dispatchIntended || inv.neverInvoked) return true;
-  // A terminal child that recorded its outcome (even if the acceptance write after it failed) is finished.
-  const recorded = (await childSummary(service, caller, inv.childRunId)).outcome;
-  return isObject(recorded) && recorded.unsettled !== true && typeof recorded.status === "string" && (INVOCATION_STATUSES as readonly string[]).includes(recorded.status) && isTerminalInvocationStatus(recorded.status as RlmInvocationStatus);
-}
-
-/**
- * Records the settlement of a cancellation. A confirmed settlement (the provider cancelled, or nothing was dispatched) is never
- * replaced by a later failure: two callers that both asked the provider cannot undo each other's confirmation.
- */
-export async function settleCancellation(store: DurableStore, parentRunId: string, invocationId: string, attempt: number, outcome: "cancelled" | "not-dispatched" | "failed", errorClass?: string): Promise<void> {
-  await decideControl(store, parentRunId, (state) => {
-    const held = state.invocations.get(invocationId)?.cancel?.settled;
-    if (outcome === "failed" && held && (held.outcome === "cancelled" || held.outcome === "not-dispatched")) return { events: [], result: undefined };
-    return { events: [{ eventType: RLM_EVENTS.cancelSettled, payload: { invocationId, attempt, outcome, ...(errorClass ? { errorClass } : {}) }, metadata: { invocationId, attempt } }], result: undefined };
-  });
-}
-
-const DEFAULT_PAYMENT: RlmPayment = { currency: "time", spent: "unknown", basis: "unmeasured" };
 
 // ── the component ───────────────────────────────────────────────────────────────
 
@@ -267,6 +415,8 @@ export interface RlmComponentOptions {
   readonly getService: () => RuntimeService;
   /** The runtime's store (`runtime.store`), late-bound the same way: the RLM control stream lives on it. */
   readonly getStore: () => DurableStore;
+  /** The runtime-internal start of an admitted child (`runtime.startRlmChild`), late-bound the same way. */
+  readonly getStartChild: () => (parentRunId: string, invocationId: string) => Promise<unknown>;
   /** This host's admission posture. Default `{ governance: "off", posture: "uncontained-local" }`. */
   readonly admission?: { readonly governance: "on" | "off"; readonly posture: "contained" | "uncontained-local" };
   readonly semanticRef?: SemanticRef;
@@ -276,6 +426,51 @@ export function createRlmComponent(options: RlmComponentOptions): Component {
   const contract = (id: string) => ({ id, version: "1.0.0", ...(options.semanticRef ? { semanticRef: options.semanticRef } : {}) });
   const service = () => options.getService();
   const store = () => options.getStore();
+  const effects = createEffectRunner({ registry: options.registry, service, store, startChild: () => { try { return options.getStartChild(); } catch { return undefined; } } });
+  // Every worker delivers effects from state: a committed control event schedules a reconcile of its parent, and a restarted worker
+  // reconciles every parent that has an unfinished transition.
+  let listening = false;
+  const listen = (): void => {
+    if (listening) return;
+    let db: DurableStore;
+    try {
+      db = store();
+    } catch {
+      return;
+    }
+    listening = true;
+    db.onCommitted((events) => {
+      for (const e of events) {
+        if (!e.streamId?.startsWith("rlm-control/")) continue;
+        if (e.eventType === "rlm.admitted" || e.eventType === "rlm.cancel.requested" || e.eventType === "rlm.parent.cancelled" || e.eventType === "rlm.cancel.settled") {
+          const parent = e.streamId.slice("rlm-control/".length);
+          setTimeout(() => void effects.reconcile(parent).catch(() => undefined), 0);
+        }
+      }
+    });
+    void (async () => {
+      const parents = new Set<string>();
+      let after = 0;
+      for (;;) {
+        const page = await db.readAll({ afterPosition: after, limit: 500 });
+        if (page.length === 0) break;
+        for (const e of page) {
+          after = Math.max(after, e.position);
+          if (e.streamId?.startsWith("rlm-control/")) parents.add(e.streamId.slice("rlm-control/".length));
+        }
+      }
+      for (const parent of parents) await effects.reconcile(parent).catch(() => undefined);
+    })().catch(() => undefined);
+  };
+  const ready = setInterval(() => {
+    try {
+      listen();
+    } catch {
+      clearInterval(ready); // the store is gone (closed runtime): nothing to listen to
+    }
+    if (listening) clearInterval(ready);
+  }, 5);
+  (ready as unknown as { unref?: () => void }).unref?.();
 
   const admissionTable = (): RlmAdmission => {
     const governance = options.admission?.governance ?? "off";
@@ -305,6 +500,7 @@ export function createRlmComponent(options: RlmComponentOptions): Component {
   };
 
   const invoke = async (raw: unknown, ctx: HandlerContext): Promise<Json> => {
+    listen();
     const input = (raw ?? {}) as RlmInvokeInput;
     const parentRunId = ctx.runId;
     if (!parentRunId || !input.parent || input.parent.runId !== parentRunId) {
@@ -321,174 +517,115 @@ export function createRlmComponent(options: RlmComponentOptions): Component {
     if (entry.availability?.status === "unavailable") throw new RlmRefusedError("rlm-provider-unavailable", `provider ${input.providerId} is ${entry.availability.reason ?? "unavailable"}`);
     if (admissionTable().externalProvider === "refused") throw new RlmRefusedError("rlm-posture-refused", "this host's governance or posture forbids an external provider");
     if (input.attempt !== undefined && !(Number.isInteger(input.attempt) && input.attempt >= 1)) throw new RlmRefusedError("rlm-attempt-refused", `attempt must be a positive integer, got ${String(input.attempt)}`);
-    const attempt = input.attempt ?? 1; // the contract default, applied before anything is compared
-
     if (typeof input.invocationId !== "string" || input.invocationId === "") throw new RlmRefusedError("rlm-invocation-unknown", "invocationId must be a non-empty string");
+    const attempt = input.attempt ?? 1;
 
     const svc = service();
     const db = store();
     const caller: Caller = { actor: ctx.actor, tenant: ctx.tenant };
-    const parentOwner = (await svc.getRun(caller, { runId: parentRunId })).startedBy;
-    const childPrincipal: Principal = { id: parentOwner || RLM_AGENT_ID, kind: "agent" };
+    const parent = await svc.getRun(caller, { runId: parentRunId });
     const childInput = childInputOf({ invocationId: input.invocationId, providerId: input.providerId, parent: input.parent, attempt, task: input.task as unknown as Json, authority: input.authority as unknown as Json, budget: input.budget as unknown as Json, ...(input.caseContext ? { caseContext: input.caseContext as unknown as Json } : {}) });
-    const fingerprintOfRequest = requestFingerprint(childInput);
-    const taskKey = taskKeyOf(input.task);
-
-    // An invocation recorded in the parent's state before the control stream existed (a binding, possibly still pending-start) is
-    // read-only history: it may already have dispatched, so it is never admitted again; it goes to inspection or reconciliation.
-    const legacy = readInvocationBinding(await foldRunState(svc, caller, parentRunId), input.invocationId);
-    if (legacy && !(await readControl(db, parentRunId)).invocations.has(input.invocationId)) throw new RlmRefusedError("rlm-invocation-ambiguous", `invocation ${input.invocationId} was recorded before the RLM control stream existed; inspect or reconcile it, a retry needs a new invocationId`);
-
-    // Admission: one compare-and-set on the control stream. A reuse of an invocationId resolves to the admitted record and must
-    // present the same attempt and the same request; a new one needs every predecessor attempt of the same task resolved by
-    // positive evidence. Nothing here reads generic run state.
-    const admitted = await decideControl(db, parentRunId, async (state) => {
-      const held = state.invocations.get(input.invocationId);
-      if (held) {
-        if (held.attempt !== attempt) throw new RlmRefusedError("rlm-invocation-ambiguous", `invocation ${input.invocationId} already holds attempt ${held.attempt}; a retry needs a new invocationId, grant and reservationRef`);
-        if (held.requestFingerprint !== fingerprintOfRequest) throw new RlmRefusedError("rlm-invocation-ambiguous", `invocation ${input.invocationId} was admitted for a different request; a different request needs a new invocationId`);
-        return { events: [], result: held };
-      }
-      const parent = await svc.getRun(caller, { runId: parentRunId });
-      const withdrawn = parent.status === "cancelled" ? `parent run ${parentRunId} was cancelled` : withdrawnReason(state, input.invocationId);
-      if (withdrawn) throw new RlmRefusedError("rlm-authority-exceeds-parent", `${withdrawn}; no new dispatch`);
-      for (const other of state.invocations.values()) {
-        if (other.taskKey !== taskKey) continue;
-        if (!(await attemptResolved(svc, caller, other))) throw new RlmRefusedError("rlm-attempt-refused", `attempt ${other.invocationId} for this task is unresolved; reconcile or cancel it (and settle its provider cancel) before a new attempt`);
-      }
-      const childRunId = crypto.randomUUID();
-      const fold: RlmInvocationFold = {
-        invocationId: input.invocationId, attempt, childRunId, parentRunId, providerId: input.providerId, depth: input.parent.depth + 1, taskKey, requestFingerprint: fingerprintOfRequest,
-        budgetLimit: input.budget.limit, ...(input.budget.reservationRef ? { reservationRef: input.budget.reservationRef } : {}), admittedAt: new Date().toISOString(), protocolVersion: RLM_PROTOCOL, started: false, dispatchIntended: false,
-      };
-      return {
-        events: [{
-          eventType: RLM_EVENTS.admitted,
-          payload: { invocationId: input.invocationId, attempt, childRunId, parentRunId, providerId: input.providerId, depth: fold.depth, taskKey, requestFingerprint: fingerprintOfRequest, budgetLimit: input.budget.limit, ...(input.budget.reservationRef ? { reservationRef: input.budget.reservationRef } : {}), admittedAt: fold.admittedAt, protocolVersion: RLM_PROTOCOL, principalId: childPrincipal.id, caseContextFingerprint: fingerprint((input.caseContext ?? null) as unknown as Json) },
-          metadata: { invocationId: input.invocationId, attempt, childRunId },
-        }],
-        result: fold,
-      };
-    });
-
-    if (admitted.started) {
-      if ((await invocationStatus(svc, caller, admitted.childRunId)) === "unknown") throw new RlmRefusedError("rlm-invocation-ambiguous", `invocation ${input.invocationId} is ambiguous; reconcile it before retrying`);
-      return { invocationId: input.invocationId, runId: admitted.childRunId, status: "admitted" };
+    await ensureLegacyImported(db, svc, caller, parentRunId);
+    const admitted = unwrap(
+      await execute(db, parentRunId, () => ({
+        kind: "Admit",
+        parentCancelledNow: parent.status === "cancelled",
+        facts: {
+          invocationId: input.invocationId, attempt, childRunId: crypto.randomUUID(), taskKey: taskKeyOf(input.task), providerId: input.providerId, requestFingerprint: requestFingerprint(childInput),
+          principalId: parent.startedBy || RLM_AGENT_ID, principalKind: "agent", caseContextFingerprint: fingerprint((input.caseContext ?? null) as unknown as Json), depth: input.parent.depth + 1,
+          budgetLimit: input.budget.limit, ...(input.budget.reservationRef ? { reservationRef: input.budget.reservationRef } : {}), request: childInput,
+        },
+      })),
+    );
+    const a = admitted.attempt ?? admitted.state.attempts.get(input.invocationId)!;
+    if (a.phase !== "admitted") {
+      if ((await statusOf(svc, caller, a)).status === "unknown") throw new RlmRefusedError("rlm-invocation-ambiguous", `invocation ${input.invocationId} is ambiguous; reconcile it before retrying`);
+      return { invocationId: input.invocationId, runId: a.childRunId, status: "admitted" };
     }
-    if (admitted.cancel) throw new RlmRefusedError("rlm-attempt-refused", `invocation ${input.invocationId} was cancelled before it started`);
-
-    // The child principal is derived from the parent run's starter (recorded in the admission); a provider never supplies one (D4.2).
-    // The start is validated against the admission by the service itself, which also binds the child to it in the same commit as
-    // `run.started`. A start that loses a compare-and-set to an UNRELATED control event (another invocation's revocation, say)
-    // is decided again: it is retried while this invocation is still admitted.
-    let startError: unknown;
-    for (let tries = 0; tries < 8; tries++) {
-      try {
-        await svc.startRun(
-          { actor: childPrincipal, tenant: ctx.tenant },
-          { agent: RLM_AGENT_ID, input: childInput, idempotencyKey: structuredKey("rlm.start", parentRunId, input.invocationId, String(attempt), admitted.childRunId), correlationId: `rlm:${parentRunId}:${input.invocationId}`, ...(input.caseContext ? { caseContext: input.caseContext } : {}) },
-        );
-        startError = undefined;
-        break;
-      } catch (error) {
-        startError = error;
-        const control = await readControl(db, parentRunId);
-        const now = control.invocations.get(input.invocationId);
-        if (now?.cancel) throw new RlmRefusedError("rlm-attempt-refused", `invocation ${input.invocationId} was cancelled before it started`);
-        if (now?.started) { startError = undefined; break; }
-        // Only a lost compare-and-set (the service says so) is decided again; any other failure is the caller's to see.
-        if (withdrawnReason(control, input.invocationId) || !/changed while it was starting/.test(error instanceof Error ? error.message : String(error))) throw error;
-      }
+    // The child is started by the effect runner, after `admitted` committed (and only if nothing withdrew it since).
+    const errors = await effects.reconcile(parentRunId);
+    const now = (await readParent(db, parentRunId)).attempts.get(input.invocationId)!;
+    if (now.phase === "admitted") {
+      if (now.cancel) throw new RlmRefusedError("rlm-attempt-refused", `invocation ${input.invocationId} was cancelled before it started`);
+      const startError = errors.get(input.invocationId);
+      if (startError) throw startError;
+      throw new RlmRefusedError("rlm-attempt-refused", `invocation ${input.invocationId} could not start its child`);
     }
-    if (startError) throw startError;
-    return { invocationId: input.invocationId, runId: admitted.childRunId, status: "admitted" };
+    return { invocationId: input.invocationId, runId: now.childRunId, status: "admitted" };
+  };
+
+  /** The attempt a caller names: from the aggregate, or an unimported pre-change binding (inspect-only). */
+  const lookup = async (input: { invocationId: string; parentRunId?: string }, ctx: HandlerContext, what: string, release: boolean): Promise<{ parentRunId: string; attempt: Attempt; caller: Caller }> => {
+    const svc = service();
+    const db = store();
+    const caller: Caller = { actor: ctx.actor, tenant: ctx.tenant };
+    const parentRunId = await parentFor(svc, caller, input, ctx.runId, what);
+    if (release || true) await ensureLegacyImported(db, svc, caller, parentRunId);
+    const state = await readParent(db, parentRunId);
+    const attempt = state.attempts.get(input.invocationId);
+    if (!attempt) throw new RlmRefusedError("rlm-invocation-unknown", `invocation ${input.invocationId} is not recorded on run ${parentRunId}`);
+    return { parentRunId, attempt, caller };
   };
 
   const inspect = async (raw: unknown, ctx: HandlerContext): Promise<Json> => {
+    listen();
     const input = (raw ?? {}) as RlmInspectInput;
+    const { attempt, caller } = await lookup(input, ctx, "inspection", false);
     const svc = service();
-    const caller: Caller = { actor: ctx.actor, tenant: ctx.tenant };
-    const { inv } = await invocationFor(store(), svc, caller, input, ctx.runId, "inspection");
-    // One lookup of the child: status and summary come from the same run.
-    const status = await statusOf(svc, caller, inv);
-    const summary = inv.started && inv.childRunId ? await childSummary(svc, caller, inv.childRunId) : {};
-    const outcome = summary.outcome && typeof summary.outcome === "object" && !Array.isArray(summary.outcome) ? (summary.outcome as Record<string, Json>) : {};
-    const reported = (outcome.payment as unknown as RlmPayment | undefined) ?? DEFAULT_PAYMENT;
-    // An unbounded limit cannot be bounded: the recorded spend is authoritative-unknown, never the provider's number (D4.5).
-    const payment: RlmPayment = inv.budgetLimit === "unknown" ? { currency: reported.currency, spent: "unknown", basis: "unknown-budget-limit" } : reported;
-    const isolation = typeof outcome.isolation === "string" ? outcome.isolation : "none";
-    const evidence = Array.isArray(outcome.evidence) ? outcome.evidence : [];
-    const resultRef = typeof outcome.resultRef === "string" ? outcome.resultRef : undefined;
+    if (attempt.legacy) {
+      // Inspect-only: the child's own status when it can be seen, always labelled unverified; nothing is read as RLM evidence.
+      const seen = attempt.childRunId ? await statusOf(svc, caller, attempt) : { status: "unknown" as RlmInvocationStatus };
+      return { status: seen.status, evidence: ["legacy-unverified"], payment: DEFAULT_PAYMENT, providerId: attempt.providerId, isolation: "none", lastEventAt: attempt.admittedAt } as unknown as Json;
+    }
+    const seen = await statusOf(svc, caller, attempt);
+    const child = seen.child;
+    const outcome = child?.outcome ?? {};
+    const view = child?.view;
+    // Evidence is resolved from the recorded view, never copied: an erased view shows as erased.
+    const reported = view?.payment ?? DEFAULT_PAYMENT;
+    const payment: RlmPayment = attempt.budgetLimit === "unknown" ? { currency: reported.currency, spent: "unknown", basis: "unknown-budget-limit" } : reported;
+    const notes = Array.isArray(outcome.notes) ? (outcome.notes as string[]) : [];
     return {
-      status,
-      ...(resultRef ? { resultRef } : {}),
-      evidence,
+      status: seen.status,
+      ...(view?.resultRef && outcome.status === "completed" ? { resultRef: view.resultRef } : {}),
+      evidence: [...(view?.evidence ?? []), ...notes],
       payment,
-      providerId: inv.providerId,
-      isolation,
-      lastEventAt: summary.lastEventAt ?? inv.admittedAt,
+      providerId: attempt.providerId,
+      isolation: view?.isolation ?? "none",
+      lastEventAt: child?.lastEventAt ?? attempt.admittedAt,
       ...(outcome.reconciled === true ? { reconciled: true } : {}),
     } as unknown as Json;
   };
 
   const cancel = async (raw: unknown, ctx: HandlerContext): Promise<Json> => {
+    listen();
     const input = (raw ?? {}) as RlmCancelInput;
+    const reason = input.reason || "rlm.cancel";
+    const found = await lookup(input, ctx, "cancellation", true);
     const svc = service();
     const db = store();
-    const caller: Caller = { actor: ctx.actor, tenant: ctx.tenant };
-    const reason = input.reason || "rlm.cancel";
-    const found = await invocationFor(db, svc, caller, input, ctx.runId, "cancellation");
-    const { parentRunId } = found;
-    let inv = found.inv;
-    const status = await statusOf(svc, caller, inv);
-    const terminal = isTerminalInvocationStatus(status);
-    // Already finished, except a child our own cancel closed (or one cancelled elsewhere) whose provider cancel never settled:
-    // that retry asks the provider again, and only that.
-    if (terminal && !(status === "cancelled" && !cancelSettledOk(inv))) return { status: "already-terminal" } as unknown as Json;
-
-    if (found.legacy) {
-      // An invocation from before the control stream: cancel the child, ask the provider (it may have dispatched), no record.
-      if (inv.childRunId && !terminal) await svc.cancelRun(caller, { runId: inv.childRunId, reason, idempotencyKey: structuredKey("rlm.cancel", parentRunId, inv.childRunId) });
-      let providerCancel: "cancelled" | "failed" = "cancelled";
-      let error: string | undefined;
-      try {
-        const registered = options.registry.get(inv.providerId);
-        if (!registered) throw new Error("provider is not registered");
-        await registered.provider.cancel(inv.childRunId, reason);
-      } catch (cause) {
-        providerCancel = "failed";
-        error = safeErrorClass(cause);
+    const { parentRunId, caller } = found;
+    let a = found.attempt;
+    if (a.legacy) {
+      // A pre-change attempt is never driven: the child run is cancelled if it is verifiably this parent's pre-change child, and the
+      // attempt is released once the child is seen terminal (or, for an unverifiable entry, by the parent owner's explicit cancel).
+      const seen = a.childRunId ? await statusOf(svc, caller, a) : { status: "unknown" as RlmInvocationStatus };
+      if (a.childRunId && !isTerminalInvocationStatus(seen.status)) {
+        const first = await svc.getRun(caller, { runId: a.childRunId }).catch(() => undefined);
+        if (first && first.agent === RLM_AGENT_ID) await svc.cancelRun(caller, { runId: a.childRunId, reason, idempotencyKey: `rlm.cancel.legacy:${fingerprint([parentRunId, a.childRunId] as unknown as Json)}` }).catch(() => undefined);
       }
-      return { status: "cancelled", dispatched: true, providerCancel, ...(error ? { error } : {}) } as unknown as Json;
+      unwrap(await execute(db, parentRunId, { kind: "ReleaseLegacy", invocationId: a.invocationId }));
+      return { status: "cancelled", dispatched: false, providerCancel: "not-dispatched" } as unknown as Json;
     }
-
-    // 1. The request is durable BEFORE the child is closed: a concurrent retry sees "cancel requested" and waits for its settlement.
-    inv = await decideControl(db, parentRunId, (state) => {
-      const current = state.invocations.get(input.invocationId)!;
-      return current.cancel ? { events: [], result: current } : { events: [{ eventType: RLM_EVENTS.cancelRequested, payload: { invocationId: input.invocationId, attempt: current.attempt, reason }, metadata: { invocationId: input.invocationId, attempt: current.attempt } }], result: current };
-    });
-    inv = (await readControl(db, parentRunId)).invocations.get(input.invocationId)!;
-    // 2. Cancel the child (it may have been started concurrently: the fold is re-read). A cancelled child cannot dispatch later:
-    //    its dispatch intent is a compare-and-set on the stream this request just advanced.
-    if (inv.started && !terminal) await svc.cancelRun(caller, { runId: inv.childRunId, reason, idempotencyKey: structuredKey("rlm.cancel", parentRunId, inv.childRunId) });
-    inv = (await readControl(db, parentRunId)).invocations.get(input.invocationId)!;
-    // 3. Only now is "was it dispatched" a settled question.
-    let outcome: "cancelled" | "not-dispatched" | "failed" = "not-dispatched";
-    let errorClass: string | undefined;
-    if (inv.dispatchIntended) {
-      try {
-        const registered = options.registry.get(inv.providerId);
-        if (!registered) throw new Error("provider is not registered");
-        await registered.provider.cancel(inv.childRunId, reason);
-        outcome = "cancelled";
-      } catch (cause) {
-        outcome = "failed";
-        errorClass = safeErrorClass(cause);
-      }
-    }
-    // 4. The settlement (a later retry appends its own; the last one counts).
-    await settleCancellation(db, parentRunId, inv.invocationId, inv.attempt, outcome, errorClass);
-    return { status: "cancelled", dispatched: inv.dispatchIntended, providerCancel: outcome, ...(errorClass ? { error: errorClass } : {}) } as unknown as Json;
+    const before = await statusOf(svc, caller, a);
+    // Finished already (completed, failed, cancelled): nothing to do, unless its cancellation is unsettled (then it is retried from facts).
+    const settledOk = a.cancel?.settled && (a.cancel.settled.outcome === "cancelled" || a.cancel.settled.outcome === "not-dispatched");
+    if (isReleased(a) || (isTerminalInvocationStatus(before.status) && !a.cancel && !(a.phase === "dispatching" && !a.aborted && !a.accepted)) || (settledOk && isTerminalInvocationStatus(before.status))) return { status: "already-terminal" } as unknown as Json;
+    unwrap(await execute(db, parentRunId, { kind: "RequestCancel", invocationId: a.invocationId, reason }));
+    await effects.reconcile(parentRunId);
+    a = (await readParent(db, parentRunId)).attempts.get(a.invocationId)!;
+    const settled = a.cancel?.settled;
+    return { status: "cancelled", dispatched: a.phase === "dispatching" && !a.aborted, providerCancel: settled?.outcome === "cancelled" ? "cancelled" : settled?.outcome === "failed" ? "failed" : "not-dispatched", ...(settled?.errorClass ? { error: settled.errorClass } : {}) } as unknown as Json;
   };
 
   return {
@@ -518,52 +655,27 @@ interface RlmChildInput {
   readonly caseContext?: RlmInvokeRequest["caseContext"];
 }
 
-const toOutcome = (payload: {
-  status: RlmInvocationStatus;
-  resultRef?: string;
-  evidence?: readonly Json[];
-  payment?: RlmPayment;
-  isolation?: string;
-  reconciled?: boolean;
-  /** The outcome was recorded but the provider is not confirmed stopped: it is not evidence that the attempt is finished. */
-  unsettled?: boolean;
-}): Json =>
-  toJson({
-    status: payload.status,
-    resultRef: payload.resultRef ?? null,
-    evidence: payload.evidence ?? [],
-    payment: payload.payment ?? DEFAULT_PAYMENT,
-    isolation: payload.isolation ?? "none",
-    ...(payload.reconciled ? { reconciled: true } : {}),
-    ...(payload.unsettled ? { unsettled: true } : {}),
-  });
+/** An outcome record: constants and a REFERENCE to the view step; evidence is resolved from that step, never copied. */
+const outcomeRecord = (o: { status: RlmInvocationStatus; viewStep?: string; notes?: readonly string[]; reconciled?: boolean }): Json =>
+  toJson({ status: o.status, viewStep: o.viewStep ?? null, notes: o.notes ?? [], ...(o.reconciled ? { reconciled: true } : {}) });
 
 /** Thrown inside the dispatch-result step on re-entry, where the provider must not be invoked again. */
 class ReentryWithoutResult extends Error {}
 
 interface DispatchRecord {
   readonly returned: boolean;
-  /** The provider threw `RlmProviderRefusal`: it declared it did nothing. Only its bounded code is recorded. */
   readonly refused?: boolean;
   readonly refusalCode?: string;
-  /** A redacted error class for an ambiguous throw; the message is never recorded. */
   readonly errorClass?: string;
 }
 
-const unverifiedView = (note: string): Json =>
-  toJson({ status: "unknown", evidence: [note], payment: DEFAULT_PAYMENT, isolation: "none", lastEventAt: new Date().toISOString() });
-
-const RESERVED_EMIT = /^rlm\.(outcome|dispatch\.)/;
-
 /**
- * The `agent.rlm` child run. It dispatches only for an invocation the control stream admitted, for exactly this run and this
- * request; it records its dispatch intent with a compare-and-set on that stream (so a cancel or revocation that commits first
- * wins), then calls `provider.invoke` at most once for one (invocationId, attempt). A re-entry that finds an intent without a
- * recorded result (resume, restart, lost response) never invokes again; it inspects the original invocation and either
- * completes with a verified result, closes failed on a known failure, or parks on the existing `ambiguous-invocation`
- * continuation. A history without the protocol marker (a pre-change child) is never dispatched: it goes straight to inspection.
- * A provider throws `RlmProviderRefusal` to say it definitely did nothing; any other throw is ambiguous. The outcome is a
- * recorded step and the provider receives a frozen facade, not the raw context.
+ * The `agent.rlm` child run: a sequence of aggregate commands around one guarded provider call. It dispatches only for a child that
+ * carries the protocol marker (a pre-change history is only inspected, then reconciled). `IntendDispatch` is the fence: a compare-and-set
+ * that commits only if no cancel, revocation or parent cancellation was ordered first; only then is the provider called, and the
+ * provider's cancel (if one is later requested) is delivered by the effect runner from state. A provider throws `RlmProviderRefusal`
+ * to say it definitely did nothing; any other throw is ambiguous. The provider gets a frozen facade, and everything it returns passes
+ * through one guarded snapshot.
  *
  * BREAKING (#113): `getService` and `getStore` are required for a dispatch; without them the agent fails closed.
  */
@@ -578,217 +690,165 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
       if (!entry) throw new RlmRefusedError("rlm-provider-unknown", `provider ${child.providerId} is not registered`);
       const attempt = child.attempt ?? 1;
       const request: RlmInvokeRequest = {
-        invocationId: child.invocationId,
-        providerId: child.providerId,
-        runId: child.runId,
-        depth: child.depth,
-        maxDepth: child.maxDepth,
-        attempt,
-        task: child.task,
-        authority: child.authority,
-        budget: child.budget,
+        invocationId: child.invocationId, providerId: child.providerId, runId: child.runId, depth: child.depth, maxDepth: child.maxDepth, attempt, task: child.task, authority: child.authority, budget: child.budget,
         ...(child.caseContext ? { caseContext: child.caseContext } : {}),
       };
       const caller: Caller = { actor: ctx.actor, tenant: ctx.tenant };
       const myFingerprint = requestFingerprint(input);
+      const store = options.getStore?.();
+      const service = options.getService?.();
+      if (!store || !service) throw new RlmRefusedError("rlm-authority-exceeds-parent", "the parent's authority cannot be verified (no service or store); no dispatch");
+      const command = async (c: Command): Promise<Outcome> => execute(store, child.runId, c);
+      const abort = (reason: string): Promise<Outcome> => command({ kind: "RecordDispatchAborted", invocationId: child.invocationId, reason });
 
-      // Everything a dispatch needs to still be true, read in this order: signal, this run's status, the parent's status, and the
-      // control stream LAST (it is the record a cancel or revocation is ordered on). Returns the control state it read.
-      const assertDispatchable = async (): Promise<RlmControlState> => {
-        if (ctx.signal.aborted) throw new Error("cancelled before dispatch");
-        const service = options.getService?.();
-        const store = options.getStore?.();
-        if (!service || !store) throw new RlmRefusedError("rlm-authority-exceeds-parent", "the parent's authority cannot be verified (no service or store); no dispatch");
-        const own = await service.getRun(caller, { runId: ctx.runId });
-        if (own.status === "cancelled") throw new Error("cancelled before dispatch (this run was cancelled)");
-        const parent = await service.getRun(caller, { runId: child.runId });
-        if (parent.status === "cancelled") throw new RlmRefusedError("rlm-authority-exceeds-parent", `parent run ${child.runId} was cancelled; no new dispatch`);
-        const control = await readControl(store, child.runId);
-        const inv = control.invocations.get(child.invocationId);
-        if (!inv || inv.childRunId !== ctx.runId || !inv.started || inv.requestFingerprint !== myFingerprint) throw new RlmRefusedError("rlm-authority-exceeds-parent", `no admission names this run and this request for invocation ${child.invocationId}; no dispatch`);
-        const withdrawn = withdrawnReason(control, child.invocationId);
-        if (withdrawn) throw new RlmRefusedError("rlm-authority-exceeds-parent", `${withdrawn}; no new dispatch`);
-        if (inv.cancel) throw new Error(`cancelled before dispatch (${inv.cancel.reason})`);
-        if (ctx.signal.aborted) throw new Error("cancelled before dispatch");
-        return control;
+      // Replay is governed by the accepted outcome: once it exists the child completes from it, with no provider lookup and no view.
+      {
+        const state = await readParent(store, child.runId);
+        const held = state.attempts.get(child.invocationId);
+        if (held?.accepted && !held.legacy) {
+          const done = (await ctx.step("rlm.outcome", async () => outcomeRecord({ status: held.accepted!.status as RlmInvocationStatus }))) as unknown as { rlmOutcome?: Record<string, Json> };
+          void done;
+          return { runId: ctx.runId, status: held.accepted.status, ...(held.disposition ? { reconciled: true } : {}) } as unknown as Json;
+        }
+      }
+      const record = (o: Parameters<typeof outcomeRecord>[0]): Promise<Json> => ctx.step("rlm.outcome", async () => toJson({ rlmOutcome: outcomeRecord(o) }));
+      const accept = async (status: RlmInvocationStatus, observed: "terminal" | "operator", viewStep?: string): Promise<void> => {
+        unwrap(await command({ kind: "AcceptOutcome", invocationId: child.invocationId, status, observed, ...(viewStep ? { viewRef: viewStep } : {}) }));
       };
-      const markNeverInvoked = async (): Promise<void> => {
-        const store = options.getStore?.();
-        if (!store || legacy) return;
-        await decideControl(store, child.runId, (state) => {
-          const inv = state.invocations.get(child.invocationId);
-          if (!inv || inv.neverInvoked) return { events: [], result: undefined };
-          return { events: [{ eventType: RLM_EVENTS.dispatchAborted, payload: { invocationId: child.invocationId, attempt }, metadata: { invocationId: child.invocationId, attempt } }], result: undefined };
-        }).catch(() => undefined);
-      };
-      // The outcome is a named step, never an emit: an emit id is a counter a provider's own emits can shift.
-      const record = (outcome: Json): Promise<Json> => ctx.step("rlm.outcome", async () => toJson({ rlmOutcome: outcome }));
-      let legacy = false;
-      // Positive evidence that this attempt is finished is an event on the control stream (idempotent: once).
-      const accept = async (status: RlmInvocationStatus): Promise<void> => {
-        const store = options.getStore?.();
-        if (!store || legacy) return;
-        await decideControl(store, child.runId, (state) => {
-          const inv = state.invocations.get(child.invocationId);
-          if (!inv || inv.accepted) return { events: [], result: undefined };
-          return { events: [{ eventType: RLM_EVENTS.outcomeAccepted, payload: { invocationId: child.invocationId, attempt, status }, metadata: { invocationId: child.invocationId, attempt } }], result: undefined };
-        });
-      };
-      // A provider gets a frozen facade of the context, never the context itself: nothing is reachable through a prototype, it
-      // cannot emit the reserved events, write a reserved step or wait on a reserved id.
-      const facade: RunContext = {
-        runId: ctx.runId, agent: ctx.agent, tenant: ctx.tenant, scopeId: ctx.scopeId, correlationId: ctx.correlationId, actor: ctx.actor, signal: ctx.signal,
-        step: async <T extends Json>(id: string, fn: () => T | Promise<T>): Promise<T> => {
-          if (id.startsWith("rlm.")) throw new Error(`step: id ${id} is reserved for the rlm agent`);
-          return ctx.step(id, fn);
-        },
-        emit: async (eventType: string, payload: Json): Promise<void> => {
-          if (RESERVED_EMIT.test(eventType)) throw new Error(`emit: event type ${eventType} is reserved for the rlm agent`);
-          return ctx.emit(eventType, payload);
-        },
-        invoke: (capability, payload, opts) => ctx.invoke(capability, payload, opts),
-        artifact: (artifact) => ctx.artifact(artifact),
-        waitFor: async (id, spec) => {
-          if (id.startsWith("ambiguous:") || id.startsWith("rlm.")) throw new Error(`waitFor: id ${id} is reserved for the rlm agent`);
-          return ctx.waitFor(id, spec);
-        },
-        recall: (id, query) => ctx.recall(id, query),
-        state: (id) => ctx.state(id),
-        sharedState: (id) => ctx.sharedState(id),
-        updateSharedState: (id, update) => ctx.updateSharedState(id, update),
-        remoteOffers: (id) => ctx.remoteOffers(id),
-        invokeRemoteOffer: (id, offerId, payload, opts) => ctx.invokeRemoteOffer(id, offerId, payload, opts),
-      };
-      const providerCtx: RunContext = Object.freeze(facade);
 
-      // 1. Intent, a compare-and-set on the control stream. `fresh` is true only in the pass that commits it.
+      // 1. Intent: only for a history this protocol admitted, with a provider still available at execution time, and only if the
+      //    aggregate lets the intent commit (nothing withdrawn it first). `fresh` is true only in the pass that commits it.
       let fresh = false;
-      const identity = { invocationId: child.invocationId, providerId: child.providerId, attempt, parentRunId: child.runId };
+      let legacy = false;
       await ctx.step("rlm.dispatch.intent", async () => {
         if (ctx.signal.aborted) throw new Error("cancelled before dispatch");
-        const store = options.getStore?.();
-        if (!store) throw new RlmRefusedError("rlm-authority-exceeds-parent", "the parent's authority cannot be verified (no store); no dispatch");
-        // Only a history this protocol admitted may dispatch: a child without the marker (even one with nothing but run.started,
-        // whose provider may already have acted before the worker died) goes to inspection.
         const first = (await store.readStream(runStream(ctx.runId)))[0];
-        if ((first?.metadata as { rlmProtocol?: unknown } | undefined)?.rlmProtocol !== RLM_PROTOCOL) {
-          legacy = true;
-          return toJson({ ...identity, legacy: true });
+        if ((first?.metadata as { rlmProtocol?: unknown } | undefined)?.rlmProtocol !== RLM_PROTOCOL) return toJson({ legacy: true });
+        const live = options.registry.get(child.providerId);
+        if (!live || live.availability?.status === "unavailable") {
+          await abort("the provider is unavailable at execution time");
+          throw new RlmRefusedError("rlm-provider-unavailable", `provider ${child.providerId} is not available to dispatch`);
         }
-        for (;;) {
-          const control = await assertDispatchable();
-          // An intent committed by a pass that died before recording this step: the provider may have been called.
-          if (control.invocations.get(child.invocationId)!.dispatchIntended) return toJson({ ...identity, replayed: true });
-          try {
-            await appendControl(store, child.runId, control.version, [{ eventType: RLM_EVENTS.dispatchIntended, payload: { invocationId: child.invocationId, attempt, childRunId: ctx.runId }, metadata: { invocationId: child.invocationId, attempt, childRunId: ctx.runId } }]);
-            fresh = true;
-            return toJson({ ...identity, intendedAt: new Date().toISOString() });
-          } catch (error) {
-            if (!(error instanceof ConcurrencyError)) throw error; // a cancel, a revocation or another writer moved the stream: decide again
-          }
+        const outcome = await command({ kind: "IntendDispatch", invocationId: child.invocationId, requestFingerprint: myFingerprint, childRunId: ctx.runId });
+        if (!outcome.ok) {
+          if (outcome.refusal.code === "withdrawn") await abort(outcome.refusal.reason);
+          throw refusedFrom(outcome.refusal);
         }
+        // `committed`: this very call appended the intent. Otherwise an earlier pass committed it and died before recording this step: the
+        // provider may have been called, so this pass must not call it again.
+        fresh = outcome.committed;
+        return toJson({ intended: true });
+      }).then((step) => {
+        legacy = isObject(step as Json) && (step as { legacy?: boolean }).legacy === true;
       });
-      if (!legacy) {
-        // A replayed legacy step: the marker is on the run's own first event.
-        const first = (await options.getStore?.()?.readStream(runStream(ctx.runId)))?.[0];
-        legacy = (first?.metadata as { rlmProtocol?: unknown } | undefined)?.rlmProtocol !== RLM_PROTOCOL;
-      }
 
       // 2. Dispatch, once. On re-entry the step body runs only when no result was recorded, and then refuses to invoke.
       let dispatch: DispatchRecord;
-      try {
-        dispatch = (await ctx.step("rlm.dispatch.result", async (): Promise<Json> => {
-          if (!fresh) throw new ReentryWithoutResult();
-          try {
-            await assertDispatchable(); // the last reads before the provider is reached
-          } catch (error) {
-            // Refused before the provider was called: record that positive evidence (an intent alone is not proof of a call).
-            if (!(error instanceof Halt)) await markNeverInvoked();
-            throw error;
-          }
-          try {
-            await entry.provider.invoke(request, spawn, providerCtx);
-            return toJson({ returned: true });
-          } catch (error) {
-            // Runtime control flow (cancel, shutdown, a lost write race) is not the provider's answer.
-            if (ctx.signal.aborted || error instanceof Halt) throw error;
-            if (isDefiniteProviderRefusal(error)) {
-              const code = error.code; // read once: a getter or a later reassignment cannot change what is validated
-              return toJson({ returned: false, refused: true, refusalCode: RLM_REFUSAL_CODE_PATTERN.test(code) ? code : "refused" });
+      if (legacy) dispatch = { returned: false, errorClass: "legacy-history" };
+      else {
+        try {
+          dispatch = (await ctx.step("rlm.dispatch.result", async (): Promise<Json> => {
+            if (!fresh) throw new ReentryWithoutResult();
+            // One synchronous fold-read immediately before the call: a cancel, revocation or parent cancellation ordered after the intent
+            // is delivered to the provider by the effect runner (a cancel for a run it has not started must stick), so do not start it.
+            const state = await readParent(store, child.runId);
+            const a = state.attempts.get(child.invocationId);
+            const refuse = async (message: string): Promise<never> => {
+              await abort(message); // positive evidence that the provider was never called
+              throw new Error(message);
+            };
+            if (!a || a.cancel || withdrawnReason(state, child.invocationId) || ctx.signal.aborted) return refuse("cancelled before dispatch");
+            const own = await service.getRun(caller, { runId: ctx.runId });
+            if (own.status === "cancelled") return refuse("cancelled before dispatch (this run was cancelled)");
+            try {
+              await entry.provider.invoke(request, spawn, toProviderFacade(ctx));
+              return toJson({ returned: true });
+            } catch (error) {
+              if (ctx.signal.aborted || error instanceof Halt) throw error;
+              const c = classifyThrown(error);
+              if (c.kind === "refusal") return toJson({ returned: false, refused: true, refusalCode: c.code });
+              return toJson({ returned: false, errorClass: c.errorClass });
             }
-            // Any other throw after the provider may have acted is a lost response: inspected, never retried.
-            return toJson({ returned: false, errorClass: safeErrorClass(error) });
-          }
-        })) as unknown as DispatchRecord;
-      } catch (error) {
-        if (!(error instanceof ReentryWithoutResult)) throw error;
-        dispatch = { returned: false, errorClass: "reentered-without-result" };
+          })) as unknown as DispatchRecord;
+        } catch (error) {
+          if (!(error instanceof ReentryWithoutResult)) throw error;
+          dispatch = { returned: false, errorClass: "reentered-without-result" };
+        }
       }
       if (dispatch.refused) {
-        await record(toOutcome({ status: "failed", evidence: [`provider-refused:${dispatch.refusalCode ?? "refused"}`] }));
-        await accept("failed");
+        await record({ status: "failed", notes: [`provider-refused:${dispatch.refusalCode ?? "refused"}`] });
+        await abort(`provider refused: ${dispatch.refusalCode ?? "refused"}`);
+        await accept("failed", "terminal");
         throw new Error(`provider refused the invocation (${dispatch.refusalCode ?? "refused"})`);
       }
 
-      // 3. Inspect the original invocation. Only a view accepted as this invocation's is ever written to a step; a foreign one
-      //    is replaced by a bare note. The decision to close on it is recorded WITH it, so a replay never reopens it.
+      // 3. Inspect the original invocation: one guarded snapshot, validated, and only a view accepted as this invocation's is persisted.
       const askProvider = (acceptUnnamed: boolean) => async (): Promise<Json> => {
         try {
-          const raw = await entry.provider.inspect(ctx.runId);
-          if (raw.invocationId === child.invocationId || (acceptUnnamed && raw.invocationId === undefined)) return toJson(raw);
-          return unverifiedView("foreign view ignored");
+          const snap = snapshot(await entry.provider.inspect(ctx.runId));
+          const view = asView(snap);
+          if (!view) return unverified("foreign view ignored");
+          if (view.invocationId === child.invocationId || (acceptUnnamed && view.invocationId === undefined)) return snap as Json;
+          return unverified("foreign view ignored");
         } catch (error) {
-          return unverifiedView(`inspect failed: ${safeErrorClass(error)}`);
+          return unverified(`inspect failed: ${safeErrorClass(error)}`);
         }
       };
-      // "Returned cleanly in THIS execution": a recorded return that a recovered pass merely replays is not an uninterrupted invocation.
       const invokedNow = fresh && dispatch.returned;
       const recorded = (await ctx.step("rlm.dispatch.view", async () => {
-        const raw = (await askProvider(invokedNow)()) as unknown as InvocationView;
-        const tied = raw.invocationId === child.invocationId || (invokedNow && raw.invocationId === undefined);
-        return toJson({ view: raw as unknown as Json, closed: tied && isTerminalInvocationStatus(raw.status) });
-      })) as unknown as { view: InvocationView; closed: boolean };
-      const view = recorded.view;
-      const closed = recorded.closed;
+        const snap = await askProvider(invokedNow)();
+        const view = asView(snap)!;
+        const tied = view.invocationId === child.invocationId || (invokedNow && view.invocationId === undefined);
+        return toJson({ view: snap, closed: tied && isTerminalInvocationStatus(view.status) });
+      })) as unknown as { view: Json; closed: boolean };
+      const view = asView(recorded.view) ?? asView(unverified("foreign view ignored"))!;
       const threw = dispatch.errorClass ? [`provider-invoke-threw:${dispatch.errorClass}`] : [];
-      if (!closed) {
-        const resolution = (await ctx.waitFor(`ambiguous:${child.invocationId}`, {
-          type: "ambiguous-invocation",
-          condition: { kind: "ambiguous_invocation", capability: RLM_CAPABILITIES.invoke, invocationId: child.invocationId, providerId: child.providerId },
-          payload: toJson({ invocationId: child.invocationId, providerId: child.providerId, runId: ctx.runId }),
-        })) as { readonly failure?: unknown; readonly result?: unknown; readonly override?: unknown } | null;
-        // Reconcile against what the provider says now, not the snapshot taken before the wait (recorded for replay).
-        const latest = (await ctx.step("rlm.reconcile.view", askProvider(false))) as unknown as InvocationView;
-        const latestTied = latest.invocationId === child.invocationId;
-        const failed = !!resolution?.failure;
-        const explicit = failed || (resolution?.result !== undefined && resolution.result !== null);
-        // A view that does not name this invocation is foreign: none of its spend or evidence is recorded against it.
-        const evidence = latestTied ? [...latest.evidence, `provider-view:${latest.status}`, ...threw] : ["foreign view ignored", ...threw];
-        if (!explicit) {
-          // Invalid input is not proof the provider stopped: the attempt is finished only when the provider is confirmed terminal (or is
-          // stopped now); otherwise the outcome is recorded as unsettled and the attempt stays unresolved (it blocks a new attempt).
-          const stopped = (latestTied && isTerminalInvocationStatus(latest.status)) || (await entry.provider.cancel(ctx.runId, "reconciliation stated no outcome").then(() => true, () => false));
-          await record(toOutcome({ status: "failed", evidence: [...evidence, "reconciliation stated no outcome"], reconciled: true, ...(stopped ? {} : { unsettled: true }) }));
-          if (stopped) await accept("failed");
-          throw new RlmRefusedError("rlm-invocation-ambiguous", `reconciliation of ${child.invocationId} must state an explicit result or failure`);
-        }
-        // An operator's claim of success never overrides a tied provider view that says it did not succeed, unless the
-        // operator says so explicitly; the disagreement is recorded either way.
-        const contradicted = !failed && latestTied && ["failed", "timedOut", "cancelled"].includes(latest.status);
-        if (contradicted && resolution?.override !== true) {
-          await record(toOutcome({ status: "failed", evidence: [...evidence, `operator result contradicts provider-view:${latest.status}`], payment: latest.payment, isolation: latest.isolation, reconciled: true }));
-          await accept("failed");
-          throw new RlmRefusedError("rlm-invocation-ambiguous", `the operator result for ${child.invocationId} contradicts the provider's ${latest.status} view; override: true must be supplied in the original resolution (this invocation is now closed failed)`);
-        }
-        const status: RlmInvocationStatus = failed ? "failed" : "completed";
-        const finalEvidence = contradicted ? [...evidence, `operator override of provider-view:${latest.status}`] : failed && latestTied && latest.status === "completed" ? [...evidence, "operator failure contradicts provider-view:completed"] : evidence;
-        await record(toOutcome({ status, evidence: finalEvidence, ...(latestTied ? { payment: latest.payment, isolation: latest.isolation, ...(latest.resultRef && status === "completed" ? { resultRef: latest.resultRef } : {}) } : {}), reconciled: true }));
-        await accept(status);
-        return { runId: ctx.runId, status, reconciled: true };
+      if (recorded.closed) {
+        await record({ status: view.status, viewStep: "rlm.dispatch.view", notes: threw });
+        await accept(view.status, "terminal", "rlm.dispatch.view");
+        return { runId: ctx.runId, status: view.status };
       }
-      await record(toOutcome({ status: view.status, evidence: [...view.evidence, ...threw], payment: view.payment, isolation: view.isolation, ...(view.resultRef ? { resultRef: view.resultRef } : {}) }));
-      await accept(view.status);
-      return { runId: ctx.runId, status: view.status };
+
+      // 4. Ambiguous: park for an operator. The operator's word is a disposition; only the provider's own terminal state, or a settled
+      //    cancel, releases the task.
+      const resolution = (await ctx.waitFor(`ambiguous:${child.invocationId}`, {
+        type: "ambiguous-invocation",
+        condition: { kind: "ambiguous_invocation", capability: RLM_CAPABILITIES.invoke, invocationId: child.invocationId, providerId: child.providerId },
+        payload: toJson({ invocationId: child.invocationId, providerId: child.providerId, runId: ctx.runId }),
+      })) as { readonly failure?: unknown; readonly result?: unknown; readonly override?: unknown } | null;
+      const latestRaw = (await ctx.step("rlm.reconcile.view", async () => toJson({ view: await askProvider(false)() }))) as unknown as { view: Json };
+      const latest = asView(latestRaw.view) ?? asView(unverified("foreign view ignored"))!;
+      const latestTied = latest.invocationId === child.invocationId;
+      const providerTerminal = latestTied && isTerminalInvocationStatus(latest.status);
+      const failed = !!resolution?.failure;
+      const explicit = failed || (resolution?.result !== undefined && resolution.result !== null);
+      const notes = latestTied ? [`provider-view:${latest.status}`, ...threw] : ["foreign view ignored", ...threw];
+      const viewStep = latestTied ? "rlm.reconcile.view" : undefined;
+      unwrap(await command({ kind: "RecordOperatorDisposition", invocationId: child.invocationId, disposition: !explicit ? "none" : failed ? "failure" : "result" }));
+      const stopProvider = async (why: string): Promise<void> => {
+        if (!providerTerminal) unwrap(await command({ kind: "RequestCancel", invocationId: child.invocationId, reason: why }));
+      };
+      if (!explicit) {
+        await record({ status: "failed", notes: [...notes, "reconciliation stated no outcome"], ...(viewStep ? { viewStep } : {}), reconciled: true });
+        if (providerTerminal) await accept("failed", "terminal", viewStep);
+        else await stopProvider("reconciliation stated no outcome");
+        throw new RlmRefusedError("rlm-invocation-ambiguous", `reconciliation of ${child.invocationId} must state an explicit result or failure`);
+      }
+      const contradicted = !failed && latestTied && ["failed", "timedOut", "cancelled"].includes(latest.status);
+      if (contradicted && resolution?.override !== true) {
+        await record({ status: "failed", notes: [...notes, `operator result contradicts provider-view:${latest.status}`], ...(viewStep ? { viewStep } : {}), reconciled: true });
+        await accept("failed", "terminal", viewStep);
+        throw new RlmRefusedError("rlm-invocation-ambiguous", `the operator result for ${child.invocationId} contradicts the provider's ${latest.status} view; override: true must be supplied in the original resolution (this invocation is now closed failed)`);
+      }
+      const status: RlmInvocationStatus = failed ? "failed" : "completed";
+      const finalNotes = contradicted ? [...notes, `operator override of provider-view:${latest.status}`] : failed && latestTied && latest.status === "completed" ? [...notes, "operator failure contradicts provider-view:completed"] : notes;
+      await record({ status, notes: finalNotes, ...(viewStep ? { viewStep } : {}), reconciled: true });
+      if (providerTerminal) await accept(status, "terminal", viewStep);
+      else {
+        await accept(status, "operator", viewStep);
+        await stopProvider("operator disposition while the provider is not seen terminal");
+      }
+      return { runId: ctx.runId, status, reconciled: true };
     },
   };
 }
