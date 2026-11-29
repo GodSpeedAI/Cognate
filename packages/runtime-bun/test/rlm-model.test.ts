@@ -23,6 +23,7 @@ import type { DurableStore, Json, StoredEvent } from "@godspeedai/cognate-events
 import type { AgentDefinition, Caller, InvocationView, ProviderFacts, RlmInvokeInput, RlmInvokeRequest, RlmProvider, RunContext } from "@godspeedai/cognate-runtime-api";
 import { RLM_AGENT_ID, RLM_CAPABILITIES } from "@godspeedai/cognate-runtime-api";
 import { openSqliteStore } from "@godspeedai/cognate-store-sqlite";
+import { openPostgresStore } from "@godspeedai/cognate-store-postgres";
 import { createRlmAgent, createRlmComponent, createRlmRegistry, createRuntime, revokeRlmGrant, type RlmRegistry, type Runtime } from "../src/index.ts";
 
 const alice: Caller = { actor: { id: "alice", kind: "user" }, tenant: "tenant-a" };
@@ -57,6 +58,8 @@ class ModelProvider implements RlmProvider {
   readonly gates = new Map<string, () => void>();
   /** What `ctx.actor` looked like to the provider after it tried to mutate it. */
   readonly actorSeen: string[] = [];
+  /** When set, `cancel` throws (a provider that cannot be reached). */
+  failCancel = false;
   constructor(private readonly clock: Clock) {}
   async probe(): Promise<ProviderFacts> {
     return FACTS;
@@ -120,6 +123,11 @@ class ModelProvider implements RlmProvider {
   async cancel(runId: string): Promise<void> {
     const call: Call = { kind: "cancel", child: runId, invocationId: "", start: this.clock.now() };
     this.calls.push(call);
+    if (this.failCancel) {
+      call.end = this.clock.now();
+      call.ok = false;
+      throw new Error("provider unreachable");
+    }
     this.gates.get(runId)?.();
     const invoked = this.calls.find((c) => c.kind === "invoke" && c.child === runId);
     if (invoked && invoked.end === undefined) {
@@ -157,8 +165,10 @@ class World {
   readonly clock = new Clock();
   readonly provider = new ModelProvider(this.clock);
   readonly registry: RlmRegistry = createRlmRegistry();
-  readonly inner: DurableStore = openSqliteStore({ path: ":memory:" });
-  readonly store: DurableStore;
+  /** In-memory SQLite by default; RLM_MODEL_STORE=postgres runs the same model on PostgreSQL (COGNATE_TEST_POSTGRES_URL), where the compare-and-set is the real one. */
+  inner!: DurableStore;
+  private pg?: Awaited<ReturnType<typeof openPostgresStore>>;
+  store!: DurableStore;
   rt!: Runtime;
   parents: string[] = [];
   next: number[] = [];
@@ -172,8 +182,15 @@ class World {
   failStarts = 0;
   readonly whoami: string[] = [];
   constructor() {
+    this.registry.register({ provider: this.provider, label: "model", ...({ availability: { status: "available" } } as object) });
+  }
+  async init(): Promise<void> {
     const self = this;
     const clock = this.clock;
+    if (process.env.RLM_MODEL_STORE === "postgres") {
+      this.pg = await openPostgresStore({ url: process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/postgres", schema: `cognate_rlm_model_${crypto.randomUUID().replaceAll("-", "")}`, pollMs: 0 });
+      this.inner = this.pg.store;
+    } else this.inner = openSqliteStore({ path: ":memory:" });
     this.store = new Proxy(this.inner, {
       get(target, prop) {
         const value = Reflect.get(target, prop, target);
@@ -187,27 +204,18 @@ class World {
         };
       },
     });
-    this.registry.register({ provider: this.provider, label: "model", ...({ availability: { status: "available" } } as object) });
   }
   async open(): Promise<void> {
-    const base = () => this.rt.service;
+    if (!this.store) await this.init();
     const self = this;
-    const getService = (): Runtime["service"] =>
-      new Proxy(base(), {
-        get(target, prop) {
-          const value = Reflect.get(target, prop, target);
-          if (prop === "startRun") {
-            return async (caller: Caller, request: { agent: string }) => {
-              if (request.agent === RLM_AGENT_ID && self.failStarts > 0) {
-                self.failStarts--;
-                throw new Error("the start never happened");
-              }
-              return (value as (...a: unknown[]) => Promise<unknown>).call(target, caller, request);
-            };
-          }
-          return typeof value === "function" ? value.bind(target) : value;
-        },
-      });
+    const getService = () => this.rt.service;
+    const getStartChild = () => async (parentRunId: string, invocationId: string): Promise<unknown> => {
+      if (self.failStarts > 0) {
+        self.failStarts--;
+        throw new Error("the start never happened");
+      }
+      return (this.rt as unknown as { startRlmChild: (p: string, i: string) => Promise<unknown> }).startRlmChild(parentRunId, invocationId);
+    };
     const getStore = () => this.rt.store;
     const whoami: import("@godspeedai/cognate-kernel-api").Component = {
       id: "model-whoami",
@@ -217,13 +225,16 @@ class World {
         return {};
       }),
     };
-    const getStartChild = () => (this.rt as unknown as { startRlmChild?: unknown }).startRlmChild;
     const component = createRlmComponent({ registry: this.registry, getService, getStore, getStartChild } as never);
     const agent = createRlmAgent({ registry: this.registry, getService, getStore } as never);
     this.rt = await createRuntime({ store: { store: this.store }, policy, actions, agents: [mailboxParent, agent], components: [component, whoami] });
   }
   async close(): Promise<void> {
     await this.rt?.close().catch(() => undefined);
+    if (this.pg) {
+      await this.pg.dropSchema().catch(() => undefined);
+      await this.pg.close().catch(() => undefined);
+    }
   }
   async restart(): Promise<void> {
     await this.rt.close().catch(() => undefined);
@@ -524,7 +535,7 @@ describe("round-6 regressions", () => {
 
   test("#1 a public start cannot claim a pending admission, whatever principal it presents", async () => {
     const w = await fresh();
-    w.failStarts = 1;
+    w.failStarts = 1000; // every worker's start attempt fails: the admission stays pending
     await w.invoke(0, "a", "t1", 1);
     await w.settle();
     expect(await admittedFor(w, 0, "a")).toBe(true); // admitted, never started
@@ -571,9 +582,10 @@ describe("round-6 regressions", () => {
     expect(w.provider.calls.some((c) => c.kind === "cancel" && c.ok)).toBe(true);
   });
 
-  test("#5 an operator result while the provider still reports running does not release the task", async () => {
+  test("#5 an operator result while the provider still reports running does not release the task until the provider is confirmed stopped", async () => {
     const w = await fresh();
     w.provider.plans.set("a", "lost");
+    w.provider.failCancel = true; // the runtime asks the provider to stop; it cannot be reached
     await w.invoke(0, "a", "t1", 1);
     await w.settle();
     const wait = (await w.rt.service.listContinuations(alice, { status: "OPEN" })).find((c) => c.type === "ambiguous-invocation");
@@ -583,6 +595,12 @@ describe("round-6 regressions", () => {
     await w.invoke(0, "b", "t1", 1);
     await w.settle();
     expect(await admittedFor(w, 0, "b")).toBe(false);
+    w.provider.failCancel = false; // reachable again: a retry of the cancel settles it
+    await w.cancelChild(0, "a");
+    await w.settle();
+    await w.invoke(0, "b", "t1", 1);
+    await w.settle();
+    expect(await admittedFor(w, 0, "b")).toBe(true);
   });
 
   test("#6 a generic cancel of the child run goes through the invocation: the provider is cancelled and cannot start afterwards", async () => {
@@ -638,7 +656,7 @@ describe("round-6 regressions", () => {
 
   test("#12 a lost settlement write on a never-started attempt is settled by the retry, so a successor is admitted", async () => {
     const w = await fresh();
-    w.failStarts = 1;
+    w.failStarts = 1000;
     await w.invoke(0, "a", "t1", 1);
     await w.settle();
     let thrown = false;

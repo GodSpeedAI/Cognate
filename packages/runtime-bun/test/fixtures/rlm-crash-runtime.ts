@@ -50,7 +50,7 @@ const database = await openPostgresStore({ url, schema, pollMs: 0 });
 const registry = createRlmRegistry();
 registry.register({ provider, label: "crash" });
 let runtime: Runtime | undefined;
-// before-invoke: the child's getRun calls are: intent fence (parent), its last look (own run), then the dispatch-step fence (parent); die on the third.
+// before-invoke: the child's first getRun after its start is the read of its own status right before provider.invoke, after the intent is durable: die there.
 let childChecks = 0;
 let armed = false;
 const service = () => {
@@ -62,8 +62,7 @@ const service = () => {
       if (typeof value !== "function") return value;
       if (prop !== "startRun" && prop !== "getRun") return value.bind(target);
       return async (...args: unknown[]) => {
-        if (prop === "startRun" && (args[1] as { agent?: string }).agent === RLM_AGENT_ID) armed = true;
-        if (prop === "getRun" && armed && ++childChecks === 3) {
+        if (prop === "getRun" && armed && ++childChecks === 1) {
           console.log("INTENT-DURABLE");
           process.kill(process.pid, "SIGKILL");
         }
@@ -77,7 +76,7 @@ runtime = await createRuntime({
   agents: [parent, createRlmAgent({ registry, getService: service, getStore: () => runtime!.store })],
   policy: { authorize: () => ({ allow: true as const, policyId: "test", reason: "test" }) },
   actions: { authorize: () => ({ allow: true as const, reason: "test" }) },
-  components: [createRlmComponent({ registry, getService: service, getStore: () => runtime!.store })],
+  components: [createRlmComponent({ registry, getService: service, getStore: () => runtime!.store, getStartChild: () => async (parentRunId: string, invocationId: string) => { armed = true; return runtime!.startRlmChild(parentRunId, invocationId); } })],
   execution: { maxConcurrentRuns: 2, resourceKeys: () => [], runOwnership: { leaseMs: 500 } },
 });
 const run = await runtime.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "crash-parent" });

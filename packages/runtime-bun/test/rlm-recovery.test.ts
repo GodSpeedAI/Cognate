@@ -118,7 +118,7 @@ async function restartScenario(name: string, after: InvocationView["status"], ti
       agents: [parent, createRlmAgent({ registry, getService, getStore })],
       policy,
       actions,
-      components: [createRlmComponent({ registry, getService, getStore })],
+      components: [createRlmComponent({ registry, getService, getStore, getStartChild: () => (parentRunId: string, invocationId: string) => ref!.startRlmChild(parentRunId, invocationId) })],
       execution: { maxConcurrentRuns: 2, resourceKeys: () => [] },
     });
     ref = runtime;
@@ -265,7 +265,7 @@ async function crashScenario(mode: "after-invoke" | "before-invoke", marker: str
       agents: [parent, createRlmAgent({ registry, getService, getStore })],
       policy,
       actions,
-      components: [createRlmComponent({ registry, getService, getStore })],
+      components: [createRlmComponent({ registry, getService, getStore, getStartChild: () => (parentRunId: string, invocationId: string) => rt!.startRlmChild(parentRunId, invocationId) })],
       // A SIGKILLed owner never releases its lease: recovery proceeds when the lease lapses.
       execution: { maxConcurrentRuns: 2, resourceKeys: () => [], runOwnership: { leaseMs: 500 } },
     });

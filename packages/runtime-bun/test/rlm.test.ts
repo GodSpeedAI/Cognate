@@ -24,8 +24,7 @@ import type {
 import { foldState, RLM_AGENT_ID, RLM_CAPABILITIES, RlmProviderRefusal } from "@godspeedai/cognate-runtime-api";
 import { ConcurrencyError } from "@godspeedai/cognate-events";
 import { openSqliteStore } from "@godspeedai/cognate-store-sqlite";
-import { appendControl, controlEvent, foldControl, readControl, requestFingerprint, rlmControlStream, withdrawnReason } from "../src/rlm-control.ts";
-import { settleCancellation } from "../src/rlm.ts";
+import { buildControlEvents, commitControl, decide, emptyState, execute, foldParent, readParent, requestFingerprint, rlmControlStream, type Attempt, type Command } from "../src/rlm-invocation.ts";
 import { createRlmAgent, createRlmComponent, createRlmRegistry, createRuntime, revokeRlmGrant, type RlmProviderRegistration, type RlmRegistry, type Runtime } from "../src/index.ts";
 
 const alice: Caller = { actor: { id: "alice", kind: "user" }, tenant: "tenant-a" };
@@ -265,6 +264,15 @@ describe("RLM component (I1)", () => {
   let injectedStore: ReturnType<typeof openSqliteStore> | undefined;
   /** Extra agents mounted next to the parent and the rlm agent. */
   let extraAgents: AgentDefinition[] = [];
+  /** The runtime-internal child start, routed through the test's `startRun` hook (the runtime has no public start of agent.rlm). */
+  const seenStart = () => async (parentRunId: string, invocationId: string): Promise<unknown> => {
+    if (!rtRef) throw new Error("runtime not ready");
+    const hook = (wrap as unknown as { hooks?: Hooks } | undefined)?.hooks?.startRun;
+    const real = rtRef.startRlmChild;
+    if (!hook) return real(parentRunId, invocationId);
+    const request = { agent: RLM_AGENT_ID, input: { runId: parentRunId, invocationId }, correlationId: `rlm:${parentRunId}:${invocationId}` };
+    return (hook as (original: (...args: never[]) => unknown) => (...args: never[]) => unknown)((async () => real(parentRunId, invocationId)) as never)(alice as never, request as never);
+  };
   const seenStore = (): DurableStore => {
     if (!rtRef) throw new Error("runtime not ready");
     return rtRef.store;
@@ -295,6 +303,7 @@ describe("RLM component (I1)", () => {
       registry,
       getService: seen,
       getStore: seenStore,
+      getStartChild: seenStart,
       ...(admission ? { admission } : {}),
     });
     const agent = createRlmAgent({ registry, ...(agentSeesService ? { getService: seen, getStore: seenStore } : {}) });
@@ -562,17 +571,30 @@ describe("RLM component (I1)", () => {
     for await (const event of rt.service.events(alice, { runId })) types.push(event.eventType);
     return types;
   };
-  const controlOf = async (rt: Runtime, parentRunId: string, invocationId = INV) => (await readControl(rt.store, parentRunId)).invocations.get(invocationId);
+  /** An attempt as the old assertions read it: `started`, `dispatchIntended`, `neverInvoked` over the aggregate's phase. */
+  const shown = (a: Attempt | undefined) => (a ? Object.assign(a, { started: a.phase !== "admitted", dispatchIntended: a.phase === "dispatching", neverInvoked: a.aborted }) : undefined);
+  const controlOf = async (rt: Runtime, parentRunId: string, invocationId = INV) => shown((await readParent(rt.store, parentRunId)).attempts.get(invocationId));
   const controlTypes = async (rt: Runtime, parentRunId: string): Promise<string[]> => (await rt.store.readStream(rlmControlStream(parentRunId))).map((e) => e.eventType);
+
+  /** A parent run's first event in a bare store, and the facts of an admission: enough to drive the aggregate without a runtime. */
+  const seedParent = async (store: DurableStore, parentRunId: string): Promise<void> => {
+    await store.commit({ appends: [{ streamId: `run-${parentRunId}`, expectedVersion: 0, events: [{ eventType: "run.started", schemaVersion: 1, occurredAt: new Date().toISOString(), tenant: alice.tenant, correlationId: "c", causationId: null, runId: parentRunId, scopeId: "s", payload: {}, metadata: {} }] }] });
+  };
+  const facts = (invocationId: string, over: Partial<Record<string, unknown>> = {}) => ({ invocationId, attempt: 1, childRunId: `child-${invocationId}`, taskKey: "task", providerId: "x", requestFingerprint: "f", principalId: "alice", principalKind: "agent", caseContextFingerprint: "c", depth: 1, budgetLimit: "unknown" as const, request: {} as Json, ...over });
+  const run = async (store: DurableStore, parent: string, command: Command) => {
+    const outcome = await execute(store, parent, command);
+    if (!outcome.ok) throw outcome.refusal;
+    return outcome.state;
+  };
   /** Runs `before` with every commit's events (stream id and event) before the commit is applied, on an injected in-memory store. */
-  const hookStore = (before: (events: { streamId: string; eventType: string; payload: Json }[]) => Promise<void> | void): void => {
+  const hookStore = (before: (events: { streamId: string; eventType: string; payload: Json; metadata: Record<string, Json>; runId: string | null; correlationId: string }[]) => Promise<void> | void): void => {
     const inner = openSqliteStore({ path: ":memory:" });
     injectedStore = new Proxy(inner, {
       get(target, prop) {
         const value = Reflect.get(target, prop, target);
         if (prop !== "commit") return typeof value === "function" ? value.bind(target) : value;
         return async (...args: unknown[]) => {
-          const appends = ((args[0] as { appends?: { streamId: string; events: { eventType: string; payload: Json }[] }[] }).appends ?? []).flatMap((a) => a.events.map((e) => ({ streamId: a.streamId, eventType: e.eventType, payload: e.payload })));
+          const appends = ((args[0] as { appends?: { streamId: string; events: { eventType: string; payload: Json; metadata?: Record<string, Json>; runId?: string | null; correlationId?: string }[] }[] }).appends ?? []).flatMap((a) => a.events.map((e) => ({ streamId: a.streamId, eventType: e.eventType, payload: e.payload, metadata: e.metadata ?? {}, runId: e.runId ?? null, correlationId: e.correlationId ?? "" })));
           await before(appends);
           return (value as (...a: unknown[]) => Promise<unknown>).apply(target, args);
         };
@@ -597,7 +619,7 @@ describe("RLM component (I1)", () => {
     expect(types.slice(0, 3)).toEqual(["rlm.admitted", "rlm.child.started", "rlm.dispatch.intended"]);
     expect(types).toContain("rlm.outcome.accepted");
     const inv = (await controlOf(rt, run.runId, "inv-intent"))!;
-    expect(inv).toMatchObject({ attempt: 1, started: true, dispatchIntended: true, childRunId: child.runId, parentRunId: run.runId, providerId: "test-provider" });
+    expect(inv).toMatchObject({ attempt: 1, started: true, dispatchIntended: true, childRunId: child.runId, providerId: "test-provider" });
     expect(inv.accepted?.status).toBe("completed");
     // The identifiers are in metadata, so the events stay attributable when a payload is erased.
     const intended = (await rt.store.readStream(rlmControlStream(run.runId))).find((e) => e.eventType === "rlm.dispatch.intended")!;
@@ -698,10 +720,10 @@ describe("RLM component (I1)", () => {
     const entry = { provider: { ...testProvider("test-provider", "complete"), invoke: async () => { calls.push("invoke"); return { runId: "x" }; } } as RlmProvider, label: "never" };
     const registry = createRlmRegistry();
     registry.register(entry);
-    const agent = createRlmAgent({ registry });
+    const agent = createRlmAgent({ registry, getService: () => ({}) as RuntimeService, getStore: () => fakeStore({}) });
     const controller = new AbortController();
     controller.abort();
-    const ctx = { runId: "child", signal: controller.signal, emit: async () => {}, step: async (_id: string, fn: () => unknown) => fn() } as unknown as RunContext;
+    const ctx = { runId: "child", signal: controller.signal, actor: alice.actor, tenant: alice.tenant, emit: async () => {}, step: async (_id: string, fn: () => unknown) => fn() } as unknown as RunContext;
     const input = { invocationId: INV, providerId: "test-provider", runId: "parent", depth: 1, maxDepth: 2, task: { purpose: "p", acceptance: [], contextRefs: [], contextDigest: DIGEST }, authority: { tools: [], mode: "read-only" }, budget: { currency: "time", limit: "unknown" } };
     await expect(agent.run(input as unknown as Json, ctx)).rejects.toThrow(/cancelled before dispatch/);
     expect(calls).toEqual([]);
@@ -762,7 +784,7 @@ describe("RLM component (I1)", () => {
   // ── review pass 1: durability, cancellation, refusal, reconciliation ───────────
 
   type Hooks = { [K in keyof RuntimeService]?: (original: (...args: never[]) => unknown) => (...args: never[]) => unknown };
-  const hooked = (hooks: Hooks) => (service: RuntimeService): RuntimeService =>
+  const hooked = (hooks: Hooks) => Object.assign((service: RuntimeService): RuntimeService =>
     new Proxy(service, {
       get(target, prop) {
         const value = Reflect.get(target, prop, target);
@@ -770,15 +792,21 @@ describe("RLM component (I1)", () => {
         const hook = hooks[prop as keyof RuntimeService];
         return hook ? hook(value.bind(target)) : value.bind(target);
       },
-    });
+    }), { hooks });
+  /** The recorded outcome with its evidence RESOLVED from the view step it references (the outcome keeps a reference, never a copy). */
   const outcomeOf = async (rt: Runtime, runId: string): Promise<Record<string, Json>> => {
     let outcome: Record<string, Json> = {};
+    const steps = new Map<string, Record<string, Json>>();
     for await (const event of rt.service.events(alice, { runId })) {
-      if (event.eventType === "rlm.outcome") outcome = event.payload as Record<string, Json>;
-      const result = event.eventType === "run.step.completed" ? (event.payload as { result?: { rlmOutcome?: Record<string, Json> } } | null)?.result : undefined;
-      if (result?.rlmOutcome) outcome = result.rlmOutcome;
+      const stepId = (event.metadata as { stepId?: string } | null)?.stepId;
+      const result = event.eventType === "run.step.completed" ? (event.payload as { result?: Record<string, Json> } | null)?.result : undefined;
+      if (stepId && result) steps.set(stepId, result);
     }
-    return outcome;
+    const named = steps.get("step:rlm.outcome");
+    if (named && named.rlmOutcome) outcome = named.rlmOutcome as Record<string, Json>;
+    const viewResult = typeof outcome.viewStep === "string" ? steps.get(`step:${outcome.viewStep}`) : undefined;
+    const view = (viewResult?.view ?? {}) as { evidence?: string[]; payment?: Json; resultRef?: string };
+    return { ...outcome, evidence: [...(view.evidence ?? []), ...(Array.isArray(outcome.notes) ? (outcome.notes as string[]) : [])], payment: (view.payment ?? { currency: "time", spent: "unknown", basis: "unmeasured" }) as Json, resultRef: (view.resultRef ?? null) as Json };
   };
   const cancelCap = (rt: Runtime, parentRunId: string, reason = "stop"): Promise<RlmCancelOutput> =>
     rt.service.invoke(alice, { capability: RLM_CAPABILITIES.cancel, input: { parentRunId, invocationId: INV, reason } }) as unknown as Promise<RlmCancelOutput>;
@@ -810,26 +838,21 @@ describe("RLM component (I1)", () => {
     };
   };
 
-  const failFirstStart = (): Hooks => {
-    let armed = true;
-    return {
-      startRun: (original) => async (caller: never, request: never) => {
-        if (armed && (request as { agent: string }).agent === RLM_AGENT_ID) {
-          armed = false;
-          throw new Error("crash before the child was created");
-        }
-        return original(caller, request);
-      },
-    };
-  };
+  /** Every runtime-internal start of a child fails until `gate.blocked` is cleared (the effect runner retries a pending admission). */
+  const failStarts = (gate: { blocked: boolean }): Hooks => ({
+    startRun: (original) => async (caller: never, request: never) => {
+      if (gate.blocked && (request as { agent: string }).agent === RLM_AGENT_ID) throw new Error("crash before the child was created");
+      return original(caller, request);
+    },
+  });
 
   test("a start that fails after admission leaves an admitted invocation: inspect reads admitted and cancel closes it without a provider call", async () => {
     const provider = testProvider("test-provider", "complete");
-    wrap = hooked(failFirstStart());
+    wrap = hooked(failStarts({ blocked: true }));
     const rt = await open([{ provider, label: "admitted-only" }], reinvokingParent(false));
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "admitted-only" });
     const probe = await continuation(rt, run.runId, "rlm-probe");
-    expect(await controlTypes(rt, run.runId)).toEqual(["rlm.admitted"]);
+    expect(await controlTypes(rt, run.runId)).toEqual(["rlm.admitted"]); // admitted; every worker's start failed, none started it
     expect((await inspect(rt, run.runId, INV)).status).toBe("admitted");
     expect(await cancelCap(rt, run.runId)).toMatchObject({ status: "cancelled", dispatched: false, providerCancel: "not-dispatched" });
     expect((await inspect(rt, run.runId, INV)).status).toBe("cancelled");
@@ -840,10 +863,12 @@ describe("RLM component (I1)", () => {
 
   test("a parent that re-invokes after a failed start starts the admitted child exactly once", async () => {
     const provider = testProvider("test-provider", "complete");
-    wrap = hooked(failFirstStart());
+    const gate = { blocked: true };
+    wrap = hooked(failStarts(gate));
     const rt = await open([{ provider, label: "admitted-retry" }], reinvokingParent(true));
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "admitted-retry" });
     const probe = await continuation(rt, run.runId, "rlm-probe");
+    gate.blocked = false; // the start works again: the parent's re-invoke (and the runner) start the admitted child once
     await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: "probe-go" });
     const done = await until(rt, run.runId, "completed");
     const child = await childOf(rt, run.runId);
@@ -853,41 +878,25 @@ describe("RLM component (I1)", () => {
     expect(provider.spawns).toBe(1);
   });
 
-  test("cancelling the child before the cancel handler reads dispatch: a child blocked before its intent never dispatches", async () => {
+  test("a cancel that commits before the dispatch intent wins: the intent is refused and the provider is never called", async () => {
     const provider = testProvider("test-provider", "complete");
-    const gate = deferred();
-    const blocked = deferred();
-    let armed = false;
-    let gatedOnce = false;
-    wrap = hooked({
-      startRun: (original) => async (caller: never, request: never) => {
-        if ((request as { agent: string }).agent === RLM_AGENT_ID) armed = true;
-        return original(caller, request);
-      },
-      getRun: (original) => async (caller: never, request: never) => {
-        if (armed && !gatedOnce) {
-          gatedOnce = true;
-          blocked.resolve();
-          await gate.promise; // the child is inside its pre-dispatch check
-        }
-        return original(caller, request);
-      },
-      cancelRun: (original) => async (caller: never, request: never) => {
-        const result = await original(caller, request);
-        gate.resolve(); // released only after the child is cancelled
-        return result;
-      },
+    let out: RlmCancelOutput | undefined;
+    let fired = false;
+    hookStore(async (events) => {
+      if (!fired && events.some((e) => e.eventType === "rlm.dispatch.intended")) {
+        fired = true;
+        out = await cancelCap(rtRef!, events.find((e) => e.eventType === "rlm.dispatch.intended")!.streamId.replace("rlm-control/", "")); // lands while the intent is being committed
+      }
     });
     const rt = await open([{ provider, label: "race" }], waitingParent());
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "cancel-before-dispatch" });
     await continuation(rt, run.runId, "rlm-probe");
-    await blocked.promise;
-    const out = await cancelCap(rt, run.runId);
+    await Bun.sleep(150);
+    expect(fired).toBe(true);
     expect(out).toMatchObject({ status: "cancelled", dispatched: false, providerCancel: "not-dispatched" });
-    await Bun.sleep(100);
     expect(provider.spawns).toBe(0);
     expect(provider.cancels).toBe(0);
-    expect((await childOf(rt, run.runId)).status).toBe("cancelled");
+    expect((await childOf(rt, run.runId)).status).toMatch(/cancelled|failed/);
   });
 
 
@@ -978,15 +987,15 @@ describe("RLM component (I1)", () => {
       const admitted = events.find((e) => e.eventType === "rlm.admitted");
       if (!raced && admitted) {
         raced = true;
-        await revokeRlmGrant(rtRef!, alice, (admitted.payload as { parentRunId: string }).parentRunId, "someone-else", "withdrawn mid-write");
+        await revokeRlmGrant(rtRef!, alice, admitted.streamId.replace("rlm-control/", ""), "someone-else", "withdrawn mid-write");
       }
     });
     const rt = await open([{ provider, label: "race" }], waitingParent());
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "revoke-race" });
     const probe = await continuation(rt, run.runId, "rlm-probe");
     expect(raced).toBe(true);
-    const control = await readControl(rt.store, run.runId);
-    expect(control.invocations.get(INV)).toBeDefined();
+    const control = await readParent(rt.store, run.runId);
+    expect(control.attempts.get(INV)).toBeDefined();
     expect(control.revoked.get("someone-else")).toBe("withdrawn mid-write");
     await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: "probe-go" });
   });
@@ -1027,40 +1036,30 @@ describe("RLM component (I1)", () => {
     await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: "probe-go" });
   });
 
-  test("a revocation that lands after the intent but before invoke is caught by the check inside the dispatch step", async () => {
+  test("a revocation that lands after the intent but before invoke is caught by the fold-read right before the call", async () => {
     const provider = testProvider("test-provider", "complete");
-    let armed = false;
-    let calls = 0;
-    let parentRun = "";
-    wrap = hooked({
-      startRun: (original) => async (caller: never, request: never) => {
-        if ((request as { agent: string }).agent === RLM_AGENT_ID) {
-          armed = true;
-          parentRun = (request as { input: { runId: string } }).input.runId;
-        }
-        return original(caller, request);
-      },
-      getRun: (original) => async (caller: never, request: never) => {
-        // getRun calls by the child: intent check (own run #1, parent #2), then the check before invoke (own run #3, parent #4); inject after #4 returns.
-        // Injected after the parent read has RETURNED (its answer is stale), not before it.
-        const view = await original(caller, request);
-        if (armed && ++calls === 4) await revokeRlmGrant(rtRef!, alice, parentRun, INV, "late revocation");
-        return view;
-      },
+    let fired = false;
+    hookStore(async (events) => {
+      const intent = events.find((e) => e.eventType === "run.step.completed" && e.metadata.stepId === "step:rlm.dispatch.intent");
+      if (!fired && intent) {
+        fired = true; // between the intent's commit and the call: ordered AFTER the intent, but before the fold-read right before invoke
+        const parent = /^rlm:([^:]+):/.exec(intent.correlationId)![1]!;
+        await revokeRlmGrant(rtRef!, alice, parent, INV, "late revocation");
+      }
     });
     const rt = await open([{ provider, label: "late" }], waitingParent());
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "late-revoke" });
     const probe = await continuation(rt, run.runId, "rlm-probe");
     const child = await childOf(rt, run.runId);
-    expect((await until(rt, child.runId, "failed")).error).toMatch(/late revocation/);
+    expect((await until(rt, child.runId, "failed")).error).toMatch(/cancelled before dispatch/);
+    expect(fired).toBe(true);
     expect(provider.spawns).toBe(0);
     await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: "probe-go" });
   });
 
-  test("a cancel that lands between the dispatch fence and invoke (at the child's last look) stops the dispatch", async () => {
+  test("a cancel of the child run that lands after the intent but before invoke stops the dispatch (the own-status read right before the call)", async () => {
     const provider = testProvider("test-provider", "complete");
     let armed = false;
-    let childLooks = 0;
     let injected = false;
     wrap = hooked({
       startRun: (original) => async (caller: never, request: never) => {
@@ -1071,8 +1070,8 @@ describe("RLM component (I1)", () => {
       getRun: (original) => async (caller: never, request: never) => {
         const run = (request as { runId: string }).runId;
         const view = (await original(caller, request)) as RunView;
-        // the child's own-status reads: 1 in the intent check, 2 in the check immediately before invoke
-        if (armed && view.agent === RLM_AGENT_ID && ++childLooks === 2) {
+        // the child's only own-status read is the one right before invoke
+        if (armed && view.agent === RLM_AGENT_ID && !injected) {
           injected = true;
           await rtRef!.service.cancelRun(alice, { runId: run, reason: "late cancel", idempotencyKey: "late-cancel" });
           return original(caller, request); // re-read after the cancel committed
@@ -1102,40 +1101,37 @@ describe("RLM component (I1)", () => {
     const done = await until(rt, run.runId, "completed");
     expect((done.output as unknown as { refusal: string }).refusal).toMatch(/recorded before the RLM control stream existed/);
     expect(provider.spawns).toBe(0);
-    expect((await inspect(rt, run.runId, INV)).status).toBe("admitted"); // still resolvable through inspect
+    const shown = await inspect(rt, run.runId, INV); // still resolvable through inspect, as evidence only
+    expect(shown.status).toBe("unknown");
+    expect(shown.evidence).toContain("legacy-unverified");
   });
 
-  test("a start of an admitted-but-unstarted child is refused once its parent is cancelled", async () => {
+  test("the start of an admitted-but-unstarted child is refused once its parent is cancelled", async () => {
     const provider = testProvider("test-provider", "complete");
-    let captured: Json | undefined;
-    wrap = hooked({
-      startRun: (original) => async (caller: never, request: never) => {
-        if (!captured && (request as { agent: string }).agent === RLM_AGENT_ID) {
-          captured = (request as { input: Json }).input;
-          throw new Error("crash before the child was created");
-        }
-        return original(caller, request);
-      },
-    });
+    const gate = { blocked: true };
+    wrap = hooked(failStarts(gate));
     const rt = await open([{ provider, label: "cancelled-parent" }], reinvokingParent(false));
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "cancelled-parent" });
     await continuation(rt, run.runId, "rlm-probe");
     await rt.service.cancelRun(alice, { runId: run.runId, reason: "stop", idempotencyKey: "cancel-parent" });
-    expect(captured).toBeDefined();
-    await expect(rt.service.startRun(alice, { agent: RLM_AGENT_ID, input: captured!, idempotencyKey: "after-parent-cancel" })).rejects.toThrow(/cancelled/);
+    gate.blocked = false;
+    await expect(rt.startRlmChild(run.runId, INV)).rejects.toThrow(/cancelled|withdrawn/);
+    await Bun.sleep(100);
+    expect((await rt.service.listRuns(alice, { correlationId: `rlm:${run.runId}:${INV}` })).length).toBe(0);
     expect(provider.spawns).toBe(0);
   });
 
   // Known debt (DEBT-035): nothing cascades a parent's cancellation to a dispatched child's provider.
-  test.failing("cancelling the parent after dispatch reaches provider.cancel for its child (DEBT-035: not implemented)", async () => {
+  test("cancelling the parent after dispatch reaches provider.cancel for its child (closes DEBT-035)", async () => {
     const provider = testProvider("test-provider", "complete", { gateBeforeOutcome: deferred().promise });
     const rt = await open([{ provider, label: "cascade" }], waitingParent());
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "cascade" });
     await continuation(rt, run.runId, "rlm-probe");
     await spawned(provider);
     await rt.service.cancelRun(alice, { runId: run.runId, reason: "stop", idempotencyKey: "cascade-cancel" });
-    await Bun.sleep(200);
-    expect(provider.cancels).toBe(1);
+    const deadline = Date.now() + 3_000;
+    while (provider.cancels === 0 && Date.now() < deadline) await Bun.sleep(10);
+    expect(provider.cancels).toBeGreaterThanOrEqual(1);
   });
 
   // ── the executor's conflict-halt retry path ──────────────────────────────────
@@ -1175,11 +1171,13 @@ describe("RLM component (I1)", () => {
   test("a cancel landing between the admission and the child's start is kept: the start is refused and no child ever exists", async () => {
     const provider = testProvider("test-provider", "complete");
     let cancelled: RlmCancelOutput | undefined;
-    wrap = hooked({
-      startRun: (original) => async (caller: never, request: never) => {
-        if ((request as { agent: string }).agent === RLM_AGENT_ID) cancelled = await cancelCap(rtRef!, (request as { input: { runId: string } }).input.runId);
-        return original(caller, request);
-      },
+    let fired = false;
+    hookStore(async (events) => {
+      const bound = events.find((e) => e.eventType === "rlm.child.started");
+      if (!fired && bound) {
+        fired = true; // the start's commit is in flight: the cancel commits first, so the start's compare-and-set fails
+        cancelled = await cancelCap(rtRef!, bound.streamId.replace("rlm-control/", ""));
+      }
     });
     const rt = await open([{ provider, label: "gap" }], reinvokingParent(false));
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "cancel-gap" });
@@ -1194,17 +1192,17 @@ describe("RLM component (I1)", () => {
 
   test("a dispatch intent decided before a cancel request cannot commit after it: cancel and dispatch are ordered on one stream", async () => {
     const store = openSqliteStore({ path: ":memory:" });
-    const envelope = { tenant: alice.tenant, correlationId: "c", scopeId: "s" };
-    await store.commit({ appends: [{ streamId: "run-p", expectedVersion: 0, events: [{ eventType: "run.started", schemaVersion: 1, occurredAt: new Date().toISOString(), tenant: envelope.tenant, correlationId: envelope.correlationId, causationId: null, runId: "p", scopeId: envelope.scopeId, payload: {}, metadata: {} }] }] });
-    const admitted = { invocationId: INV, attempt: 1, childRunId: "c1", parentRunId: "p", providerId: "x", depth: 1, taskKey: "t", requestFingerprint: "f", budgetLimit: "unknown", admittedAt: "t", protocolVersion: 2 };
-    await appendControl(store, "p", 0, [{ eventType: "rlm.admitted", payload: admitted, metadata: {} }]);
-    await appendControl(store, "p", 1, [{ eventType: "rlm.child.started", payload: { invocationId: INV, childRunId: "c1" }, metadata: {} }]);
-    const decidedAt = (await readControl(store, "p")).version; // the child reads the stream here and finds nothing withdrawn
-    await appendControl(store, "p", decidedAt, [{ eventType: "rlm.cancel.requested", payload: { invocationId: INV, reason: "stop" }, metadata: {} }]);
-    await expect(appendControl(store, "p", decidedAt, [{ eventType: "rlm.dispatch.intended", payload: { invocationId: INV, childRunId: "c1" }, metadata: {} }])).rejects.toBeInstanceOf(ConcurrencyError);
-    const control = await readControl(store, "p");
-    expect(control.invocations.get(INV)).toMatchObject({ dispatchIntended: false, cancel: { reason: "stop" } });
-    expect(withdrawnReason(control, INV)).toBeUndefined(); // a cancel is not a revocation; the invocation's own cancel is what refuses it
+    await seedParent(store, "p");
+    await run(store, "p", { kind: "Admit", parentCancelledNow: false, facts: facts(INV) });
+    await run(store, "p", { kind: "StartChild", invocationId: INV });
+    const decidedAt = await readParent(store, "p"); // the child reads the stream here and finds nothing withdrawn
+    await run(store, "p", { kind: "RequestCancel", invocationId: INV, reason: "stop" });
+    const intent = decide(decidedAt, { kind: "IntendDispatch", invocationId: INV, requestFingerprint: "f", childRunId: `child-${INV}` });
+    expect("events" in intent && intent.events.length).toBe(1); // on the stale state the intent looks fine ...
+    await expect(commitControl(store, "p", decidedAt, "events" in intent ? intent.events : [])).rejects.toBeInstanceOf(ConcurrencyError); // ... and cannot commit
+    const fresh = await run(store, "p", { kind: "IntendDispatch", invocationId: INV, requestFingerprint: "f", childRunId: `child-${INV}` }).catch((error) => error);
+    expect(String(fresh)).toMatch(/cancelled before dispatch/); // decided again on the fresh state, it is refused
+    expect((await readParent(store, "p")).attempts.get(INV)).toMatchObject({ phase: "started", cancel: { reason: "stop" } });
     store.close?.();
   });
 
@@ -1400,24 +1398,23 @@ describe("RLM component (I1)", () => {
     registry.register({ provider: { ...testProvider("test-provider", "complete"), invoke: async () => { calls.push("invoke"); return { runId: "x" }; } } as RlmProvider, label: "last-look" });
     const input = { invocationId: INV, providerId: "test-provider", runId: "parent-run", depth: 1, maxDepth: 2, attempt: 1, task: { purpose: "p", acceptance: [], contextRefs: [], contextDigest: DIGEST }, authority: { tools: [], mode: "read-only" }, budget: { currency: "time", limit: "unknown" } } as unknown as Json;
     const envelope = { tenant: alice.tenant, correlationId: "c", scopeId: "s" };
-    const admitted = { invocationId: INV, attempt: 1, childRunId: "child-run", parentRunId: "parent-run", providerId: "test-provider", depth: 1, taskKey: "t", requestFingerprint: requestFingerprint(input), budgetLimit: "unknown", admittedAt: "t", protocolVersion: 2 };
     const store = fakeStore({
       "run-child-run": [{ eventType: "run.started", metadata: { rlmProtocol: 2 }, ...envelope }],
       "run-parent-run": [{ eventType: "run.started", metadata: {}, ...envelope }],
-      [rlmControlStream("parent-run")]: [
-        { ...controlEvent(envelope, "parent-run", { eventType: "rlm.admitted", payload: admitted, metadata: {} }) },
-        { ...controlEvent(envelope, "parent-run", { eventType: "rlm.child.started", payload: { invocationId: INV, childRunId: "child-run" }, metadata: {} }) },
-      ],
+      [rlmControlStream("parent-run")]: buildControlEvents(envelope, "parent-run", [
+        { eventType: "rlm.admitted", metadata: { invocationId: INV, attempt: 1, childRunId: "child-run", taskKey: "t", providerId: "test-provider", requestFingerprint: requestFingerprint(input), principalId: "alice", principalKind: "agent", protocolVersion: 2, depth: 1, budgetLimit: "unknown" }, payload: { request: input } },
+        { eventType: "rlm.child.started", metadata: { invocationId: INV, attempt: 1, childRunId: "child-run" }, payload: {} },
+      ], null),
     });
     const service = {
-      // The child's own status reads running at its intent check and cancelled afterwards: only the check right before invoke can stop it.
-      getRun: async (_caller: Caller, request: { runId: string }) => ({ status: request.runId === "child-run" && ++childReads > 1 ? "cancelled" : "running", startedBy: "alice" }),
+      // The child's own run is cancelled, a fact the local signal never saw (another process cancelled it): only the read right before invoke can stop it.
+      getRun: async (_caller: Caller, request: { runId: string }) => { if (request.runId === "child-run") childReads++; return { status: request.runId === "child-run" ? "cancelled" : "running", startedBy: "alice" }; },
     } as unknown as RuntimeService;
     const agent = createRlmAgent({ registry, getService: () => service, getStore: () => store });
     const ctx = { runId: "child-run", actor: alice.actor, tenant: alice.tenant, signal: new AbortController().signal, emit: async () => {}, step: async (_id: string, fn: () => unknown) => fn() } as unknown as RunContext;
     await expect(agent.run(input, ctx)).rejects.toThrow(/this run was cancelled/);
     expect(calls).toEqual([]);
-    expect(childReads).toBe(2); // the intent check and the check right before invoke, which is the one that stopped it
+    expect(childReads).toBe(1); // the read right before invoke is the one that stopped it
   });
 
 
@@ -1469,7 +1466,7 @@ describe("RLM component (I1)", () => {
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "keep" });
     const probe = await continuation(rt, run.runId, "rlm-probe");
     await revokeRlmGrant(rt, alice, run.runId, "inv-keep", "keep");
-    expect((await readControl(rt.store, run.runId)).revoked.get("inv-keep")).toBe("keep");
+    expect((await readParent(rt.store, run.runId)).revoked.get("inv-keep")).toBe("keep");
     await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: "probe-go" });
   });
 
@@ -1479,7 +1476,7 @@ describe("RLM component (I1)", () => {
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "proto" });
     const probe = await continuation(rt, run.runId, "rlm-probe");
     await revokeRlmGrant(rt, alice, run.runId, "__proto__", "withdrawn");
-    expect((await readControl(rt.store, run.runId)).revoked.get("__proto__")).toBe("withdrawn");
+    expect((await readParent(rt.store, run.runId)).revoked.get("__proto__")).toBe("withdrawn");
     await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: "probe-go" });
   });
 
@@ -1520,35 +1517,7 @@ describe("RLM component (I1)", () => {
     expect(results.filter((r) => /already holds attempt/.test(r)).length).toBe(1);
   });
 
-  test("a revocation that lands after the child's last parent read but before its control read is still seen", async () => {
-    const provider = testProvider("test-provider", "complete");
-    let armed = false;
-    let parentReads = 0;
-    let fired = false;
-    wrap = hooked({
-      startRun: (original) => async (caller: never, request: never) => {
-        const started = (await original(caller, request)) as { runId: string };
-        if ((request as { agent: string }).agent === RLM_AGENT_ID) armed = true;
-        return started;
-      },
-      getRun: (original) => async (caller: never, request: never) => {
-        const view = (await original(caller, request)) as RunView;
-        // The child's reads of its parent: the intent check is the first, the check right before invoke the second. Revoke the
-        // moment the second has returned (its answer is stale); the control stream is read after it.
-        if (armed && view.agent === "agent.parent" && ++parentReads === 2) {
-          fired = true;
-          await revokeRlmGrant(rtRef!, alice, view.runId, INV, "revoked at the last moment");
-        }
-        return view;
-      },
-    });
-    const rt = await open([{ provider, label: "grant-last" }], waitingParent());
-    const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "grant-last" });
-    await Bun.sleep(500);
-    expect(fired).toBe(true);
-    expect(provider.spawns).toBe(0);
-    expect((await childOf(rt, run.runId)).error).toMatch(/revoked at the last moment/);
-  });
+
 
   test("a provider's Error.name is never persisted: a fixed class is recorded", async () => {
     const provider = testProvider("test-provider", "secretName");
@@ -1589,7 +1558,7 @@ describe("RLM component (I1)", () => {
   });
 
   test("a new attempt of a task waits until the cancelled predecessor's provider cancel has settled", async () => {
-    const provider = testProvider("test-provider", "complete", { gateBeforeOutcome: deferred().promise, cancelFailures: 1 });
+    const provider = testProvider("test-provider", "complete", { gateBeforeOutcome: deferred().promise, cancelFailures: 1000 }); // 1000: unreachable until the test says otherwise
     const rt = await open([{ provider, label: "settle-first" }], parentAgent(async (ctx) => {
       await ctx.invoke(RLM_CAPABILITIES.invoke, invokeArgs(ctx));
       await ctx.waitFor("probe", { type: "rlm-probe", condition: { kind: "rlm_probe" }, payload: {} });
@@ -1604,6 +1573,7 @@ describe("RLM component (I1)", () => {
     expect(await cancelCap(rt, run.runId)).toMatchObject({ providerCancel: "failed" }); // the child is cancelled; the provider may still be running
     await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: "probe-go" });
     const probe2 = await continuation(rt, run.runId, "rlm-probe");
+    (provider as { cancel: RlmProvider["cancel"] }).cancel = async () => {}; // the provider is reachable again
     expect(await cancelCap(rt, run.runId)).toMatchObject({ providerCancel: "cancelled" });
     await rt.service.resolveContinuation(alice, { continuationId: probe2.id, action: "resume", input: {}, idempotencyKey: "probe2-go" });
     const done = await until(rt, run.runId, "completed");
@@ -1611,20 +1581,23 @@ describe("RLM component (I1)", () => {
     expect((done.output as unknown as { later: RlmInvokeOutput }).later.invocationId).toBe("inv-2");
   });
 
-  test("the control fold lets a later settlement replace an earlier failed one, and the first admission of an id is the only one", () => {
-    const at = (type: string, payload: Record<string, unknown>) => ({ eventType: type, payload, occurredAt: "t" }) as unknown as import("@godspeedai/cognate-events").StoredEvent;
-    const admitted = { invocationId: INV, attempt: 1, childRunId: "c1", parentRunId: "p", providerId: "x", depth: 1, taskKey: "t", requestFingerprint: "f", budgetLimit: "unknown", admittedAt: "t", protocolVersion: 2 };
-    const state = foldControl([
-      at("rlm.admitted", admitted),
-      at("rlm.admitted", { ...admitted, childRunId: "c2", attempt: 9 }),
-      at("rlm.child.started", { invocationId: INV, childRunId: "c1" }),
-      at("rlm.dispatch.intended", { invocationId: INV }),
-      at("rlm.cancel.requested", { invocationId: INV, reason: "stop" }),
-      at("rlm.cancel.settled", { invocationId: INV, outcome: "failed", errorClass: "Error" }),
-      at("rlm.cancel.settled", { invocationId: INV, outcome: "cancelled" }),
-    ]);
-    expect(state.invocations.get(INV)).toMatchObject({ attempt: 1, childRunId: "c1", started: true, dispatchIntended: true, cancel: { settled: { outcome: "cancelled" } } });
-    expect(foldControl([at("rlm.revoked", { key: "__proto__", reason: "r" })]).revoked.get("__proto__")).toBe("r");
+  test("the aggregate lets a later settlement replace an earlier failed one, and the first admission of an id is the only one", async () => {
+    const store = openSqliteStore({ path: ":memory:" });
+    await seedParent(store, "p");
+    await run(store, "p", { kind: "Admit", parentCancelledNow: false, facts: facts(INV) });
+    await run(store, "p", { kind: "StartChild", invocationId: INV });
+    await run(store, "p", { kind: "IntendDispatch", invocationId: INV, requestFingerprint: "f", childRunId: `child-${INV}` });
+    await run(store, "p", { kind: "RequestCancel", invocationId: INV, reason: "stop" });
+    await run(store, "p", { kind: "SettleCancel", invocationId: INV, outcome: "failed", errorClass: "Error" });
+    expect((await readParent(store, "p")).attempts.get(INV)!.cancel!.settled!.outcome).toBe("failed");
+    await run(store, "p", { kind: "SettleCancel", invocationId: INV, outcome: "cancelled" });
+    const state = await readParent(store, "p");
+    expect(state.attempts.get(INV)).toMatchObject({ attempt: 1, childRunId: `child-${INV}`, phase: "dispatching", cancel: { settled: { outcome: "cancelled" } } });
+    // a second admission of the same id for a different request is refused, and never replaces the first
+    const again = await execute(store, "p", { kind: "Admit", parentCancelledNow: false, facts: facts(INV, { requestFingerprint: "other" }) });
+    expect(again.ok).toBe(false);
+    expect(foldParent(await store.readStream(rlmControlStream("p"))).revoked.size).toBe(0);
+    store.close?.();
   });
 
   test("a foreign run that shares the correlation id is never taken for the pending child", async () => {
@@ -1666,27 +1639,16 @@ describe("RLM component (I1)", () => {
     expect(provider.spawns).toBe(0);
   });
 
-  test("a parent cancelled after the child's last parent read but before invoke still stops the dispatch (H2)", async () => {
+  test("a parent cancelled after the intent but before invoke still stops the dispatch (H2)", async () => {
     const provider = testProvider("test-provider", "complete");
-    let armed = false;
-    let parentReads = 0;
     let fired = false;
-    wrap = hooked({
-      startRun: (original) => async (caller: never, request: never) => {
-        const started = (await original(caller, request)) as { runId: string };
-        if ((request as { agent: string }).agent === RLM_AGENT_ID) armed = true;
-        return started;
-      },
-      getRun: (original) => async (caller: never, request: never) => {
-        const view = (await original(caller, request)) as RunView;
-        // The child's reads of its parent: the first at the intent check, the second right before invoke. Cancel the parent
-        // the moment the second read has returned (its answer is already stale).
-        if (armed && view.agent === "agent.parent" && ++parentReads === 2) {
-          fired = true;
-          await rtRef!.service.cancelRun(alice, { runId: view.runId, reason: "late parent cancel", idempotencyKey: "late-parent-cancel" });
-        }
-        return view;
-      },
+    hookStore(async (events) => {
+      const intent = events.find((e) => e.eventType === "run.step.completed" && e.metadata.stepId === "step:rlm.dispatch.intent");
+      if (!fired && intent) {
+        fired = true; // between the intent's commit and the call: ordered AFTER the intent, but before the fold-read right before invoke
+        const parent = /^rlm:([^:]+):/.exec(intent.correlationId)![1]!;
+        await rtRef!.service.cancelRun(alice, { runId: parent, reason: "late parent cancel", idempotencyKey: "late-parent-cancel" });
+      }
     });
     const rt = await open([{ provider, label: "parent-cancel" }], waitingParent());
     await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "parent-cancel-race" });
@@ -1846,19 +1808,19 @@ describe("RLM component (I1)", () => {
 
   // ── CodeRabbit threads on the control-stream head ────────────────────────────
 
-  test("the control fold keeps identifiers and flags after payload erasure, and an empty invocation id is a valid key", () => {
-    const stored = (eventType: string, payload: unknown, metadata: Record<string, unknown>) => ({ eventType, payload, metadata, occurredAt: "t" }) as unknown as import("@godspeedai/cognate-events").StoredEvent;
-    const state = foldControl([
-      stored("rlm.admitted", null, { invocationId: INV, attempt: 2, childRunId: "c1", parentRunId: "p" }),
+  test("the aggregate keeps identifiers and flags after payload erasure, and an empty invocation id is a valid key", () => {
+    const stored = (eventType: string, payload: unknown, metadata: Record<string, unknown>) => ({ eventType, payload, metadata, occurredAt: "t", eventId: `${eventType}-${Math.random()}` }) as unknown as import("@godspeedai/cognate-events").StoredEvent;
+    const state = foldParent([
+      stored("rlm.admitted", null, { invocationId: INV, attempt: 2, childRunId: "c1", taskKey: "task-1", providerId: "p", requestFingerprint: "fp", principalId: "alice", principalKind: "agent", protocolVersion: 2 }),
       stored("rlm.child.started", null, { invocationId: INV, childRunId: "c1" }),
       stored("rlm.dispatch.intended", null, { invocationId: INV }),
       stored("rlm.revoked", null, { key: "inv-x" }),
-      stored("rlm.admitted", { invocationId: "", attempt: 1, childRunId: "c2", parentRunId: "p", providerId: "x", taskKey: "t", requestFingerprint: "f" }, {}),
+      stored("rlm.admitted", null, { invocationId: "", attempt: 1, childRunId: "c2", taskKey: "task-2", providerId: "p", requestFingerprint: "fp2" }),
     ]);
-    expect(state.invocations.get(INV)).toMatchObject({ attempt: 2, childRunId: "c1", started: true, dispatchIntended: true });
-    expect(state.invocations.get(INV)!.requestFingerprint).toBe("erased"); // an erased admission can never match a request: it fails closed
+    // Routing and exclusion facts are metadata: erasing every payload changes nothing the aggregate decides on.
+    expect(state.attempts.get(INV)).toMatchObject({ attempt: 2, childRunId: "c1", taskKey: "task-1", providerId: "p", requestFingerprint: "fp", phase: "dispatching" });
     expect(state.revoked.get("inv-x")).toBe("revoked");
-    expect(state.invocations.has("")).toBe(true);
+    expect(state.attempts.has("")).toBe(true);
   });
 
   test("an empty invocationId is refused up front", async () => {
@@ -1881,7 +1843,7 @@ describe("RLM component (I1)", () => {
     for (let i = 1; i < events.length; i++) expect(events[i]!.causationId).toBe(events[i - 1]!.eventId);
   });
 
-  test("a pre-change pending binding that was cancelled reads cancelled, and an uncancelled one reads admitted", async () => {
+  test("pre-change pending bindings are inspect-only evidence: unverified, whatever they say about cancellation", async () => {
     const provider = testProvider("test-provider", "complete");
     const rt = await open([{ provider, label: "legacy-cancelled" }], idleParent());
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "legacy-cancelled" });
@@ -1889,37 +1851,37 @@ describe("RLM component (I1)", () => {
     const base = { runId: "", providerId: "test-provider", parentRunId: run.runId, depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "pending-start" };
     const invocations = { "old-live": { ...base, invocationId: "old-live" }, "old-cancelled": { ...base, invocationId: "old-cancelled", cancellation: { requestedAt: "t", reason: "stop", dispatched: false, providerCancel: "not-dispatched" } } };
     await rt.service.updateState(alice, { runId: run.runId, update: { snapshot: { rlm: { invocations } } as unknown as Json }, idempotencyKey: "old-bindings" });
-    expect((await inspect(rt, run.runId, "old-live")).status).toBe("admitted");
-    expect((await inspect(rt, run.runId, "old-cancelled")).status).toBe("cancelled");
+    for (const id of ["old-live", "old-cancelled"]) {
+      const shown = await inspect(rt, run.runId, id);
+      expect(shown.status).toBe("unknown");
+      expect(shown.evidence).toContain("legacy-unverified");
+    }
   });
 
-  test("a pre-change child whose provider is no longer registered reports its cancel as failed", async () => {
+  test("a pre-change attempt is never driven: cancelling it touches no provider, whatever its binding names", async () => {
     const provider = testProvider("test-provider", "complete");
     extraAgents = [{ id: "agent.other", version: "1.0.0", run: async (_i, ctx) => { await ctx.waitFor("w", { type: "t", condition: { kind: "k" }, payload: {} }); return {}; } }];
     const rt = await open([{ provider, label: "ghost" }], idleParent());
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "ghost" });
     await continuation(rt, run.runId, "rlm-probe");
     const kid = await rt.service.startRun(alice, { agent: "agent.other", input: {}, idempotencyKey: "ghost-kid" });
-    const old = { invocationId: INV, runId: kid.runId, providerId: "ghost-provider", parentRunId: run.runId, depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "started" };
+    const old = { invocationId: INV, runId: kid.runId, providerId: "test-provider", parentRunId: run.runId, depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "started" };
     await rt.service.updateState(alice, { runId: run.runId, update: { snapshot: { rlm: { invocations: { [INV]: old } } } as unknown as Json }, idempotencyKey: "ghost-binding" });
-    expect(await cancelCap(rt, run.runId)).toMatchObject({ status: "cancelled", providerCancel: "failed", error: "Error" });
+    expect(await cancelCap(rt, run.runId)).toMatchObject({ status: "cancelled", dispatched: false });
+    expect(provider.cancels).toBe(0);
+    expect((await rt.service.getRun(alice, { runId: kid.runId })).status).not.toBe("cancelled"); // an unrelated run is not touched through a planted binding
   });
 
   test("a revocation after the intent that stops the dispatch is positive evidence: a new attempt of the task is admitted", async () => {
     const provider = testProvider("test-provider", "complete");
-    let armed = false;
-    let ownReads = 0;
-    wrap = hooked({
-      startRun: (original) => async (caller: never, request: never) => {
-        const started = (await original(caller, request)) as { runId: string };
-        if ((request as { agent: string }).agent === RLM_AGENT_ID) armed = true;
-        return started;
-      },
-      getRun: (original) => async (caller: never, request: never) => {
-        const view = (await original(caller, request)) as RunView;
-        if (armed && view.agent === RLM_AGENT_ID && ++ownReads === 2) await revokeRlmGrant(rtRef!, alice, (view as unknown as { input: { runId: string } }).input.runId, INV, "only this invocation");
-        return view;
-      },
+    let fired = false;
+    hookStore(async (events) => {
+      const intent = events.find((e) => e.eventType === "run.step.completed" && e.metadata.stepId === "step:rlm.dispatch.intent");
+      if (!fired && intent) {
+        fired = true; // between the intent's commit and the call: ordered AFTER the intent, but before the fold-read right before invoke
+        const parent = /^rlm:([^:]+):/.exec(intent.correlationId)![1]!;
+        await revokeRlmGrant(rtRef!, alice, parent, INV, "only this invocation");
+      }
     });
     const rt = await open([{ provider, label: "aborted" }], parentAgent(async (ctx) => {
       await ctx.invoke(RLM_CAPABILITIES.invoke, invokeArgs(ctx));
@@ -1930,6 +1892,7 @@ describe("RLM component (I1)", () => {
     const probe = await continuation(rt, run.runId, "rlm-probe");
     const child = await childOf(rt, run.runId);
     await until(rt, child.runId, "failed");
+    expect(fired).toBe(true);
     expect((await controlOf(rt, run.runId))).toMatchObject({ dispatchIntended: true, neverInvoked: true });
     await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: "probe-go" });
     expect((await until(rt, run.runId, "completed")).output).toMatchObject({ invocationId: "inv-2" });
@@ -1937,18 +1900,18 @@ describe("RLM component (I1)", () => {
 
   test("a late failed settlement never replaces a confirmed cancellation", async () => {
     const store = openSqliteStore({ path: ":memory:" });
-    const envelope = { tenant: alice.tenant, correlationId: "c", scopeId: "s" };
-    await store.commit({ appends: [{ streamId: "run-p", expectedVersion: 0, events: [{ eventType: "run.started", schemaVersion: 1, occurredAt: new Date().toISOString(), tenant: envelope.tenant, correlationId: envelope.correlationId, causationId: null, runId: "p", scopeId: envelope.scopeId, payload: {}, metadata: {} }] }] });
-    const admitted = { invocationId: INV, attempt: 1, childRunId: "c1", parentRunId: "p", providerId: "x", depth: 1, taskKey: "t", requestFingerprint: "f", budgetLimit: "unknown", admittedAt: "t", protocolVersion: 2 };
-    await appendControl(store, "p", 0, [{ eventType: "rlm.admitted", payload: admitted, metadata: { invocationId: INV } }]);
-    await appendControl(store, "p", 1, [{ eventType: "rlm.cancel.requested", payload: { invocationId: INV, reason: "stop" }, metadata: { invocationId: INV } }]);
-    await settleCancellation(store, "p", INV, 1, "cancelled");
-    await settleCancellation(store, "p", INV, 1, "failed", "Error");
-    expect((await readControl(store, "p")).invocations.get(INV)!.cancel!.settled!.outcome).toBe("cancelled");
+    await seedParent(store, "p");
+    await run(store, "p", { kind: "Admit", parentCancelledNow: false, facts: facts(INV) });
+    await run(store, "p", { kind: "StartChild", invocationId: INV });
+    await run(store, "p", { kind: "IntendDispatch", invocationId: INV, requestFingerprint: "f", childRunId: `child-${INV}` });
+    await run(store, "p", { kind: "RequestCancel", invocationId: INV, reason: "stop" });
+    await run(store, "p", { kind: "SettleCancel", invocationId: INV, outcome: "cancelled" });
+    await run(store, "p", { kind: "SettleCancel", invocationId: INV, outcome: "failed", errorClass: "Error" });
+    expect((await readParent(store, "p")).attempts.get(INV)!.cancel!.settled!.outcome).toBe("cancelled");
     store.close?.();
   });
 
-  test("a failed acceptance write does not leave the attempt unresolved: the recorded outcome is the evidence", async () => {
+  test("a failed acceptance write leaves the attempt unreleased until a cancel settles it (no recorded outcome is mistaken for release)", async () => {
     const provider = testProvider("test-provider", "complete");
     let failed = false;
     hookStore((events) => {
@@ -1960,7 +1923,9 @@ describe("RLM component (I1)", () => {
     const rt = await open([{ provider, label: "accept-fails" }], parentAgent(async (ctx) => {
       await ctx.invoke(RLM_CAPABILITIES.invoke, invokeArgs(ctx));
       await ctx.waitFor("probe", { type: "rlm-probe", condition: { kind: "rlm_probe" }, payload: {} });
-      return (await ctx.invoke(RLM_CAPABILITIES.invoke, invokeArgs(ctx, { invocationId: "inv-2" }))) as Json;
+      const early = await refusingParent((c) => ctx.invoke(RLM_CAPABILITIES.invoke, invokeArgs(c, { invocationId: "inv-2" })) as Promise<Json>).run({}, ctx);
+      await ctx.waitFor("probe-2", { type: "rlm-probe", condition: { kind: "rlm_probe_2" }, payload: {} });
+      return { early, later: (await ctx.invoke(RLM_CAPABILITIES.invoke, invokeArgs(ctx, { invocationId: "inv-2" }))) as Json } as unknown as Json;
     }));
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "accept-fails" });
     const probe = await continuation(rt, run.runId, "rlm-probe");
@@ -1968,12 +1933,17 @@ describe("RLM component (I1)", () => {
     await until(rt, child.runId, "failed");
     expect(failed).toBe(true);
     await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: "probe-go" });
-    expect((await until(rt, run.runId, "completed")).output).toMatchObject({ invocationId: "inv-2" });
+    const probe2 = await continuation(rt, run.runId, "rlm-probe");
+    expect(await cancelCap(rt, run.runId)).toMatchObject({ status: "cancelled" }); // the retry settles it from facts
+    await rt.service.resolveContinuation(alice, { continuationId: probe2.id, action: "resume", input: {}, idempotencyKey: "probe2-go" });
+    const out = (await until(rt, run.runId, "completed")).output as unknown as { early: { refusal: string }; later: { invocationId: string } };
+    expect(out.early.refusal).toMatch(/rlm-attempt-refused.*unresolved/);
+    expect(out.later.invocationId).toBe("inv-2");
   });
 
   for (const stops of [true, false]) {
     test(`an empty reconciliation while the provider still runs ${stops ? "stops the provider and finishes the attempt" : "stays unresolved when the provider cannot be stopped"}`, async () => {
-      const provider = testProvider("test-provider", "lostRunning", stops ? {} : { cancelFailures: 1 });
+      const provider = testProvider("test-provider", "lostRunning", stops ? {} : { cancelFailures: 1000 }); // 1000: the provider stays unreachable
       const rt = await open([{ provider, label: `empty-${stops}` }], parentAgent(async (ctx) => {
         await ctx.invoke(RLM_CAPABILITIES.invoke, invokeArgs(ctx));
         await ctx.waitFor("probe", { type: "rlm-probe", condition: { kind: "rlm_probe" }, payload: {} });
@@ -1985,7 +1955,7 @@ describe("RLM component (I1)", () => {
       const ambiguous = await continuation(rt, child.runId, "ambiguous-invocation");
       await rt.service.resolveContinuation(alice, { continuationId: ambiguous.id, action: "resume", input: {}, idempotencyKey: `empty-go-${stops}` });
       await until(rt, child.runId, "failed");
-      expect(provider.cancels).toBe(1);
+      expect(provider.cancels).toBeGreaterThanOrEqual(1); // delivered from state by whichever worker saw the request first
       await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: `probe-${stops}` });
       const refusal = ((await until(rt, run.runId, "completed")).output as unknown as { refusal?: string | null; invocationId?: string });
       if (stops) expect(refusal.refusal ?? null).toBeNull();
@@ -1993,25 +1963,18 @@ describe("RLM component (I1)", () => {
     });
   }
 
-  test("an admitted child can be started only by the principal and with the case context the admission recorded", async () => {
-    const provider = testProvider("test-provider", "complete");
-    let captured: Json | undefined;
-    wrap = hooked({
-      startRun: (original) => async (caller: never, request: never) => {
-        if (!captured && (request as { agent: string }).agent === RLM_AGENT_ID) {
-          captured = (request as { input: Json }).input;
-          throw new Error("crash before the child was created");
-        }
-        return original(caller, request);
-      },
-    });
-    const rt = await open([{ provider, label: "principal" }], reinvokingParent(false));
+  test("the runtime starts an admitted child as the admitted principal; no public route starts one", async () => {
+    const provider = testProvider("test-provider", "complete", { gateBeforeOutcome: deferred().promise });
+    const rt = await open([{ provider, label: "principal" }], waitingParent());
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "principal" });
     await continuation(rt, run.runId, "rlm-probe");
-    expect(captured).toBeDefined();
-    await expect(rt.service.startRun({ actor: { id: "mallory", kind: "user" }, tenant: alice.tenant }, { agent: RLM_AGENT_ID, input: captured!, idempotencyKey: "mallory-start" })).rejects.toThrow(/principal/);
-    await expect(rt.service.startRun({ actor: { id: "alice", kind: "agent" }, tenant: alice.tenant }, { agent: RLM_AGENT_ID, input: captured!, correlationId: "some-other-thread", idempotencyKey: "other-corr" })).rejects.toThrow(/correlation/);
-    expect(provider.spawns).toBe(0);
+    const child = await childOf(rt, run.runId);
+    const first = (await rt.store.readStream(`run-${child.runId}`))[0]!;
+    expect(first.metadata).toMatchObject({ startedBy: "alice", startedByKind: "agent", rlmProtocol: 2 });
+    expect(first.correlationId).toBe(`rlm:${run.runId}:${INV}`);
+    for (const who of [alice.actor, { id: "mallory", kind: "user" as const }, { id: "alice", kind: "agent" as const }]) {
+      await expect(rt.service.startRun({ actor: who, tenant: alice.tenant }, { agent: RLM_AGENT_ID, input: childInputFor(run.runId), idempotencyKey: `pub-${who.id}-${who.kind}`, correlationId: "elsewhere" })).rejects.toThrow(/only by the runtime/);
+    }
   });
 
   test("a start that loses a compare-and-set to an unrelated control event is decided again and still starts", async () => {
@@ -2041,7 +2004,7 @@ describe("RLM component (I1)", () => {
     hookStore(async (events) => {
       if (!raced && parentId && events.some((e) => e.eventType === "run.cancelled")) {
         raced = true;
-        await appendControl(rtRef!.store, parentId, 0, [{ eventType: "rlm.admitted", payload: { invocationId: "x", attempt: 1, childRunId: "cx", parentRunId: parentId, providerId: "p", taskKey: "t", requestFingerprint: "f", budgetLimit: "unknown", admittedAt: "t", protocolVersion: 2 }, metadata: { invocationId: "x" } }]);
+        await execute(rtRef!.store, parentId, { kind: "Admit", parentCancelledNow: false, facts: facts("x") });
       }
     });
     const rt = await open([{ provider, label: "empty-guard" }], idleParent());
@@ -2050,7 +2013,7 @@ describe("RLM component (I1)", () => {
     await continuation(rt, run.runId, "rlm-probe");
     await rt.service.cancelRun(alice, { runId: run.runId, reason: "stop", idempotencyKey: "cancel-empty-guard" });
     expect(raced).toBe(true);
-    expect((await readControl(rt.store, run.runId)).parentCancelled).toBe("stop"); // the cancel decided again and recorded itself
+    expect((await readParent(rt.store, run.runId)).parentCancelled).toBe("stop"); // the cancel decided again and recorded itself
   });
 
   // ── reconciliation ──────────────────────────────────────────────────────────
