@@ -34,3 +34,21 @@ test("erased payload bytes are not recoverable from the database file or its WAL
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("repeated erasure preserves the first record and publishes one tombstone", async () => {
+  const store = openSqliteStore({ path: ":memory:" });
+  try {
+    const { events } = await store.commit({ appends: [{ streamId: "pii", expectedVersion: 0, events: [{ eventType: "user.registered", schemaVersion: 1, occurredAt: new Date().toISOString(), tenant: "t", correlationId: "c", causationId: null, runId: null, scopeId: "root", payload: { secret: "private" } }] }] });
+    const notifications: string[] = [];
+    store.onCommitted((items) => notifications.push(...items.map((item) => item.eventType)));
+    await store.erasePayload(events[0]!.eventId, "first", "operator-1");
+    const first = (await store.readStream("pii"))[0]!.erasure;
+    await store.erasePayload(events[0]!.eventId, "second", "operator-2");
+    expect((await store.readStream("pii"))[0]!.erasure).toEqual(first);
+    expect(first?.reason).toBe("first");
+    const tombstones = await store.readStream("$erasures");
+    expect(tombstones).toHaveLength(1);
+    expect(tombstones[0]!.payload).toEqual({ eventId: events[0]!.eventId, reason: "first", actorId: "operator-1" });
+    expect(notifications).toEqual(["erasure.recorded"]);
+  } finally { await store.close(); }
+});

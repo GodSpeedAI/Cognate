@@ -97,12 +97,22 @@ export function evolve(state: ParentState, event: StoredEvent): ParentState {
   const m = obj(event.metadata);
   const p = obj(event.payload);
   const next: ParentState = { ...state, version: state.version + 1, lastEventId: event.eventId };
+  let attempts = state.attempts;
+  let revoked = state.revoked;
+  const setAttempt = (key: string, attempt: Attempt): void => {
+    if (attempts === state.attempts) attempts = new Map(attempts);
+    attempts.set(key, attempt);
+  };
+  const setRevoked = (key: string, reason: string): void => {
+    if (revoked === state.revoked) revoked = new Map(revoked);
+    revoked.set(key, reason);
+  };
   const id = typeof m.invocationId === "string" ? m.invocationId : typeof p.invocationId === "string" ? p.invocationId : undefined;
-  const a = id !== undefined ? state.attempts.get(id) : undefined;
+  const a = id !== undefined ? attempts.get(id) : undefined;
   switch (event.eventType) {
     case RLM_EVENTS.admitted: {
       if (id === undefined || a) break; // the first admission of an invocationId is the only one
-      state.attempts.set(id, {
+      setAttempt(id, {
         invocationId: id,
         attempt: Number(m.attempt ?? 1),
         childRunId: str(m.childRunId, ""),
@@ -126,36 +136,36 @@ export function evolve(state: ParentState, event: StoredEvent): ParentState {
       break;
     }
     case RLM_EVENTS.childStarted:
-      if (a && a.phase === "admitted") a.phase = "started";
+      if (a && a.phase === "admitted") setAttempt(a.invocationId, { ...a, phase: "started" });
       break;
     case RLM_EVENTS.dispatchIntended:
-      if (a && (a.phase === "started" || a.phase === "admitted")) a.phase = "dispatching";
+      if (a && (a.phase === "started" || a.phase === "admitted")) setAttempt(a.invocationId, { ...a, phase: "dispatching" });
       break;
     case RLM_EVENTS.dispatchAborted:
-      if (a) a.aborted = true;
+      if (a) setAttempt(a.invocationId, { ...a, aborted: true });
       break;
     case RLM_EVENTS.cancelRequested:
-      if (a && !a.cancel) a.cancel = { reason: str(p.reason, "rlm.cancel") };
+      if (a && !a.cancel) setAttempt(a.invocationId, { ...a, cancel: { reason: str(p.reason, "rlm.cancel") } });
       break;
     case RLM_EVENTS.cancelSettled:
       if (a?.cancel) {
         const held = a.cancel.settled;
         const outcome = m.outcome as CancelOutcome;
         // A confirmed settlement is never replaced by a later failure.
-        if (!(held && held.outcome !== "failed" && outcome === "failed")) a.cancel.settled = { outcome, ...(typeof m.errorClass === "string" ? { errorClass: m.errorClass } : {}) };
+        if (!(held && held.outcome !== "failed" && outcome === "failed")) setAttempt(a.invocationId, { ...a, cancel: { ...a.cancel, settled: { outcome, ...(typeof m.errorClass === "string" ? { errorClass: m.errorClass } : {}) } } });
       }
       break;
     case RLM_EVENTS.revoked:
-      if (typeof m.key === "string") state.revoked.set(m.key, typeof p.reason === "string" ? p.reason : "revoked");
+      if (typeof m.key === "string") setRevoked(m.key, typeof p.reason === "string" ? p.reason : "revoked");
       break;
     case RLM_EVENTS.parentCancelled:
       next.parentCancelled = state.parentCancelled ?? str(p.reason, "parent cancelled");
       break;
     case RLM_EVENTS.outcomeAccepted:
-      if (a && !a.accepted) a.accepted = { status: str(m.status, str(p.status, "completed")), observed: m.observed === "operator" ? "operator" : "terminal" };
+      if (a && !a.accepted) setAttempt(a.invocationId, { ...a, accepted: { status: str(m.status, str(p.status, "completed")), observed: m.observed === "operator" ? "operator" : "terminal" } });
       break;
     case RLM_EVENTS.operatorDisposition:
-      if (a) a.disposition = str(m.disposition, "recorded");
+      if (a) setAttempt(a.invocationId, { ...a, disposition: str(m.disposition, "recorded") });
       break;
     case RLM_EVENTS.legacyImported: {
       next.legacyImported = true;
@@ -163,8 +173,8 @@ export function evolve(state: ParentState, event: StoredEvent): ParentState {
       for (const raw of imported) {
         const x = obj(raw);
         const lid = str(x.invocationId, "");
-        if (!lid || state.attempts.has(lid)) continue;
-        state.attempts.set(lid, {
+        if (!lid || attempts.has(lid)) continue;
+        setAttempt(lid, {
           invocationId: lid, attempt: 1, childRunId: str(x.childRunId, ""), taskKey: `legacy:${lid}`, providerId: str(x.providerId, ""), requestFingerprint: "legacy", principalId: "", principalKind: "agent",
           caseContextFingerprint: "", protocolVersion: 1, depth: 1, budgetLimit: "unknown", admittedAt: event.occurredAt, admissionEventId: event.eventId, legacy: true, phase: "dispatching", aborted: false, legacyReleased: x.released === true,
         });
@@ -172,18 +182,18 @@ export function evolve(state: ParentState, event: StoredEvent): ParentState {
       // Keys are in metadata; the reasons are erasable content, so a fold after erasure still enforces each revocation (generically).
       const reasons = obj(obj(event.payload).reasons);
       for (const key of Array.isArray(m.revokedKeys) ? (m.revokedKeys as unknown[]) : []) {
-        if (typeof key === "string") state.revoked.set(key, str(reasons[key], "revoked under the pre-change protocol"));
+        if (typeof key === "string") setRevoked(key, str(reasons[key], "revoked under the pre-change protocol"));
       }
       break;
     }
     case RLM_EVENTS.legacyReleased: {
       const lid = typeof m.invocationId === "string" ? m.invocationId : undefined;
-      const la = lid !== undefined ? state.attempts.get(lid) : undefined;
-      if (la?.legacy) la.legacyReleased = true;
+      const la = lid !== undefined ? attempts.get(lid) : undefined;
+      if (la?.legacy) setAttempt(la.invocationId, { ...la, legacyReleased: true });
       break;
     }
   }
-  return next;
+  return { ...next, attempts, revoked };
 }
 
 export function foldParent(events: readonly StoredEvent[]): ParentState {

@@ -908,12 +908,30 @@ describe("round-6 regressions", () => {
     const invokesBefore = w.provider.calls.filter((c) => c.kind === "invoke").length;
     expect(invokesBefore).toBe(1);
     expect((await w.control(0)).some((e) => e.eventType === "rlm.outcome.accepted")).toBe(true);
+    const accepted = (await w.control(0)).find((e) => e.eventType === "rlm.outcome.accepted")!;
+    const acceptedStatus = (accepted.metadata as { status: string }).status;
+    expect(acceptedStatus).toBe("completed");
+    const recoveryInvokes: string[] = [];
+    const facade = new Proxy(w.provider, {
+      get(target, property) {
+        if (property === "invoke") return (...args: Parameters<ModelProvider["invoke"]>) => {
+          recoveryInvokes.push(args[2].runId);
+          return target.invoke(...args);
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    w.registry = createRlmRegistry();
+    w.registry.register({ provider: facade, label: "recovery", ...({ availability: { status: "available" } } as object) });
     await w.restartChecked("crash window");
     await w.settle();
+    expect(recoveryInvokes).toEqual([]);
     expect(w.provider.calls.filter((c) => c.kind === "invoke").length).toBe(invokesBefore);
+    await eventually("replayed child completion", async () => (await w.rt.service.getRun(alice, { runId: rlmRun! })).status === "completed");
     const view = await w.rt.service.getRun(alice, { runId: rlmRun! });
-    expect(view.status).toBe("completed");
-    expect((view.output as { status?: string }).status).toBe("completed");
+    expect(view.output).toEqual({ runId: rlmRun, status: acceptedStatus });
+    expect(recoveryInvokes).toEqual([]);
     await checkInvariants(w, "crash window");
   });
 
