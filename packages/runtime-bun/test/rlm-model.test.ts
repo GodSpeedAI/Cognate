@@ -904,6 +904,8 @@ describe("round-6 regressions", () => {
     await w.invoke(0, "a", "t1", 1);
     await w.settle();
     expect(crashed).toBe(true);
+    if (rlmRun === undefined) throw new Error("crash did not capture the RLM child run ID");
+    const childRunId: string = rlmRun;
     w.beforeCommit = undefined;
     const invokesBefore = w.provider.calls.filter((c) => c.kind === "invoke").length;
     expect(invokesBefore).toBe(1);
@@ -928,9 +930,9 @@ describe("round-6 regressions", () => {
     await w.settle();
     expect(recoveryInvokes).toEqual([]);
     expect(w.provider.calls.filter((c) => c.kind === "invoke").length).toBe(invokesBefore);
-    await eventually("replayed child completion", async () => (await w.rt.service.getRun(alice, { runId: rlmRun! })).status === "completed");
-    const view = await w.rt.service.getRun(alice, { runId: rlmRun! });
-    expect(view.output).toEqual({ runId: rlmRun, status: acceptedStatus });
+    await eventually("replayed child completion", async () => (await w.rt.service.getRun(alice, { runId: childRunId })).status === "completed");
+    const view = await w.rt.service.getRun(alice, { runId: childRunId });
+    expect(view.output).toEqual({ runId: childRunId, status: acceptedStatus });
     expect(recoveryInvokes).toEqual([]);
     await checkInvariants(w, "crash window");
   });
