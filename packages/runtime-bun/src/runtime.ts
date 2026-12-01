@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { ArtifactService } from "@godspeedai/cognate-artifacts";
 import { ContinuationService } from "@godspeedai/cognate-continuations";
-import { type DrainReport, type DurableStore, type Json, NotFoundError, OutboxDispatcher, RunOwnershipHeldError } from "@godspeedai/cognate-events";
+import { type DrainReport, type DurableStore, type Json, NotFoundError, RecordConflictError, OutboxDispatcher, RunOwnershipHeldError } from "@godspeedai/cognate-events";
 import { createCordisKernel } from "@godspeedai/cognate-kernel-cordis";
 import type { Principal } from "@godspeedai/cognate-kernel-api";
 import type { RunView } from "@godspeedai/cognate-runtime-api";
@@ -485,10 +485,14 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   }
 
   async function completeErasureJob(job: { readonly id: string; readonly version: number; readonly value: Record<string, Json> }): Promise<void> {
-    await store.commit({
-      appends: [],
-      records: [{ collection: ERASURES, id: job.id, expectedVersion: job.version, value: { ...job.value, status: "complete", completedAt: new Date().toISOString() } }],
-    });
+    try {
+      await store.commit({
+        appends: [],
+        records: [{ collection: ERASURES, id: job.id, expectedVersion: job.version, value: { ...job.value, status: "complete", completedAt: new Date().toISOString() } }],
+      });
+    } catch (error) {
+      if (!(error instanceof RecordConflictError) || (await store.getRecord(ERASURES, job.id))?.value.status !== "complete") throw error;
+    }
   }
 
   async function resumeErasureJobs(): Promise<void> {
@@ -511,14 +515,19 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     if (!target) throw new NotFoundError(`event ${eventId} not found`);
     let job = await store.getRecord(ERASURES, eventId);
     if (!job) {
-      await store.commit({
-        appends: [],
-        records: [{ collection: ERASURES, id: eventId, expectedVersion: 0, value: { status: "propagating", reason, actorId: actor.id, streamId: target.streamId, runId: target.runId, eventType: target.eventType, startedAt: new Date().toISOString() } }],
-      });
+      try {
+        await store.commit({
+          appends: [],
+          records: [{ collection: ERASURES, id: eventId, expectedVersion: 0, value: { status: "propagating", reason, actorId: actor.id, streamId: target.streamId, runId: target.runId, eventType: target.eventType, startedAt: new Date().toISOString() } }],
+        });
+      } catch (error) {
+        if (!(error instanceof RecordConflictError)) throw error;
+      }
       job = await store.getRecord(ERASURES, eventId);
     }
     if (!job) throw new Error(`erase: could not record the propagation job for ${eventId}`);
-    await propagateErasure({ id: eventId, streamId: target.streamId, runId: target.runId, eventType: target.eventType, reason });
+    if (job.value.status === "complete") return;
+    await propagateErasure({ id: eventId, streamId: target.streamId, runId: target.runId, eventType: target.eventType, reason: job.value.reason as string });
     await completeErasureJob(job);
   }
 

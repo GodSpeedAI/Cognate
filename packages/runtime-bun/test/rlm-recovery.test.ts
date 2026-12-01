@@ -14,7 +14,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Json } from "@godspeedai/cognate-events";
+import type { CommitRequest, DurableStore, Json } from "@godspeedai/cognate-events";
 import type { AgentDefinition, Caller, InvocationView, ProviderFacts, RlmInvokeRequest, RlmProvider, RunContext } from "@godspeedai/cognate-runtime-api";
 import { RLM_CAPABILITIES } from "@godspeedai/cognate-runtime-api";
 import { openPostgresStore } from "@godspeedai/cognate-store-postgres";
@@ -311,3 +311,67 @@ test("SIGKILL after the intent is durable and before provider.invoke: zero invok
     expect(invokes()).toBe(0);
   });
 }, 60_000);
+
+
+// Both recovery and a first erase can race to write the same durable job. Force the CAS race at
+// the store seam while using the real PostgreSQL adapter for payloads, records and tombstones.
+for (const phase of ["complete", "propagating"] as const) {
+  test(`concurrent erasure job ${phase} writes converge on PostgreSQL`, async () => {
+    const pg = await openSchema(`erasure_race_${crypto.randomUUID().replaceAll("-", "")}`);
+    const inner = pg.store;
+    const runtimes: Runtime[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let count = 0;
+    const store: DurableStore = new Proxy(inner, {
+      get(target, property) {
+        if (property === "commit") return async (request: CommitRequest) => {
+          if (request.records?.some((r) => r.collection === "erasures" && r.value.status === phase)) {
+            if (++count === 2) release();
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([gate, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("erasure race barrier timed out")), 10_000); })]);
+            } finally { if (timer) clearTimeout(timer); }
+          }
+          return target.commit(request);
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const options = { agents: [], store: { store }, policy, actions };
+    try {
+      const { events } = await inner.commit({ appends: [{ streamId: "s", expectedVersion: 0, events: [{ eventType: "test", schemaVersion: 1, occurredAt: "2026-01-01T00:00:00Z", tenant: "t", correlationId: "c", causationId: null, runId: null, scopeId: "root", payload: { private: true } }] }] });
+      const id = events[0]!.eventId;
+      if (phase === "complete") {
+        await inner.commit({ appends: [], records: [{ collection: "erasures", id, expectedVersion: 0, value: { status: "propagating", reason: "privacy", actorId: "alice", streamId: "s", runId: null, eventType: "test" } }] });
+        const starts = await Promise.allSettled([createRuntime(options), createRuntime(options)]);
+        for (const result of starts) if (result.status === "fulfilled") runtimes.push(result.value);
+        expect(starts.map((result) => result.status)).toEqual(["fulfilled", "fulfilled"]);
+      } else {
+        const runtime = await createRuntime(options);
+        runtimes.push(runtime);
+        const actor = { id: "alice", kind: "user" as const };
+        const attempts = await Promise.allSettled([runtime.erase(id, "first", actor), runtime.erase(id, "second", actor)]);
+        expect(attempts.map((result) => result.status)).toEqual(["fulfilled", "fulfilled"]);
+      }
+      expect(count).toBe(2);
+      const job = await inner.getRecord("erasures", id);
+      const erased = await inner.getEvent(id);
+      expect(job?.value.status).toBe("complete");
+      const reason = job?.value.reason;
+      if (typeof reason !== "string") throw new Error("erasure job has no reason");
+      expect(erased?.payload).toBeNull();
+      expect(erased?.erasure?.reason).toBe(reason);
+      if (phase === "propagating") expect(["first", "second"]).toContain(reason);
+      const tombstones = await inner.readStream("$erasures");
+      expect(tombstones).toHaveLength(1);
+      expect((tombstones[0]!.payload as { reason: string }).reason).toBe(reason);
+    } finally {
+      release();
+      for (const runtime of runtimes) await runtime.close();
+      await pg.dropSchema();
+      await pg.close();
+    }
+  }, 30_000);
+}
