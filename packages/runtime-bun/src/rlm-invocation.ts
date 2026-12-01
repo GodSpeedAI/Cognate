@@ -49,6 +49,12 @@ export type CancelOutcome = "cancelled" | "not-dispatched" | "failed";
 /** admitted → started → dispatching → (observed terminal | cancel requested → settled); released is derived. */
 export type Phase = "admitted" | "started" | "dispatching";
 
+export type TerminalDecision =
+  | { readonly kind: "complete"; readonly reconciled: boolean }
+  | { readonly kind: "provider-refused"; readonly code: string }
+  | { readonly kind: "ambiguous-no-outcome" }
+  | { readonly kind: "ambiguous-contradiction"; readonly providerStatus: "failed" | "timedOut" | "cancelled" };
+
 export interface Attempt {
   readonly invocationId: string;
   readonly attempt: number;
@@ -68,11 +74,12 @@ export interface Attempt {
   readonly admissionEventId: string;
   /** An attempt imported from the pre-change `/rlm` state: never driven, only inspected and released. */
   readonly legacy: boolean;
+  readonly legacyVerified?: boolean;
   phase: Phase;
   aborted: boolean;
   cancel?: { reason: string; settled?: { outcome: CancelOutcome; errorClass?: string } };
   /** An outcome was accepted; `observed` says whether the provider was seen terminal (release) or an operator said so (not release). */
-  accepted?: { status: string; observed: "terminal" | "operator" };
+  accepted?: { status: string; observed: "terminal" | "operator"; terminal: TerminalDecision };
   disposition?: string;
   legacyReleased: boolean;
 }
@@ -85,12 +92,13 @@ export interface ParentState {
   readonly revoked: Map<string, string>;
   parentCancelled?: string;
   legacyImported: boolean;
+  legacyAmbiguous: boolean;
 }
 
 const obj = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {});
 const str = (value: unknown, fallback: string): string => (typeof value === "string" ? value : fallback);
 
-export const emptyState = (): ParentState => ({ version: 0, lastEventId: null, attempts: new Map(), revoked: new Map(), legacyImported: false });
+export const emptyState = (): ParentState => ({ version: 0, lastEventId: null, attempts: new Map(), revoked: new Map(), legacyImported: false, legacyAmbiguous: false });
 
 /** How one committed event changes the state. Reads routing facts from metadata; payload content never matters. */
 export function evolve(state: ParentState, event: StoredEvent): ParentState {
@@ -162,13 +170,24 @@ export function evolve(state: ParentState, event: StoredEvent): ParentState {
       next.parentCancelled = state.parentCancelled ?? str(p.reason, "parent cancelled");
       break;
     case RLM_EVENTS.outcomeAccepted:
-      if (a && !a.accepted) setAttempt(a.invocationId, { ...a, accepted: { status: str(m.status, str(p.status, "completed")), observed: m.observed === "operator" ? "operator" : "terminal" } });
+      if (a && !a.accepted) {
+        const t = obj(m.terminal);
+        let terminal: TerminalDecision = { kind: "complete", reconciled: false };
+        if (t.kind === "complete") terminal = { kind: "complete", reconciled: t.reconciled === true };
+        else if (t.kind === "provider-refused" && typeof t.code === "string" && /^[a-z0-9._-]{1,48}$/.test(t.code)) terminal = { kind: "provider-refused", code: t.code };
+        else if (t.kind === "ambiguous-no-outcome") terminal = { kind: "ambiguous-no-outcome" };
+        else if (t.kind === "ambiguous-contradiction" && (t.providerStatus === "failed" || t.providerStatus === "timedOut" || t.providerStatus === "cancelled")) terminal = { kind: "ambiguous-contradiction", providerStatus: t.providerStatus };
+        else if (m.terminal !== undefined) throw new Error("invalid RLM terminal decision in control metadata");
+        else if (a.disposition) terminal = { kind: "complete", reconciled: true }; // histories written before terminal decisions
+        setAttempt(a.invocationId, { ...a, accepted: { status: str(m.status, str(p.status, "completed")), observed: m.observed === "operator" ? "operator" : "terminal", terminal } });
+      }
       break;
     case RLM_EVENTS.operatorDisposition:
       if (a) setAttempt(a.invocationId, { ...a, disposition: str(m.disposition, "recorded") });
       break;
     case RLM_EVENTS.legacyImported: {
       next.legacyImported = true;
+      next.legacyAmbiguous = state.legacyAmbiguous || m.ambiguous === true;
       const imported = Array.isArray(m.attempts) ? (m.attempts as unknown[]) : [];
       for (const raw of imported) {
         const x = obj(raw);
@@ -176,7 +195,7 @@ export function evolve(state: ParentState, event: StoredEvent): ParentState {
         if (!lid || attempts.has(lid)) continue;
         setAttempt(lid, {
           invocationId: lid, attempt: 1, childRunId: str(x.childRunId, ""), taskKey: `legacy:${lid}`, providerId: str(x.providerId, ""), requestFingerprint: "legacy", principalId: "", principalKind: "agent",
-          caseContextFingerprint: "", protocolVersion: 1, depth: 1, budgetLimit: "unknown", admittedAt: event.occurredAt, admissionEventId: event.eventId, legacy: true, phase: "dispatching", aborted: false, legacyReleased: x.released === true,
+          caseContextFingerprint: "", protocolVersion: 1, depth: 1, budgetLimit: "unknown", admittedAt: event.occurredAt, admissionEventId: event.eventId, legacy: true, legacyVerified: x.verified === true, phase: "dispatching", aborted: false, legacyReleased: false,
         });
       }
       // Keys are in metadata; the reasons are erasable content, so a fold after erasure still enforces each revocation (generically).
@@ -189,7 +208,7 @@ export function evolve(state: ParentState, event: StoredEvent): ParentState {
     case RLM_EVENTS.legacyReleased: {
       const lid = typeof m.invocationId === "string" ? m.invocationId : undefined;
       const la = lid !== undefined ? attempts.get(lid) : undefined;
-      if (la?.legacy) setAttempt(la.invocationId, { ...la, legacyReleased: true });
+      if (la?.legacy && la.legacyVerified && (m.evidence === "terminal" || m.evidence === "cancelled")) setAttempt(la.invocationId, { ...la, legacyReleased: true });
       break;
     }
   }
@@ -239,6 +258,7 @@ export interface AdmitFacts {
   readonly principalKind: string;
   readonly caseContextFingerprint: string;
   readonly depth: number;
+  readonly admittedAt: string;
   readonly budgetLimit: number | "unknown";
   readonly reservationRef?: string;
   /** Request content (erasable): the task text and authority the child starts from. Never read by `decide`. */
@@ -250,14 +270,14 @@ export type Command =
   | { readonly kind: "StartChild"; readonly invocationId: string }
   | { readonly kind: "IntendDispatch"; readonly invocationId: string; readonly requestFingerprint: string; readonly childRunId: string }
   | { readonly kind: "RecordDispatchAborted"; readonly invocationId: string; readonly reason: string }
-  | { readonly kind: "AcceptOutcome"; readonly invocationId: string; readonly status: string; readonly observed: "terminal" | "operator"; readonly viewRef?: string; /** An operator-observed outcome while the provider is not seen terminal: the stop request commits in the same transition. */ readonly stopProvider?: string }
+  | { readonly kind: "AcceptOutcome"; readonly invocationId: string; readonly status: string; readonly observed: "terminal" | "operator"; readonly terminal?: TerminalDecision; readonly viewRef?: string; /** An operator-observed outcome while the provider is not seen terminal: the stop request commits in the same transition. */ readonly stopProvider?: string }
   | { readonly kind: "RecordOperatorDisposition"; readonly invocationId: string; readonly disposition: string }
   | { readonly kind: "RequestCancel"; readonly invocationId: string; readonly reason: string }
   | { readonly kind: "SettleCancel"; readonly invocationId: string; readonly outcome: CancelOutcome; readonly errorClass?: string }
   | { readonly kind: "CancelParent"; readonly reason: string }
   | { readonly kind: "Revoke"; readonly key: string; readonly reason: string }
-  | { readonly kind: "ImportLegacy"; readonly attempts: readonly { invocationId: string; childRunId: string; providerId: string; released?: boolean }[]; readonly revoked: readonly { key: string; reason: string }[]; readonly source: string }
-  | { readonly kind: "ReleaseLegacy"; readonly invocationId: string };
+  | { readonly kind: "ImportLegacy"; readonly attempts: readonly { invocationId: string; childRunId: string; providerId: string; released?: boolean; verified?: boolean }[]; readonly ambiguous?: boolean; readonly revoked: readonly { key: string; reason: string }[]; readonly source: string }
+  | { readonly kind: "ReleaseLegacy"; readonly invocationId: string; readonly evidence?: "terminal" | "cancelled" };
 
 /** A refusal is a decision, not a failure: the command's precondition is not a state of the aggregate. */
 export class Refusal extends Error {
@@ -299,13 +319,14 @@ export function decide(state: ParentState, command: Command): Decision | Refusal
       if (state.parentCancelled !== undefined || command.parentCancelledNow) return new Refusal("withdrawn", "parent run was cancelled; no new dispatch");
       const withdrawn = withdrawnReason(state, f.invocationId);
       if (withdrawn) return new Refusal("withdrawn", `${withdrawn}; no new dispatch`);
+      if (state.legacyAmbiguous) return new Refusal("legacy", "erased pre-change history requires verified manual recovery before admission");
       const unreleasedLegacy = [...state.attempts.values()].find((x) => x.legacy && !isReleased(x));
       if (unreleasedLegacy) return new Refusal("legacy", `the pre-change attempt ${unreleasedLegacy.invocationId} of this parent is not settled; reconcile it (rlm.cancel) before a new admission`);
       for (const other of state.attempts.values()) if (other.taskKey === f.taskKey && !isReleased(other)) return new Refusal("attempt", `attempt ${other.invocationId} for this task is unresolved; reconcile or cancel it (and settle its provider cancel) before a new attempt`);
       return {
         events: [planned(RLM_EVENTS.admitted, {
           invocationId: f.invocationId, attempt: f.attempt, childRunId: f.childRunId, taskKey: f.taskKey, providerId: f.providerId, requestFingerprint: f.requestFingerprint, principalId: f.principalId, principalKind: f.principalKind,
-          caseContextFingerprint: f.caseContextFingerprint, protocolVersion: RLM_PROTOCOL, depth: f.depth, budgetLimit: f.budgetLimit, admittedAt: new Date().toISOString(), ...(f.reservationRef ? { reservationRef: f.reservationRef } : {}),
+          caseContextFingerprint: f.caseContextFingerprint, protocolVersion: RLM_PROTOCOL, depth: f.depth, budgetLimit: f.budgetLimit, admittedAt: f.admittedAt, ...(f.reservationRef ? { reservationRef: f.reservationRef } : {}),
         }, { request: f.request })],
       };
     }
@@ -342,7 +363,9 @@ export function decide(state: ParentState, command: Command): Decision | Refusal
       const a = need(command.invocationId);
       if (a instanceof Refusal) return a;
       if (a.accepted) return { events: [], attempt: a };
-      const accepted = planned(RLM_EVENTS.outcomeAccepted, { invocationId: a.invocationId, attempt: a.attempt, status: command.status, observed: command.observed }, command.viewRef ? { viewRef: command.viewRef } : {});
+      const terminal = command.terminal ?? { kind: "complete" as const, reconciled: false };
+      if (terminal.kind === "provider-refused" && !/^[a-z0-9._-]{1,48}$/.test(terminal.code)) return new Refusal("invalid", "invalid provider refusal code");
+      const accepted = planned(RLM_EVENTS.outcomeAccepted, { invocationId: a.invocationId, attempt: a.attempt, status: command.status, observed: command.observed, terminal }, command.viewRef ? { viewRef: command.viewRef } : {});
       const stop = command.stopProvider && !a.cancel && !a.legacy ? [planned(RLM_EVENTS.cancelRequested, { invocationId: a.invocationId, attempt: a.attempt }, { reason: command.stopProvider })] : [];
       return { events: [accepted, ...stop], attempt: a };
     }
@@ -375,19 +398,27 @@ export function decide(state: ParentState, command: Command): Decision | Refusal
       for (const a of state.attempts.values()) if (!a.legacy && !isReleased(a) && !a.cancel) events.push(planned(RLM_EVENTS.cancelRequested, { invocationId: a.invocationId, attempt: a.attempt }, { reason: `parent cancelled: ${command.reason}` }));
       return { events };
     }
-    case "Revoke":
-      return { events: [planned(RLM_EVENTS.revoked, { key: command.key }, { reason: command.reason })] };
+    case "Revoke": {
+      const events = [planned(RLM_EVENTS.revoked, { key: command.key }, { reason: command.reason })];
+      for (const a of state.attempts.values()) {
+        if (!a.legacy && a.phase === "dispatching" && !isReleased(a) && !a.cancel && (command.key === "*" || command.key === a.invocationId)) {
+          events.push(planned(RLM_EVENTS.cancelRequested, { invocationId: a.invocationId, attempt: a.attempt }, { reason: `authority revoked: ${command.reason}` }));
+        }
+      }
+      return { events };
+    }
     case "ImportLegacy": {
       if (state.legacyImported) return { events: [] };
       // Ids and keys are routing facts (metadata); the free-text revocation reasons are content (erasable payload).
-      return { events: [planned(RLM_EVENTS.legacyImported, { source: command.source, attempts: command.attempts as unknown as Json, revokedKeys: command.revoked.map((r) => r.key) }, { reasons: Object.fromEntries(command.revoked.map((r) => [r.key, r.reason])) })] };
+      return { events: [planned(RLM_EVENTS.legacyImported, { source: command.source, ambiguous: command.ambiguous === true, attempts: command.attempts as unknown as Json, revokedKeys: command.revoked.map((r) => r.key) }, { reasons: Object.fromEntries(command.revoked.map((r) => [r.key, r.reason])) })] };
     }
     case "ReleaseLegacy": {
       const a = need(command.invocationId);
       if (a instanceof Refusal) return a;
       if (!a.legacy) return new Refusal("invalid", `${a.invocationId} is not a pre-change attempt`);
       if (a.legacyReleased) return { events: [], attempt: a };
-      return { events: [planned(RLM_EVENTS.legacyReleased, { invocationId: a.invocationId })], attempt: a };
+      if (!a.legacyVerified || !command.evidence) return new Refusal("legacy", "legacy release requires verified provider evidence");
+      return { events: [planned(RLM_EVENTS.legacyReleased, { invocationId: a.invocationId, evidence: command.evidence })], attempt: a };
     }
   }
 }

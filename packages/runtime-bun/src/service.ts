@@ -73,7 +73,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       const occurredAt = new Date().toISOString();
       const startedMetadata = {
         agent: agent.id, agentVersion: agent.version, startedBy: caller.actor.id, startedByKind: caller.actor.kind,
-        ...(rlmAdmission ? { rlmProtocol: RLM_PROTOCOL } : {}),
+        ...(rlmAdmission ? { rlmProtocol: RLM_PROTOCOL } : { rlmParentHistory: 1 }),
         ...(caseContext ? { caseContext: { ...caseContext, principal: caller.actor.id } as unknown as Json } : {}),
         // The brief is content: it goes in the erasable `run.started` payload, never metadata (see assignmentOf).
         ...(assignment ? { assignment: (({ brief: _brief, ...binding }) => binding)(assignment) as unknown as Json, ...(request.linkExpiresAt !== undefined ? { linkExpiresAt: request.linkExpiresAt } : {}) } : {}),

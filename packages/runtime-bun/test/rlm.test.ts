@@ -591,7 +591,7 @@ describe("RLM component (I1)", () => {
   const seedParent = async (store: DurableStore, parentRunId: string): Promise<void> => {
     await store.commit({ appends: [{ streamId: `run-${parentRunId}`, expectedVersion: 0, events: [{ eventType: "run.started", schemaVersion: 1, occurredAt: new Date().toISOString(), tenant: alice.tenant, correlationId: "c", causationId: null, runId: parentRunId, scopeId: "s", payload: {}, metadata: {} }] }] });
   };
-  const facts = (invocationId: string, over: Partial<Record<string, unknown>> = {}) => ({ invocationId, attempt: 1, childRunId: `child-${invocationId}`, taskKey: "task", providerId: "x", requestFingerprint: "f", principalId: "alice", principalKind: "agent", caseContextFingerprint: "c", depth: 1, budgetLimit: "unknown" as const, request: {} as Json, ...over });
+  const facts = (invocationId: string, over: Partial<Record<string, unknown>> = {}) => ({ invocationId, attempt: 1, childRunId: `child-${invocationId}`, taskKey: "task", providerId: "x", requestFingerprint: "f", principalId: "alice", principalKind: "agent", caseContextFingerprint: "c", depth: 1, admittedAt: "2026-01-01T00:00:00Z", budgetLimit: "unknown" as const, request: {} as Json, ...over });
   const run = async (store: DurableStore, parent: string, command: Command) => {
     const outcome = await execute(store, parent, command);
     if (!outcome.ok) throw outcome.refusal;
@@ -1413,7 +1413,7 @@ describe("RLM component (I1)", () => {
       "run-child-run": [{ eventType: "run.started", metadata: { rlmProtocol: 2 }, ...envelope }],
       "run-parent-run": [{ eventType: "run.started", metadata: {}, ...envelope }],
       [rlmControlStream("parent-run")]: buildControlEvents(envelope, "parent-run", [
-        { eventType: "rlm.admitted", metadata: { invocationId: INV, attempt: 1, childRunId: "child-run", taskKey: "t", providerId: "test-provider", requestFingerprint: requestFingerprint(input), principalId: "alice", principalKind: "agent", protocolVersion: 2, depth: 1, budgetLimit: "unknown" }, payload: { request: input } },
+        { eventType: "rlm.admitted", metadata: { invocationId: INV, attempt: 1, childRunId: "child-run", taskKey: "t", providerId: "test-provider", requestFingerprint: requestFingerprint(input), principalId: "alice", principalKind: "agent", protocolVersion: 2, depth: 1, admittedAt: "2026-01-01T00:00:00Z", budgetLimit: "unknown" }, payload: { request: input } },
         { eventType: "rlm.child.started", metadata: { invocationId: INV, attempt: 1, childRunId: "child-run" }, payload: {} },
       ], null),
     });
@@ -1426,6 +1426,38 @@ describe("RLM component (I1)", () => {
     await expect(agent.run(input, ctx)).rejects.toThrow(/this run was cancelled/);
     expect(calls).toEqual([]);
     expect(childReads).toBe(1); // the read right before invoke is the one that stopped it
+  });
+
+
+  test("revocation committed while the child status lookup waits prevents provider entry", async () => {
+    const calls: string[] = [];
+    let childReads = 0;
+    const registry = createRlmRegistry();
+    registry.register({ provider: { ...testProvider("test-provider", "complete"), invoke: async () => { calls.push("invoke"); return { runId: "x" }; } } as RlmProvider, label: "last-look" });
+    const input = { invocationId: INV, providerId: "test-provider", runId: "parent-run", depth: 1, maxDepth: 2, attempt: 1, task: { purpose: "p", acceptance: [], contextRefs: [], contextDigest: DIGEST }, authority: { tools: [], mode: "read-only" }, budget: { currency: "time", limit: "unknown" } } as unknown as Json;
+    const envelope = { tenant: alice.tenant, correlationId: "c", scopeId: "s", cause: "parent-started" };
+    const store = fakeStore({
+      "run-child-run": [{ eventType: "run.started", metadata: { rlmProtocol: 2 }, ...envelope }],
+      "run-parent-run": [{ eventType: "run.started", metadata: {}, ...envelope }],
+      [rlmControlStream("parent-run")]: buildControlEvents(envelope, "parent-run", [
+        { eventType: "rlm.admitted", metadata: { invocationId: INV, attempt: 1, childRunId: "child-run", taskKey: "t", providerId: "test-provider", requestFingerprint: requestFingerprint(input), principalId: "alice", principalKind: "agent", protocolVersion: 2, depth: 1, admittedAt: "2026-01-01T00:00:00Z", budgetLimit: "unknown" }, payload: { request: input } },
+        { eventType: "rlm.child.started", metadata: { invocationId: INV, attempt: 1, childRunId: "child-run" }, payload: {} },
+      ], null),
+    });
+    const service = {
+      getRun: async (_caller: Caller, request: { runId: string }) => {
+        if (request.runId === "child-run") {
+          childReads++;
+          await execute(store, "parent-run", { kind: "Revoke", key: INV, reason: "withdrawn while reading child" });
+        }
+        return { status: "running", startedBy: "alice" };
+      },
+    } as unknown as RuntimeService;
+    const agent = createRlmAgent({ registry, getService: () => service, getStore: () => store });
+    const ctx = { runId: "child-run", actor: alice.actor, tenant: alice.tenant, signal: new AbortController().signal, emit: async () => {}, step: async (_id: string, fn: () => unknown) => fn() } as unknown as RunContext;
+    await expect(agent.run(input, ctx)).rejects.toThrow(/cancelled before dispatch/);
+    expect(calls).toEqual([]);
+    expect(childReads).toBe(1);
   });
 
 
@@ -1880,8 +1912,9 @@ describe("RLM component (I1)", () => {
     const kid = await rt.service.startRun(alice, { agent: "agent.other", input: {}, idempotencyKey: "ghost-kid" });
     const old = { invocationId: INV, runId: kid.runId, providerId: "test-provider", parentRunId: run.runId, depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "started" };
     await rt.service.updateState(alice, { runId: run.runId, update: { snapshot: { rlm: { invocations: { [INV]: old } } } as unknown as Json }, idempotencyKey: "ghost-binding" });
-    expect(await cancelCap(rt, run.runId)).toMatchObject({ status: "cancelled", dispatched: false });
+    await expect(cancelCap(rt, run.runId)).rejects.toThrow(/ownership cannot be verified/);
     expect(provider.cancels).toBe(0);
+    expect((await readParent(rt.store, run.runId)).attempts.get(INV)?.legacyReleased).toBe(false);
     expect((await rt.service.getRun(alice, { runId: kid.runId })).status).not.toBe("cancelled"); // an unrelated run is not touched through a planted binding
   });
 

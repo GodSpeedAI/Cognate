@@ -26,7 +26,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fc from "fast-check";
 import type { DurableStore, Json, StoredEvent } from "@godspeedai/cognate-events";
 import type { AgentDefinition, Caller, InvocationView, ProviderFacts, RlmInvokeInput, RlmInvokeRequest, RlmProvider, RunContext } from "@godspeedai/cognate-runtime-api";
-import { RLM_AGENT_ID, RLM_CAPABILITIES } from "@godspeedai/cognate-runtime-api";
+import { RLM_AGENT_ID, RLM_CAPABILITIES, RlmProviderRefusal } from "@godspeedai/cognate-runtime-api";
 import { openSqliteStore } from "@godspeedai/cognate-store-sqlite";
 import { openPostgresStore } from "@godspeedai/cognate-store-postgres";
 import { decide, execute, foldParent, readParent, Refusal, type Command, type ParentState } from "../src/rlm-invocation.ts";
@@ -53,7 +53,7 @@ async function eventually(what: string, check: () => Promise<boolean>, ms = 6000
 
 // ── the provider, with a call log on the store's logical clock ─────────────────────────────────────────────
 
-type Plan = "complete" | "hang" | "lost" | "hostile" | "accessor" | "mutate" | "running";
+type Plan = "refusal" | "complete" | "hang" | "lost" | "hostile" | "accessor" | "mutate" | "running";
 interface Call { readonly kind: "invoke" | "cancel"; readonly child: string; readonly invocationId: string; readonly start: number; /** when `invoke` returned or threw */ end?: number; ok?: boolean; /** when the REMOTE work ended: the provider reached a terminal state or confirmed a cancel (a lost response ends `invoke`, not the work) */ remoteEnd?: number }
 
 class Clock {
@@ -67,6 +67,7 @@ class Clock {
 class ModelProvider implements RlmProvider {
   readonly id = "model-provider";
   readonly calls: Call[] = [];
+  inspectCalls = 0;
   readonly plans = new Map<string, Plan>();
   readonly views = new Map<string, unknown>();
   readonly gates = new Map<string, () => void>();
@@ -91,6 +92,7 @@ class ModelProvider implements RlmProvider {
     };
     const plan = this.plans.get(req.invocationId) ?? "complete";
     try {
+      if (plan === "refusal") throw new RlmProviderRefusal("private provider detail", "quota");
       if (plan === "hang") {
         await new Promise<void>((resolve) => {
           this.gates.set(ctx.runId, resolve);
@@ -134,6 +136,7 @@ class ModelProvider implements RlmProvider {
     }
   }
   async inspect(runId: string): Promise<InvocationView> {
+    this.inspectCalls++;
     return (this.views.get(runId) as InvocationView | undefined) ?? { ...this.view("unknown", undefined) };
   }
   async cancel(runId: string): Promise<void> {
@@ -448,7 +451,7 @@ const canon = (v: unknown): unknown => (Array.isArray(v) ? v.map(canon) : v && t
 /** The signature of a decision: events (type and non-erasable metadata, plus planned payload) or the refusal code. */
 function signature(d: ReturnType<typeof decide>): string {
   if (d instanceof Refusal) return `refused:${d.code}`;
-  return JSON.stringify(canon({ events: d.events.map((e) => ({ t: e.eventType, m: { ...e.metadata, admittedAt: undefined } })), attempt: d.attempt?.invocationId ?? null }));
+  return JSON.stringify(canon({ events: d.events.map((e) => ({ t: e.eventType, m: e.metadata })), attempt: d.attempt?.invocationId ?? null }));
 }
 
 /**
@@ -485,7 +488,7 @@ async function checkErasureInvariance(w: World, context: string): Promise<void> 
       for (const task of TASKS) {
         for (const attempt of [1, 2]) {
           for (const parentCancelledNow of [false, true]) {
-            commands.push({ kind: "Admit", parentCancelledNow, facts: { invocationId: inv, attempt, childRunId: held?.childRunId ?? `new-${inv}`, taskKey: `task:${task}`, providerId: "model-provider", requestFingerprint: held?.requestFingerprint ?? `fp-${task}`, principalId: "alice", principalKind: "agent", caseContextFingerprint: "cc", depth: 1, budgetLimit: "unknown", request: { task } as unknown as Json } });
+            commands.push({ kind: "Admit", parentCancelledNow, facts: { invocationId: inv, attempt, childRunId: held?.childRunId ?? `new-${inv}`, taskKey: `task:${task}`, providerId: "model-provider", requestFingerprint: held?.requestFingerprint ?? `fp-${task}`, principalId: "alice", principalKind: "agent", caseContextFingerprint: "cc", depth: 1, admittedAt: "2026-01-01T00:00:00Z", budgetLimit: "unknown", request: { task } as unknown as Json } });
           }
         }
       }
@@ -512,7 +515,22 @@ async function checkCancelDelivery(w: World, context: string): Promise<void> {
       const call = w.provider.calls.find((c) => c.kind === "invoke" && c.child === a.childRunId);
       const cancelTick = cancelIdx >= 0 ? w.clock.eventTick.get(events[cancelIdx]!.eventId) ?? 0 : 0;
       const stillLive = call !== undefined && (call.remoteEnd === undefined || call.remoteEnd > cancelTick);
-      if (cancelIdx >= 0 && a.intendedPos !== undefined && a.intendedPos < cancelIdx && stillLive && !w.provider.calls.some((c) => c.kind === "cancel" && c.child === a.childRunId)) throw new Error(`I7: ${a.inv} dispatched but its provider was never sent a cancel after the parent was cancelled [${context}]`);
+      if (cancelIdx >= 0 && a.intendedPos !== undefined && a.intendedPos < cancelIdx && stillLive && !w.provider.calls.some((c) => c.kind === "cancel" && c.child === a.childRunId && (c.start > cancelTick || c.end === undefined || c.end > cancelTick))) throw new Error(`I7: ${a.inv} dispatched but its provider was never sent a cancel after the parent was cancelled [${context}]`);
+    }
+  }
+  for (let p = 0; p < streams.length; p++) {
+    const events = streams[p]!;
+    for (const revoke of events.filter((e) => e.eventType === "rlm.revoked")) {
+      const key = revoke.metadata?.key;
+      const tick = w.clock.eventTick.get(revoke.eventId) ?? 0;
+      const revokeIdx = events.indexOf(revoke);
+      for (const a of attempts.filter((x) => x.parent === p && (key === "*" || key === x.inv))) {
+        const call = w.provider.calls.find((c) => c.kind === "invoke" && c.child === a.childRunId);
+        const live = call !== undefined && call.start < tick && (call.remoteEnd === undefined || call.remoteEnd > tick);
+        if (a.intendedPos !== undefined && a.intendedPos < revokeIdx && live && !w.provider.calls.some((c) => c.kind === "cancel" && c.child === a.childRunId && (c.start > tick || c.end === undefined || c.end > tick))) {
+          throw new Error(`I7: ${a.inv} was live at revocation but no provider cancellation was active or delivered afterwards [${context}]`);
+        }
+      }
     }
   }
 }
@@ -889,6 +907,58 @@ describe("round-6 regressions", () => {
     expect(w.provider.calls.filter((c) => c.kind === "invoke").length).toBe(0);
   });
 
+  test("revocation of a live dispatched attempt durably requests and delivers provider cancellation", async () => {
+    const w = await fresh(1);
+    w.provider.plans.set("a", "hang");
+    await w.invoke(0, "a", "t1", 1);
+    const runId = (await child(w, 0, "a"))!;
+    await eventually("provider entry", async () => w.provider.calls.some((c) => c.kind === "invoke" && c.child === runId));
+    await revokeRlmGrant(w.rt, alice, w.parents[0]!, "a", "withdrawn");
+    const events = await w.control(0);
+    const revoke = events.find((e) => e.eventType === "rlm.revoked")!;
+    const requested = events.find((e) => e.eventType === "rlm.cancel.requested" && e.metadata?.invocationId === "a");
+    expect(requested).toBeDefined();
+    expect(requested!.streamSequence).toBe(revoke.streamSequence + 1);
+    const tick = w.clock.eventTick.get(revoke.eventId)!;
+    await eventually("provider cancellation after revocation", async () => w.provider.calls.some((c) => c.kind === "cancel" && c.child === runId && c.start > tick));
+  });
+
+  test("a refused invocation replays the same terminal failure after an accepted outcome", async () => {
+    const baseline = await fresh(1);
+    baseline.provider.plans.set("a", "refusal");
+    await baseline.invoke(0, "a", "t1", 1);
+    const baselineId = (await child(baseline, 0, "a"))!;
+    await eventually("baseline refusal failure", async () => (await baseline.rt.service.getRun(alice, { runId: baselineId })).status === "failed");
+    const expected = await baseline.rt.service.getRun(alice, { runId: baselineId });
+    const w = new World();
+    try {
+      await w.open();
+      await w.addParent();
+      w.provider.plans.set("a", "refusal");
+      let crashed = false;
+      w.beforeCommit = async (events) => {
+        if (!crashed && events.some((e) => e.eventType === "run.failed")) {
+          crashed = true;
+          throw new Error("crash before terminal failure");
+        }
+      };
+      await w.invoke(0, "a", "t1", 1);
+      await w.settle();
+      expect(crashed).toBe(true);
+      const runId = (await child(w, 0, "a"))!;
+      expect((await w.control(0)).some((e) => e.eventType === "rlm.outcome.accepted")).toBe(true);
+      const invokes = w.provider.calls.filter((c) => c.kind === "invoke").length;
+      const inspects = w.provider.inspectCalls;
+      w.beforeCommit = undefined;
+      await w.restart();
+      await eventually("replayed refusal failure", async () => (await w.rt.service.getRun(alice, { runId })).status === "failed", 1500);
+      const actual = await w.rt.service.getRun(alice, { runId });
+      expect({ status: actual.status, error: actual.error, output: actual.output }).toEqual({ status: expected.status, error: expected.error, output: expected.output });
+      expect(w.provider.calls.filter((c) => c.kind === "invoke")).toHaveLength(invokes);
+      expect(w.provider.inspectCalls).toBe(inspects);
+    } finally { await w.close(); }
+  });
+
   test("#19 a crash between the accepted outcome and the run's completion: a fresh runtime replays the outcome, calls no provider, and completes with the accepted status", async () => {
     const w = await fresh();
     let crashed = false;
@@ -953,15 +1023,86 @@ describe("round-6 regressions", () => {
     expect(await admittedFor(w, 0, "zz")).toBe(false);
   });
 
-  test("#21 a terminal legacy invocation is imported released: its id stays reserved, a new id for the task is not blocked", async () => {
+  test("#21 a legacy child terminal status alone cannot release its provider exclusion", async () => {
     const w = await fresh();
     await execute(w.store, w.parents[0]!, { kind: "ImportLegacy", attempts: [{ invocationId: "old", childRunId: "old-child", providerId: "model-provider", released: true }], revoked: [], source: "test" });
     const state = await readParent(w.store, w.parents[0]!);
-    const facts = (id: string) => ({ invocationId: id, attempt: 1, childRunId: `c-${id}`, taskKey: "task:x", providerId: "model-provider", requestFingerprint: "fp", principalId: "alice", principalKind: "agent", caseContextFingerprint: "cc", depth: 1, budgetLimit: "unknown" as const, request: {} as Json });
+    const facts = (id: string) => ({ invocationId: id, attempt: 1, childRunId: `c-${id}`, taskKey: "task:x", providerId: "model-provider", requestFingerprint: "fp", principalId: "alice", principalKind: "agent", caseContextFingerprint: "cc", depth: 1, admittedAt: "2026-01-01T00:00:00Z", budgetLimit: "unknown" as const, request: {} as Json });
     const again = decide(state, { kind: "Admit", parentCancelledNow: false, facts: facts("old") });
     expect(again instanceof Refusal && again.code).toBe("legacy");
-    expect(decide(state, { kind: "Admit", parentCancelledNow: false, facts: facts("fresh") }) instanceof Refusal).toBe(false);
+    expect(decide(state, { kind: "Admit", parentCancelledNow: false, facts: facts("fresh") }) instanceof Refusal).toBe(true);
   });
+
+  test("erased legacy state on an unmarked parent leaves admission conservatively blocked", async () => {
+    world = new World();
+    const w = world;
+    await w.init();
+    const inner = w.store;
+    w.store = new Proxy(inner, { get(target, property) {
+      if (property === "readStream") return async (stream: string, ...rest: Parameters<DurableStore["readStream"]> extends [string, ...infer R] ? R : never) => {
+        const events = await target.readStream(stream, ...rest);
+        if (stream !== `run-${w.parents[0]}`) return events;
+        return events.map((e) => {
+          if (e.eventType !== "run.started") return e;
+          const { rlmParentHistory: _marker, ...metadata } = e.metadata ?? {};
+          return { ...e, metadata };
+        });
+      };
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await w.open();
+    await w.addParent();
+    const parent = w.parents[0]!;
+    await w.rt.service.updateState(alice, { runId: parent, update: { snapshot: { rlm: { invocations: {} } } }, idempotencyKey: "legacy-erased" });
+    const changed = (await w.store.readStream(`run-state-${parent}`))[0]!;
+    await w.store.erasePayload(changed.eventId, "privacy", "alice");
+    await w.invoke(0, "a", "t1", 1);
+    await w.settle();
+    expect(await admittedFor(w, 0, "a")).toBe(false);
+    expect(w.provider.calls.filter((call) => call.kind === "invoke")).toHaveLength(0);
+  });
+
+  test("erased state on a modern marked parent does not invent legacy history", async () => {
+    const w = await fresh(1);
+    const parent = w.parents[0]!;
+    await w.rt.service.updateState(alice, { runId: parent, update: { snapshot: { note: "erasable" } }, idempotencyKey: "modern-erased" });
+    const changed = (await w.store.readStream(`run-state-${parent}`))[0]!;
+    await w.store.erasePayload(changed.eventId, "privacy", "alice");
+    await w.invoke(0, "a", "t1", 1);
+    expect(await admittedFor(w, 0, "a")).toBe(true);
+  });
+
+  for (const providerStatus of ["completed", "running", "foreign"] as const) {
+    test(`legacy ${providerStatus} provider evidence settles only the verified attempt`, async () => {
+      const w = await fresh(1);
+      const parent = w.parents[0]!;
+      const oldChild = `old-${providerStatus}`;
+      const original = (await w.store.readStream(`run-${parent}`))[0]!;
+      await w.store.commit({ appends: [{ streamId: `run-${oldChild}`, expectedVersion: 0, events: [{ eventType: "run.started", schemaVersion: 1, occurredAt: "2026-01-01T00:00:00Z", tenant: original.tenant, correlationId: `rlm:${parent}:old`, causationId: null, runId: oldChild, scopeId: original.scopeId, metadata: { agent: RLM_AGENT_ID, startedBy: "alice", startedByKind: "agent" }, payload: { input: { private: "erasable" } } }] }] });
+      const legacyStart = (await w.store.readStream(`run-${oldChild}`))[0]!;
+      await w.store.erasePayload(legacyStart.eventId, "privacy", "alice");
+      const binding = { invocationId: "old", runId: oldChild, providerId: "model-provider", parentRunId: parent, depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "started" };
+      await w.rt.service.updateState(alice, { runId: parent, update: { snapshot: { rlm: { invocations: { old: binding } } } }, idempotencyKey: "legacy-bound" });
+      w.provider.views.set(oldChild, { status: providerStatus === "foreign" ? "running" : providerStatus, invocationId: providerStatus === "foreign" ? "other" : "old", evidence: [], payment: { currency: "time", spent: "unknown", basis: "unmeasured" }, isolation: "process", lastEventAt: "t" });
+      if (providerStatus === "foreign") {
+        await expect(w.rt.service.invoke(alice, { capability: RLM_CAPABILITIES.cancel, input: { parentRunId: parent, invocationId: "old", reason: "model" } })).rejects.toThrow();
+        expect((await readParent(w.store, parent)).attempts.get("old")?.legacyReleased).toBe(false);
+        expect(w.provider.calls).toHaveLength(0);
+        return;
+      }
+      if (providerStatus === "running") {
+        w.provider.failCancel = true;
+        await w.cancelChild(0, "old");
+        expect((await readParent(w.store, parent)).attempts.get("old")?.legacyReleased).toBe(false);
+        w.provider.failCancel = false;
+      }
+      await w.rt.service.invoke(alice, { capability: RLM_CAPABILITIES.cancel, input: { parentRunId: parent, invocationId: "old", reason: "model" } });
+      expect((await readParent(w.store, parent)).attempts.get("old")?.legacyReleased).toBe(true);
+      expect(w.provider.calls.filter((call) => call.kind === "invoke")).toHaveLength(0);
+      expect(w.provider.calls.filter((call) => call.kind === "cancel")).toHaveLength(providerStatus === "running" ? 2 : 0);
+    });
+  }
 
   test("#22 cancelling a planted legacy binding never touches an rlm child of another parent", async () => {
     const w = await fresh();
@@ -975,6 +1116,7 @@ describe("round-6 regressions", () => {
     await w.settle();
     expect((await w.rt.service.getRun(alice, { runId: other })).status).not.toBe("cancelled");
     expect(w.provider.calls.filter((c) => c.kind === "cancel").length).toBe(0);
+    expect((await readParent(w.store, w.parents[0]!)).attempts.get("zz")?.legacyReleased).toBe(false);
   });
 
   test("#23 a closed runtime delivers no effect: its listener is gone and the runtime that takes over acts once", async () => {
