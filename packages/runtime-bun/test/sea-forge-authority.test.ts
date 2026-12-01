@@ -72,11 +72,27 @@ describe("SeaForgeAuthority", () => {
   test("a faithful allow round-trips with its decision reference", async () => {
     const { path, seen } = fake((request) => JSON.stringify(decisionFor(request, "allow")));
     const decision = await new SeaForgeAuthority({ socketPath: path }).decide(action, WORLD);
-    expect(decision).toMatchObject({ disposition: "allow", decisionRef: "01ENTRY" });
+    expect(decision).toMatchObject({ disposition: "allow", decisionRef: "01ENTRY", ledgerEntry: "01ENTRY" });
     // The decision names itself, so a later trace, evidence packet and settlement can hang from it.
     expect(decision.authority).toMatchObject({ worldRef: WORLD, decisionEnvelopeId: expect.stringMatching(/^env-authority_decision-op-/), requestEnvelopeId: expect.stringMatching(/^env-authority_request-op-/) });
     expect(seen[0]).toMatchObject({ verb: "authority_request", actor: { actor_id: "cognate-service", role: "service" } });
     expect(seen[0]!.request_id).toBe(seen[0]!.envelope.extensions["godspeed.authority_request"].operation_id);
+  });
+
+  test("a verified decision exposes its ledger entry separately", () => {
+    const sent = buildAuthorityRequest(action, WORLD);
+    const decision = interpretDecision(decisionFor({ envelope: sent.envelope }, "allow"), sent, WORLD);
+    expect(decision).toMatchObject({ disposition: "allow", decisionRef: "01ENTRY", ledgerEntry: "01ENTRY" });
+  });
+
+  test("ledger entry is distinct from the decision id fallback", () => {
+    const sent = buildAuthorityRequest(action, WORLD);
+    for (const ledgerEntry of [undefined, "", 42, {}, null]) {
+      const response = decisionFor({ envelope: sent.envelope }, "allow", { ledger_entry: ledgerEntry });
+      const decision = interpretDecision(response, sent, WORLD);
+      expect(decision).toMatchObject({ disposition: "allow", decisionRef: "auth_01" });
+      expect(decision.ledgerEntry).toBeUndefined();
+    }
   });
 
   test("deny, escalate and unknown are preserved, never collapsed", async () => {
@@ -129,7 +145,11 @@ describe("SeaForgeAuthority", () => {
         r.envelope.constraints = [{ constraint_type: "", description: "d" }];
       })],
     ];
-    for (const [name, response] of defects) expect(interpretDecision(response, sent, WORLD).disposition, name).toBe("unknown");
+    for (const [name, response] of defects) {
+      const decision = interpretDecision(response, sent, WORLD);
+      expect(decision.disposition, name).toBe("unknown");
+      expect(decision.ledgerEntry, name).toBeUndefined();
+    }
   });
 
   test("transport failures are `unknown`: unreachable, hang-up, garbage, oversize, timeout", async () => {
