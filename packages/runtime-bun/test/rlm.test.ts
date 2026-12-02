@@ -471,6 +471,33 @@ describe("RLM component (I1)", () => {
     expect(provider.spawns).toBe(0);
   });
 
+  test("an admitted RLM child can start a nested RLM attempt", async () => {
+    const provider = testProvider("test-provider", "complete");
+    const invoke = provider.invoke.bind(provider);
+    let nested: RlmInvokeOutput | undefined;
+    let nestedError: string | undefined;
+    provider.invoke = async (request, spawn, ctx) => {
+      if (request.depth === 1) {
+        try { nested = await ctx.invoke(RLM_CAPABILITIES.invoke, invokeArgs(ctx, { invocationId: "nested", parent: { depth: 1, maxDepth: 2 } })) as unknown as RlmInvokeOutput; }
+        catch (error) { nestedError = (error as Error).message; }
+      }
+      return invoke(request, spawn, ctx);
+    };
+    const rt = await open([{ provider, label: "recursive" }], parentAgent(async (ctx) => ctx.invoke(RLM_CAPABILITIES.invoke, invokeArgs(ctx))));
+    const parent = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "recursive-marker" });
+    await until(rt, parent.runId, "completed");
+    const child = await childOf(rt, parent.runId);
+    await until(rt, child.runId, "completed");
+    expect(nestedError).toBeUndefined();
+    expect(nested?.invocationId).toBe("nested");
+    expect(nested?.runId).toBeDefined();
+    const started = (await rt.store.readStream(`run-${child.runId}`))[0]!;
+    expect(started.metadata).toMatchObject({ rlmProtocol: 2, rlmParentHistory: 1 });
+    const nestedControl = await readParent(rt.store, child.runId);
+    expect(nestedControl.legacyAmbiguous).toBe(false);
+    expect(nestedControl.attempts.get("nested")?.childRunId).toBe(nested?.runId);
+  });
+
   test("a child beyond maxDepth is refused rlm-depth-exceeded", async () => {
     const provider = testProvider("test-provider", "complete");
     const rt = await open([{ provider, label: "test-provider" }], refusingParent(async (ctx) => ctx.invoke(RLM_CAPABILITIES.invoke, invokeArgs(ctx, { parent: { depth: 1, maxDepth: 1 } }))));

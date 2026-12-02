@@ -1,10 +1,10 @@
 # Cognate Current Status
 
-**Status revision:** 96
+**Status revision:** 97
 
-**Stage:** PR #94 aggregate semantic-decision correction
+**Stage:** PR #94 nested RLM marker correction
 
-**Summary:** RLM accepted outcomes carry their terminal action; admission uses captured time, live revocation commits a cancellation obligation, and legacy histories remain excluded unless their provider evidence is verified.
+**Summary:** Runtime-created RLM children carry the modern parent-history marker, allowing an admitted child to create a nested attempt while unmarked histories remain conservative.
 
 ## Verified
 
@@ -16,10 +16,12 @@
 - PostgreSQL concurrent completion and first-erasure races passed in the hosted-included rlm-recovery suite (2 tests); bun run typecheck passed.
 - The refusal replay, clock-dependent admission, unchecked legacy release and erased unmarked-parent regressions failed before their corrections.
 - Focused RLM and purity tests passed 102/102; named model regressions passed 31/31; seed 20261128 model smoke passed 5/5; bun run typecheck passed.
+- A nested attempt from an admitted RLM child failed on 6b228db with the unmarked-history refusal and passed after the marker correction.
+- On 6b228db, the one-process runtime suite reported 455 pass, 17 live-service skips and 0 fail; SQLite model passed 2000/2000 and PostgreSQL model passed 50/50 (seed 20261128). Those results precede this correction.
 
 ## Limits
 
-- The current head still needs the full runtime, 2000-run SQLite model, 50-run PostgreSQL model, substrate and live gates.
+- This correction still needs exact-head typecheck, full runtime, 2000-run SQLite model, 50-run PostgreSQL model, hosted, substrate and live gates. Local typecheck was interrupted because available memory fell below the 2.5 GB preflight threshold.
 - DEBT-034 and DEBT-037 still apply. Mixed-version RLM fleets remain unsupported.
 - The effect runner can repeat provider cancellation. The provider must record a cancellation even if its run has not started.
 - Workbench consumes this work after Cognate releases and Workbench updates its dependency pins.
@@ -27,7 +29,7 @@
 
 ## Next
 
-Review this exact change and run the full runtime and finite model gates before considering PR #94 for merge.
+Review this exact commit and run its typecheck, full runtime, 2000-case SQLite model, 50-case PostgreSQL model and remaining hosted and live gates.
 
 ## Evidence
 
