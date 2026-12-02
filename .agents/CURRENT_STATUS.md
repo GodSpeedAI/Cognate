@@ -1,12 +1,12 @@
 # Current status
 
-**Status revision:** 90
+**Status revision:** 91
 
-**Stage:** SEA receipt observation projection
+**Stage:** SEA receipt observation fixture type fix
 
-**Summary:** Preserve validated final settled or rejected SEA receipt projections in the durable observation outbox when they match the Workbench event.
+**Summary:** Keep the positive receipt fixture within its declared type while preserving malformed negative cases.
 
-## Verified
+**Verified:**
 
 - Cross-checked glossary targets, source links and the eleven semantic scenarios.
 - Merged origin/main into the vocabulary branch; only the status files conflicted, and main's history is kept.
@@ -17,8 +17,9 @@
 - Persisted SQLite observation outbox preserves the validated receipt projection after reopen; malformed and mismatched bindings produce no receipt field (2 tests).
 - Existing RealityTrace memory and SQLite delivery tests passed 10/10; semantic envelope tests 9/9; semantic-to-observation integration 1/1.
 - Three focused receipt tests passed: persisted settled and rejected projections, mismatch controls and nonfinal omission; rejected persistence failed before the change.
+- Receipt observation test passed 3/3 with 32 assertions; scoped TypeScript compilation of the test and its imports passed.
 
-## Limits
+**Limits:**
 
 - The observation ordering coordinate of a progress event reads the lifecycle length at its guard; a control committing between that read and the commit can tie with it (not decreasing across controls read consistently)
 - Not run against Cognate Workbench's browser journey; the fix reaches it only after a release and dependency bump
@@ -29,22 +30,18 @@
 - Pinned RealityTrace 0.4.0 CLI unavailable locally; trace-backed SXR delivery currently sends the trace and correlation extensions, not the outbox receipt projection.
 - Full workspace typecheck and just verify remain pending; this checkout uses reused offline dependencies.
 
-## Next
 
-Land the producer event bindings and validate the integrated Workbench-to-outbox path and pinned RealityTrace delivery.
+**Next:** Rerun hosted verification and validate the integrated Workbench-to-outbox path.
 
-## Evidence
+**Evidence:**
 
-- `GLOSSARY.md`
-- `packages/runtime-bun/src/assignment.ts (readLifecycle, foldAssignment, append, finalizeStoppedRun)`
-- `packages/runtime-bun/src/executor.ts (durableGuard, terminal commit loop)`
-- `packages/runtime-bun/src/service.ts (cancelRun)`
-- `packages/runtime-bun/src/fold.ts (assignmentControlStream)`
-- `packages/runtime-bun/test/assignment-lifecycle.test.ts`
-- `packages/runtime-bun/test/assignment-multiruntime-postgres.test.ts`
-- `.agents/DEBT.md DEBT-033, DEBT-034`
-- `packages/realitytrace/src/sea-settlement-receipt.ts`
-- `packages/realitytrace/test/receipt-observation.test.ts`
-
-
-Spec: `.agents/specs/software-design-spec-cognate.-frameworkmd`. Ledger: `requirements/ledger.yaml`.
+- GLOSSARY.md
+- packages/runtime-bun/src/assignment.ts (readLifecycle, foldAssignment, append, finalizeStoppedRun)
+- packages/runtime-bun/src/executor.ts (durableGuard, terminal commit loop)
+- packages/runtime-bun/src/service.ts (cancelRun)
+- packages/runtime-bun/src/fold.ts (assignmentControlStream)
+- packages/runtime-bun/test/assignment-lifecycle.test.ts
+- packages/runtime-bun/test/assignment-multiruntime-postgres.test.ts
+- .agents/DEBT.md DEBT-033, DEBT-034
+- packages/realitytrace/src/sea-settlement-receipt.ts
+- packages/realitytrace/test/receipt-observation.test.ts

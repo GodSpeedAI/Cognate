@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { event } from "@godspeedai/cognate-events/conformance";
 import { openSqliteStore } from "@godspeedai/cognate-store-sqlite";
-import { observationIntent, OBSERVATION_TOPIC, type Observation } from "../src/index.ts";
+import { observationIntent, OBSERVATION_TOPIC, type Observation, type SeaSettlementReceipt } from "../src/index.ts";
 
 const operationId = "op-test";
 const worldRef = `world:demo@sha256:${"a".repeat(64)}`;
@@ -14,7 +14,7 @@ const projection = {
   authority_decision_ref: decisionEnvelopeId, issuer: "sea-forge-authority", status: "settled", final: true,
   ledger_id: "cognate-authority", ledger_entry: "01ENTRY", payload_hash: `sha256:${"b".repeat(64)}`,
   envelope_id: `env-settlement_packet-${operationId}-01`,
-};
+} satisfies SeaSettlementReceipt;
 const payload = { operationId, worldRef, decisionEnvelopeId, status: "settled", final: true, ledgerEntry: "01ENTRY", receiptRef: "01ENTRY", settlementScope: "governed", receiptProjection: projection, privateContent: "not for observation" };
 
 for (const status of ["settled", "rejected"] as const) test(`persisted observation outbox retains the final ${status} SEA projection`, async () => {
@@ -37,7 +37,7 @@ for (const status of ["settled", "rejected"] as const) test(`persisted observati
 
 test("only an exactly bound settled final receipt becomes observation metadata", () => {
   const base = { ...event("workbench.settlement.recorded", payload), eventId: "evt-1", recordedAt: "2026-01-01T00:00:00Z" };
-  const invalid = [
+  const invalid: Array<Parameters<typeof observationIntent>[0]> = [
     { ...base, eventType: "other" },
     ...[{ operationId: "other" }, { worldRef: `world:other@sha256:${"a".repeat(64)}` }, { decisionEnvelopeId: "other" }, { ledgerEntry: "other" }, { receiptRef: "other" }, { status: "rejected" }, { final: false }, { receiptProjection: { ...projection, actor: "private" } }, { receiptProjection: { ...projection, subject_refs: ["cognate"] } }, { receiptProjection: { ...projection, payload_hash: "bad" } }].map((change) => ({ ...base, payload: { ...payload, ...change } })),
   ];
