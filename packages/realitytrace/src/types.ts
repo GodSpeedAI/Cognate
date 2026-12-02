@@ -1,6 +1,22 @@
 import type { Json } from "@godspeedai/cognate-events";
 import type { SemanticRef } from "@godspeedai/cognate-kernel-api";
 
+/** The fixed public projection returned by SEA-Forge for a final settled operation. */
+export interface SeaSettlementReceipt {
+  readonly representation: "verified_projection";
+  readonly operation_id: string;
+  readonly subject_refs: readonly ["cognate", string];
+  readonly world_ref: string;
+  readonly authority_decision_ref: string;
+  readonly issuer: "sea-forge-authority";
+  readonly status: "settled";
+  readonly final: true;
+  readonly ledger_id: "cognate-authority";
+  readonly ledger_entry: string;
+  readonly payload_hash: string;
+  readonly envelope_id: string;
+}
+
 /** A framework execution observation (spec §20). Correlation fields are Cognate's; SXR decides what becomes evidence. */
 export interface Observation {
   /** Stable id: derived from the source event, identical on every retry. */
@@ -30,6 +46,8 @@ export interface Observation {
    * context. Unsigned in S1. When a `trace` exists the same object is also at `trace.extensions`.
    */
   readonly interactionEvent?: Json;
+  /** Validated SEA receipt projection attached to a matching settled event. */
+  readonly seaSettlementReceipt?: SeaSettlementReceipt;
 }
 
 /**
