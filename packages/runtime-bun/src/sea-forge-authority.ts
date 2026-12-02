@@ -268,13 +268,14 @@ export function interpretDecision(response: unknown, sent: { envelope: Obj; oper
   if (approval && namedApproval !== undefined && namedApproval !== approval.approvalId) return unknown("decision names a different approval than the one relied on");
   if (approval && decision === "allow" && ext.approval_used === true && namedApproval !== approval.approvalId) return unknown("approved allow does not name the approval relied on");
 
-  const decisionRef = str(ext.ledger_entry) ?? str(ext.decision_id);
+  const ledgerEntry = str(ext.ledger_entry);
+  const decisionRef = ledgerEntry ?? str(ext.decision_id);
   const decisionEnvelopeId = str(envelope.envelope_id);
   if (decision === "allow" && !decisionEnvelopeId) return unknown("allow decision carries no envelope id");
   const authority: AuthorityReference | undefined = decisionEnvelopeId
     ? { operationId: sent.operationId, requestEnvelopeId: String(sent.envelope.envelope_id), decisionEnvelopeId, worldRef, ...(decisionRef ? { decisionRef } : {}) }
     : undefined;
-  const base = { reason: `sea-forge decided ${decision}${str(ext.decision_id) ? ` (${str(ext.decision_id)})` : ""}`, ...(decisionRef ? { decisionRef } : {}), ...(authority ? { authority } : {}) };
+  const base = { reason: `sea-forge decided ${decision}${str(ext.decision_id) ? ` (${str(ext.decision_id)})` : ""}`, ...(decisionRef ? { decisionRef } : {}), ...(ledgerEntry ? { ledgerEntry } : {}), ...(authority ? { authority } : {}) };
   if (decision === "escalate" && namedApproval) {
     const expires = str(ext.approval_expires_at) ? Date.parse(str(ext.approval_expires_at)!) : Number.NaN;
     return { disposition: "escalate", ...base, escalation: { approvalId: namedApproval, ...(Number.isFinite(expires) ? { expiresAt: expires } : {}) } };
