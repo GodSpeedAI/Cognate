@@ -1,7 +1,7 @@
 import type { Json } from "@godspeedai/cognate-events";
 import type { SemanticRef } from "@godspeedai/cognate-kernel-api";
 
-/** The fixed public projection returned by SEA-Forge for a final settled operation. */
+/** The fixed public projection returned by SEA-Forge for a final settled or rejected operation. */
 export interface SeaSettlementReceipt {
   readonly representation: "verified_projection";
   readonly operation_id: string;
@@ -9,7 +9,7 @@ export interface SeaSettlementReceipt {
   readonly world_ref: string;
   readonly authority_decision_ref: string;
   readonly issuer: "sea-forge-authority";
-  readonly status: "settled";
+  readonly status: "settled" | "rejected";
   readonly final: true;
   readonly ledger_id: "cognate-authority";
   readonly ledger_entry: string;
@@ -46,7 +46,7 @@ export interface Observation {
    * context. Unsigned in S1. When a `trace` exists the same object is also at `trace.extensions`.
    */
   readonly interactionEvent?: Json;
-  /** Validated SEA receipt projection attached to a matching settled event. */
+  /** Validated SEA receipt projection attached to a matching final event. */
   readonly seaSettlementReceipt?: SeaSettlementReceipt;
 }
 

@@ -17,18 +17,20 @@ const projection = {
 };
 const payload = { operationId, worldRef, decisionEnvelopeId, status: "settled", final: true, ledgerEntry: "01ENTRY", receiptRef: "01ENTRY", settlementScope: "governed", receiptProjection: projection, privateContent: "not for observation" };
 
-test("persisted observation outbox retains only the validated SEA projection", async () => {
+for (const status of ["settled", "rejected"] as const) test(`persisted observation outbox retains the final ${status} SEA projection`, async () => {
+  const expectedProjection = { ...projection, status };
+  const settledPayload = { ...payload, status, receiptProjection: expectedProjection };
   const dir = mkdtempSync(join(tmpdir(), "cognate-receipt-"));
   const path = join(dir, "store.sqlite");
   let store = openSqliteStore({ path });
   try {
-    const { events } = await store.commit({ appends: [{ streamId: "s", expectedVersion: 0, events: [event("workbench.settlement.recorded", payload)] }] });
+    const { events } = await store.commit({ appends: [{ streamId: "s", expectedVersion: 0, events: [event("workbench.settlement.recorded", settledPayload)] }] });
     await store.commit({ appends: [], outbox: [observationIntent(events[0]!, { classification: "durable_fact" })] });
     await store.close();
     store = openSqliteStore({ path });
     const [row] = await store.listOutbox({ topic: OBSERVATION_TOPIC });
     const observation = row!.payload as unknown as Observation;
-    expect(observation.seaSettlementReceipt).toEqual(projection);
+    expect(observation.seaSettlementReceipt).toEqual(expectedProjection);
     expect(JSON.stringify(observation)).not.toContain("not for observation");
   } finally { await store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -48,5 +50,7 @@ test("only an exactly bound settled final receipt becomes observation metadata",
     const missing = JSON.parse(JSON.stringify({ ...payload, [field]: undefined }));
     invalid.push({ ...base, payload: missing });
   }
+  invalid.push({ ...base, payload: { ...payload, status: "rejected" } });
+  invalid.push({ ...base, payload: { ...payload, status: "rejected", receiptProjection: { ...projection, status: "rejected", final: false } } });
   for (const e of invalid) expect((observationIntent(e, { classification: "durable_fact" }).payload as unknown as Observation).seaSettlementReceipt).toBeUndefined();
 });

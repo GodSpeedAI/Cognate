@@ -1,10 +1,10 @@
 # Current status
 
-**Status revision:** 89
+**Status revision:** 90
 
 **Stage:** SEA receipt observation projection
 
-**Summary:** Preserve a strictly validated SEA receipt projection in the durable RealityTrace observation outbox when it matches a settled Workbench event.
+**Summary:** Preserve validated final settled or rejected SEA receipt projections in the durable observation outbox when they match the Workbench event.
 
 ## Verified
 
@@ -16,6 +16,7 @@
 - Each run alone: runtime-bun assignment 25, assignment-streaming 2, assignment-lifecycle 14, service 53, rlm 15, observation 11, cognition 2; with isolated PostgreSQL (pg0 port 5438): shutdown-recovery 2, run-ownership 3, concurrency 11, service-postgres 28, assignment-multiruntime-postgres 1; runtime-api assignment 74; protocol-connect assignment-wire 2; realitytrace interaction-event 14, assignment-at17 4
 - Persisted SQLite observation outbox preserves the validated receipt projection after reopen; malformed and mismatched bindings produce no receipt field (2 tests).
 - Existing RealityTrace memory and SQLite delivery tests passed 10/10; semantic envelope tests 9/9; semantic-to-observation integration 1/1.
+- Three focused receipt tests passed: persisted settled and rejected projections, mismatch controls and nonfinal omission; rejected persistence failed before the change.
 
 ## Limits
 
