@@ -26,7 +26,7 @@ const group = config.plugins?.find(p=>p.type==="linked-versions");
 if(!group) errors.push("Missing linked-versions group");
 for(const p of paths){
   const pkg=JSON.parse(readFileSync(join(p,"package.json"),"utf8"));
-  const component=pkg.name.replace(/^@godspeedai\//,"");
+  const component=pkg.name.replace(/^@godspeedai\//,"").replace(/^@godspeed\//,"godspeed-");
   if(!group?.components?.includes(component)) errors.push(`Component missing from linked-versions: ${component}`);
 }
 // The release PR must be built only after the component tags exist. The release-please job

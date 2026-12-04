@@ -13,7 +13,7 @@ const tags=[];
 for(const path of paths){
  const pkg=JSON.parse(readFileSync(join(path,"package.json"),"utf8"));
  if(pkg.version!==version || manifest[path]!==version)mismatches.push(`${path}: package=${pkg.version}, manifest=${manifest[path]}, SDK=${version}`);
- if(path!==umbrella)tags.push(`${pkg.name.replace(/^@godspeedai\//,"")}-v${version}`);
+ if(path!==umbrella)tags.push(`${pkg.name.replace(/^@godspeedai\//,"").replace(/^@godspeed\//,"godspeed-")}-v${version}`);
 }
 if(mismatches.length)throw Error("Linked SDK versions diverge; do not publish inconsistent packages:\n"+mismatches.join("\n"));
 process.stdout.write(JSON.stringify({version,paths,tags})+"\n");

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Json, StoredEvent } from "@godspeedai/cognate-events";
-import { decide, emptyState, evolve, RLM_EVENTS } from "../src/rlm-invocation.ts";
+import { decide, emptyState, evolve, LEGACY_IMPORT_VERSION, RLM_EVENTS } from "../src/rlm-invocation.ts";
 
 const event = (eventType: string, metadata: { [key: string]: Json } = {}, payload: Json = {}): StoredEvent => ({
   eventType, metadata, payload, eventId: eventType, occurredAt: "2026-01-01T00:00:00Z",
@@ -16,7 +16,7 @@ test("evolve preserves every earlier state across admissions, revocations, legac
     event(RLM_EVENTS.cancelRequested, { invocationId: "a" }),
     event(RLM_EVENTS.cancelSettled, { invocationId: "a", outcome: "cancelled" }),
     event(RLM_EVENTS.revoked, { key: "k" }),
-    event(RLM_EVENTS.legacyImported, { attempts: [{ invocationId: "old", verified: true }], revokedKeys: ["old-key"] }),
+    event(RLM_EVENTS.legacyImported, { importVersion: LEGACY_IMPORT_VERSION, attempts: [{ invocationId: "old", verified: true }], revokedKeys: ["old-key"] }),
     event(RLM_EVENTS.legacyReleased, { invocationId: "old", evidence: "cancelled" }),
   ];
   let state = emptyState();
@@ -46,6 +46,21 @@ test("older accepted outcomes without terminal metadata remain readable", () => 
   expect(accepted.attempts.get("a")?.accepted).toEqual({ status: "completed", observed: "operator", terminal: { kind: "complete", reconciled: true } });
 });
 
+test("prior-format failure acceptances without terminal metadata never decode as complete", () => {
+  const admitted = evolve(emptyState(), event(RLM_EVENTS.admitted, { invocationId: "a" }));
+  const refused = evolve(evolve(admitted, event(RLM_EVENTS.dispatchAborted, { invocationId: "a" })), event(RLM_EVENTS.outcomeAccepted, { invocationId: "a", status: "failed", observed: "terminal" }));
+  expect(refused.attempts.get("a")?.accepted?.terminal.kind).not.toBe("complete");
+
+  const emptyRec = evolve(evolve(admitted, event(RLM_EVENTS.operatorDisposition, { invocationId: "a", disposition: "none" })), event(RLM_EVENTS.outcomeAccepted, { invocationId: "a", status: "failed", observed: "terminal" }));
+  expect(emptyRec.attempts.get("a")?.accepted?.terminal).toEqual({ kind: "ambiguous-no-outcome" });
+
+  const contradicted = evolve(evolve(admitted, event(RLM_EVENTS.operatorDisposition, { invocationId: "a", disposition: "result" })), event(RLM_EVENTS.outcomeAccepted, { invocationId: "a", status: "failed", observed: "terminal" }));
+  expect(contradicted.attempts.get("a")?.accepted?.terminal.kind).not.toBe("complete");
+
+  const uncorroboratedFail = evolve(admitted, event(RLM_EVENTS.outcomeAccepted, { invocationId: "a", status: "failed", observed: "terminal" }));
+  expect(uncorroboratedFail.attempts.get("a")?.accepted?.terminal.kind).not.toBe("complete");
+});
+
 test("revocation requests cancellation only for affected live post-intent attempts", () => {
   let state = emptyState();
   for (const id of ["a", "b"]) {
@@ -58,4 +73,23 @@ test("revocation requests cancellation only for affected live post-intent attemp
   if (!("events" in exact) || !("events" in all)) throw new Error("revocation refused");
   expect(exact.events.map((e) => [e.eventType, e.metadata.invocationId])).toEqual([[RLM_EVENTS.revoked, undefined], [RLM_EVENTS.cancelRequested, "a"]]);
   expect(all.events.map((e) => [e.eventType, e.metadata.invocationId])).toEqual([[RLM_EVENTS.revoked, undefined], [RLM_EVENTS.cancelRequested, "a"], [RLM_EVENTS.cancelRequested, "b"]]);
+});
+
+test("prior-format revocation after dispatch intent schedules the missing stop request", () => {
+  let state = emptyState();
+  state = evolve(state, event(RLM_EVENTS.admitted, { invocationId: "a", taskKey: "a" }));
+  state = evolve(state, event(RLM_EVENTS.childStarted, { invocationId: "a" }));
+  state = evolve(state, event(RLM_EVENTS.dispatchIntended, { invocationId: "a" }));
+  state = evolve(state, event(RLM_EVENTS.revoked, { key: "a" }));
+  const decision = decide(state, { kind: "EnsureRevokedCancel", invocationId: "a" });
+  expect("events" in decision && decision.events.map((e) => [e.eventType, e.metadata.invocationId])).toEqual([[RLM_EVENTS.cancelRequested, "a"]]);
+});
+
+test("prior-format legacy imports without importVersion v2 remain unverified until migrated", () => {
+  const v1 = evolve(emptyState(), event(RLM_EVENTS.legacyImported, { attempts: [{ invocationId: "old", verified: true }], revokedKeys: [] }));
+  expect(v1.legacyImportVersion).toBe(1);
+  expect(v1.attempts.get("old")?.legacyVerified).toBe(false);
+  const v2 = evolve(v1, event(RLM_EVENTS.legacyImported, { importVersion: LEGACY_IMPORT_VERSION, attempts: [{ invocationId: "old", verified: true }], revokedKeys: [] }));
+  expect(v2.legacyImportVersion).toBe(LEGACY_IMPORT_VERSION);
+  expect(v2.attempts.get("old")?.legacyVerified).toBe(true);
 });

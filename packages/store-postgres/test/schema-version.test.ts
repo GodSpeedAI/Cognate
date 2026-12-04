@@ -1,12 +1,14 @@
 // Fail-closed schema version check (PostgreSQL): a schema recording a version newer than this build's
 // highest migration is refused before any migration runs, and the refused open writes nothing.
 // Needs the development database: `just db-up` (pg0), or set COGNATE_TEST_POSTGRES_URL.
-import { expect, test } from "bun:test";
+import { expect, test as bunTest } from "bun:test";
+import { postgresGateFor } from "../../../tests/support/postgres-precondition.ts";
 import postgres from "postgres";
 import { openPostgresStore, PostgresStoreError } from "../src/index.ts";
 import { migrations } from "../src/schema.ts";
 
 const url = process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/postgres";
+const { test } = await postgresGateFor("schema-version", bunTest, url);
 const KNOWN = Math.max(...migrations().map((m) => m.version));
 
 test("a schema recording a newer version is refused on open without writing", async () => {

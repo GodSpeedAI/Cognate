@@ -101,6 +101,8 @@ export interface GovernanceDecision {
   readonly compensatingControls?: readonly string[];
   /** Reference to the authority's decision record, when one exists. */
   readonly decisionRef?: string;
+  /** SEA-Forge ledger entry, when the authority provides one. */
+  readonly ledgerEntry?: string;
   /** Present on an `escalate` that a human approval can satisfy. */
   readonly escalation?: GovernanceEscalation;
   /** Which decision this was, when the authority identifies it. */

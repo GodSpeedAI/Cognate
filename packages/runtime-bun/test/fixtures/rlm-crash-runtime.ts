@@ -76,7 +76,7 @@ runtime = await createRuntime({
   agents: [parent, createRlmAgent({ registry, getService: service, getStore: () => runtime!.store })],
   policy: { authorize: () => ({ allow: true as const, policyId: "test", reason: "test" }) },
   actions: { authorize: () => ({ allow: true as const, reason: "test" }) },
-  components: [createRlmComponent({ registry, getService: service, getStore: () => runtime!.store, getStartChild: () => async (parentRunId: string, invocationId: string) => { armed = true; return runtime!.startRlmChild(parentRunId, invocationId); } })],
+  components: [createRlmComponent({ registry, getService: service, getStore: () => runtime!.store, getStartChild: () => async (parentRunId: string, invocationId: string) => { armed = true; return runtime!.startRlmChild(parentRunId, invocationId); }, getAdmitAndStart: () => async (parentRunId: string, facts, parentCancelledNow) => { armed = true; return runtime!.admitAndStartRlmChild(parentRunId, facts, parentCancelledNow); } })],
   execution: { maxConcurrentRuns: 2, resourceKeys: () => [], runOwnership: { leaseMs: 500 } },
 });
 const run = await runtime.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "crash-parent" });

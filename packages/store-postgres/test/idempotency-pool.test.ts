@@ -1,6 +1,10 @@
-import { expect,test } from "bun:test";
+import { expect,test as bunTest } from "bun:test";
+import { postgresGateFor } from "../../../tests/support/postgres-precondition.ts";
 import { openPostgresStore } from "../src/index.ts";
 import type { CommitRequest } from "@godspeedai/cognate-events";
+
+const url = process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/postgres";
+const { test } = await postgresGateFor("idempotency-pool", bunTest, url);
 
 test("same-key replay stays on its transaction connection under saturated PostgreSQL pool",async()=>{
   const handle=await openPostgresStore({url:process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/postgres",schema:`cognate_pool_${crypto.randomUUID().replaceAll("-","")}`,maxConnections:2,pollMs:0});

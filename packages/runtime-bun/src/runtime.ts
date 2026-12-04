@@ -431,82 +431,93 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   // propagation resumes on the next erase call or runtime start instead of being reported complete.
   const ERASURES = "erasures";
 
-  interface ErasureJob {
-    readonly id: string;
-    readonly streamId: string | null;
-    readonly runId: string | null;
-    readonly eventType: string | null;
-    readonly reason: string;
+  function derivedRunIds(value: Json | undefined): string[] {
+    if (value === undefined) return []; // Jobs created before the durable work plan.
+    if (!Array.isArray(value) || value.some((id) => typeof id !== "string" || id.length === 0)) throw new Error("erase: malformed derived run plan");
+    return value as string[];
   }
 
-  async function propagateErasure(job: ErasureJob): Promise<void> {
-    const event = await store.getEvent(job.id);
-    if (event && !event.erasure) await store.erasePayload(job.id, job.reason, "erasure");
-    if (!job.runId) return;
-    await continuations.redactForRun(job.runId, { reason: job.reason });
-    // run.resumed events carry the resolution-input copy on the run stream itself.
-    for (const e of await store.readStream(runStream(job.runId))) {
-      if (e.eventType === "run.resumed" && !e.erasure) await store.erasePayload(e.eventId, job.reason, "erasure");
-    }
-    // A recorded run.recall whose items reference an erased run's view copies that view's source
-    // content (run.started input, run.completed output). Lineage is explicit (sourceRef), not a text
-    // guess. The closure is transitive: a recalling run's own terminal output may embed the recalled
-    // result (the agent returned it), and a third run may have recalled THAT view — so each erased
-    // terminal output makes its run a view source too. Visited runs terminate the loop.
-    if (job.eventType !== "run.started" && job.eventType !== "run.completed") return;
-    const viewSources: string[] = [job.runId];
-    const visited = new Set<string>();
-    while (viewSources.length > 0) {
-      const sourceRunId = viewSources.shift()!;
-      if (visited.has(sourceRunId)) continue;
-      visited.add(sourceRunId);
-      let afterPosition = 0;
-      for (;;) {
-        const page = await store.readAll({ afterPosition, limit: 500 });
-        if (page.length === 0) break;
-        for (const e of page) {
-          afterPosition = e.position;
-          if (e.eventType !== "run.recall" || e.erasure || !e.runId) continue;
-          const items = (e.payload as { readonly result?: { readonly items?: readonly { readonly sourceRef?: string }[] } } | null)?.result?.items;
-          if (!Array.isArray(items) || !items.some((item) => item.sourceRef === `run:${sourceRunId}`)) continue;
-          await store.erasePayload(e.eventId, job.reason, "erasure");
-          // The recalling run's terminal output may embed the recalled content; erase it and treat
-          // that run as a view source for its own recallers.
-          for (const terminal of await store.readStream(runStream(e.runId))) {
-            if ((terminal.eventType === "run.completed" || terminal.eventType === "run.failed") && !terminal.erasure) {
-              await store.erasePayload(terminal.eventId, job.reason, "erasure");
-            }
-          }
-          viewSources.push(e.runId);
-        }
-        if (page.length < 500) break;
+  // Each discovered source is persisted before its inbound recall is erased. The record
+  // contains identifiers only, and grows with the transitive set rather than copied payloads.
+  async function rememberDerivedRun(jobId: string, runId: string): Promise<boolean> {
+    for (;;) {
+      const stored = await store.getRecord(ERASURES, jobId);
+      if (!stored) throw new Error(`erase: propagation job ${jobId} disappeared`);
+      if (stored.value.status === "complete") return false;
+      const sources = derivedRunIds(stored.value.derivedRunIds);
+      if (sources.includes(runId)) return true;
+      try {
+        await store.commit({ appends: [], records: [{ collection: ERASURES, id: jobId, expectedVersion: stored.version, value: { ...stored.value, derivedRunIds: [...sources, runId] } }] });
+        return true;
+      } catch (error) {
+        if (!(error instanceof RecordConflictError)) throw error;
       }
     }
   }
 
-  async function completeErasureJob(job: { readonly id: string; readonly version: number; readonly value: Record<string, Json> }): Promise<void> {
-    try {
-      await store.commit({
-        appends: [],
-        records: [{ collection: ERASURES, id: job.id, expectedVersion: job.version, value: { ...job.value, status: "complete", completedAt: new Date().toISOString() } }],
-      });
-    } catch (error) {
-      if (!(error instanceof RecordConflictError) || (await store.getRecord(ERASURES, job.id))?.value.status !== "complete") throw error;
+  async function propagateErasure(jobId: string): Promise<boolean> {
+    const visited = new Set<string>();
+    const cleaned = new Set<string>();
+    for (;;) {
+      const stored = await store.getRecord(ERASURES, jobId);
+      if (!stored) throw new Error(`erase: propagation job ${jobId} disappeared`);
+      if (stored.value.status === "complete") return true;
+      const reason = stored.value.reason as string;
+      const runId = typeof stored.value.runId === "string" ? stored.value.runId : null;
+      const eventType = stored.value.eventType;
+      const derived = derivedRunIds(stored.value.derivedRunIds);
+      const event = await store.getEvent(jobId);
+      // A legacy job may already have destroyed the only recall lineage. Its
+      // absence cannot prove the closure was finished, so leave it pending.
+      if (stored.value.derivedRunIds === undefined && runId && (eventType === "run.started" || eventType === "run.completed") && (!event || event.erasure)) return false;
+      if (event && !event.erasure) await store.erasePayload(jobId, reason, "erasure");
+      if (runId) {
+        await continuations.redactForRun(runId, { reason });
+        for (const e of await store.readStream(runStream(runId))) {
+          if (e.eventType === "run.resumed" && !e.erasure) await store.erasePayload(e.eventId, reason, "erasure");
+        }
+      }
+      // Only derived sources have terminal copies to erase; the original target's
+      // terminal is not automatically implicated when its run.started is erased.
+      for (const source of derived) {
+        if (cleaned.has(source)) continue;
+        for (const terminal of await store.readStream(runStream(source))) {
+          if ((terminal.eventType === "run.completed" || terminal.eventType === "run.failed") && !terminal.erasure) await store.erasePayload(terminal.eventId, reason, "erasure");
+        }
+        cleaned.add(source);
+      }
+      const roots = runId && (eventType === "run.started" || eventType === "run.completed") ? [runId] : [];
+      for (const source of [...roots, ...derived]) {
+        if (visited.has(source)) continue;
+        let afterPosition = 0;
+        for (;;) {
+          const page = await store.readAll({ afterPosition, limit: 500 });
+          if (page.length === 0) break;
+          for (const e of page) {
+            afterPosition = e.position;
+            if (e.eventType !== "run.recall" || e.erasure || !e.runId) continue;
+            const items = (e.payload as { readonly result?: { readonly items?: readonly { readonly sourceRef?: string }[] } } | null)?.result?.items;
+            if (!Array.isArray(items) || !items.some((item) => item.sourceRef === `run:${source}`)) continue;
+            if (!await rememberDerivedRun(jobId, e.runId)) return true;
+            await store.erasePayload(e.eventId, reason, "erasure");
+          }
+          if (page.length < 500) break;
+        }
+        visited.add(source);
+      }
+      // Completion uses the version read before the scan. Any concurrent or newly
+      // discovered work invalidates it, forcing a reload and another pass.
+      try {
+        await store.commit({ appends: [], records: [{ collection: ERASURES, id: jobId, expectedVersion: stored.version, value: { ...stored.value, status: "complete", completedAt: new Date().toISOString() } }] });
+        return true;
+      } catch (error) {
+        if (!(error instanceof RecordConflictError)) throw error;
+      }
     }
   }
 
   async function resumeErasureJobs(): Promise<void> {
-    for (const stored of await store.listRecords(ERASURES, { status: "propagating" })) {
-      const value = stored.value;
-      await propagateErasure({
-        id: stored.id,
-        streamId: (value.streamId as string | null) ?? null,
-        runId: (value.runId as string | null) ?? null,
-        eventType: (value.eventType as string | null) ?? null,
-        reason: value.reason as string,
-      });
-      await completeErasureJob(stored);
-    }
+    for (const stored of await store.listRecords(ERASURES, { status: "propagating" })) await propagateErasure(stored.id);
   }
 
   async function eraseWithPropagation(eventId: string, reason: string, actor: Principal): Promise<void> {
@@ -518,7 +529,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       try {
         await store.commit({
           appends: [],
-          records: [{ collection: ERASURES, id: eventId, expectedVersion: 0, value: { status: "propagating", reason, actorId: actor.id, streamId: target.streamId, runId: target.runId, eventType: target.eventType, startedAt: new Date().toISOString() } }],
+          records: [{ collection: ERASURES, id: eventId, expectedVersion: 0, value: { status: "propagating", reason, actorId: actor.id, streamId: target.streamId, runId: target.runId, eventType: target.eventType, derivedRunIds: [], startedAt: new Date().toISOString() } }],
         });
       } catch (error) {
         if (!(error instanceof RecordConflictError)) throw error;
@@ -527,8 +538,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     }
     if (!job) throw new Error(`erase: could not record the propagation job for ${eventId}`);
     if (job.value.status === "complete") return;
-    await propagateErasure({ id: eventId, streamId: target.streamId, runId: target.runId, eventType: target.eventType, reason: job.value.reason as string });
-    await completeErasureJob(job);
+    if (!await propagateErasure(eventId)) throw new Error(`erase: legacy propagation job ${eventId} needs manual review`);
   }
 
   await resumeErasureJobs();
@@ -598,6 +608,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     assignments: createAssignmentService(core, options.assignmentPacing),
     service: built.service,
     startRlmChild: built.startRlmChild,
+    admitAndStartRlmChild: built.admitAndStartRlmChild,
     kernel,
     store,
 

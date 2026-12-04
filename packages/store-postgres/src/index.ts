@@ -836,6 +836,10 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
         // refuses a second erasure of a row, spec §9.2).
         const lock = await tx`SELECT erasure_reason FROM ${t.events} WHERE event_id = ${eventId} FOR UPDATE`;
         if (lock[0]!.erasure_reason !== null) return null;
+        // Acquire the position counter BEFORE updating idempotency or inserting the $erasures stream row so
+        // commit() and erasePayload() share one total lock order (counter -> streams) and never deadlock (40P01).
+        const counter = await tx`UPDATE ${t.meta} SET next_position = next_position + 1 WHERE id = ${POSITION_COUNTER_ID} RETURNING next_position - 1 AS base`;
+        const position = num(counter[0]!.base);
         const erasedAt = new Date().toISOString();
         await tx`DELETE FROM ${t.payloads} WHERE event_id = ${eventId}`;
         await tx`UPDATE ${t.events} SET erasure_reason = ${reason}, erasure_at = ${erasedAt} WHERE event_id = ${eventId}`;
@@ -848,8 +852,6 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
              OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(event_ids) je JOIN ${t.events} e ON e.event_id = je WHERE e.stream_id = ${original.stream_id})`;
 
         await tx`INSERT INTO ${t.streams} (stream_id, version) VALUES (${'$erasures'}, 0) ON CONFLICT (stream_id) DO NOTHING`;
-        const counter = await tx`UPDATE ${t.meta} SET next_position = next_position + 1 WHERE id = ${POSITION_COUNTER_ID} RETURNING next_position - 1 AS base`;
-        const position = num(counter[0]!.base);
         const versions = await tx`SELECT version FROM ${t.streams} WHERE stream_id = ${'$erasures'} FOR UPDATE`;
         const sequence = num(versions[0]!.version) + 1;
         const tombstoneId = crypto.randomUUID();

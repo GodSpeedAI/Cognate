@@ -2,15 +2,17 @@
 // PostgreSQL-backed runtime, including the restart tests (persistent). DEBT-011's runtime-level proof.
 // Needs the development database: `just db-up` (pg0), or set COGNATE_TEST_POSTGRES_URL.
 import { runtimeServiceConformance } from "@godspeedai/cognate-runtime-api/conformance";
-import { expect, test } from "bun:test";
+import { expect, test as bunTest } from "bun:test";
+import { postgresGateFor } from "../../../tests/support/postgres-precondition.ts";
 import { openPostgresStore, resolvePg0Url } from "@godspeedai/cognate-store-postgres";
 import { createRuntime } from "../src/index.ts";
 import { kitPolicies } from "./support.ts";
 
 const url = process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/postgres";
+const { test, available } = await postgresGateFor("service-postgres", bunTest, url);
 
 // Fail fast with a clear message when the database is missing (a skip is never a pass).
-{
+if (available) {
   try {
     const probe = await openPostgresStore({ url, schema: `cognate_probe_${Date.now()}`, pollMs: 0 });
     await probe.dropSchema();
@@ -21,7 +23,7 @@ const url = process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgr
 }
 
 let counter = 0;
-runtimeServiceConformance(
+if (available) runtimeServiceConformance(
   "runtime-bun on PostgreSQL",
   async (setup) => {
     const schema = `cognate_runtime_${Date.now().toString(36)}_${counter++}`;

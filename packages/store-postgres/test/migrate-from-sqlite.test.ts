@@ -2,7 +2,8 @@
 // migration preserves identifiers/positions/order, verification passes, refused re-import, and the
 // SQLite source plus its backup remain intact and readable.
 // Needs the development database: `just db-up` (pg0), or set COGNATE_TEST_POSTGRES_URL.
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, test as bunTest } from "bun:test";
+import { postgresGateFor } from "../../../tests/support/postgres-precondition.ts";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,12 +14,14 @@ import { openSqliteStore } from "@godspeedai/cognate-store-sqlite";
 import { migrateSqliteToPostgres } from "../src/migrate-from-sqlite.ts";
 
 const url = process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/postgres";
+const { test, available } = await postgresGateFor("migrate-from-sqlite", bunTest, url);
 
 const dir = mkdtempSync(join(tmpdir(), "cognate-sqlite-migration-"));
 const sqlitePath = join(dir, "app.sqlite");
 const schema = `cognate_migration_${Date.now().toString(36)}`;
 const dropper = postgres(url, { max: 1, onnotice: () => {} });
 afterAll(async () => {
+  if (!available) return;
   await dropper.unsafe(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
   await dropper.end({ timeout: 1 });
   rmSync(dir, { recursive: true, force: true });

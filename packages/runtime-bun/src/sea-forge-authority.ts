@@ -225,6 +225,13 @@ export function buildTransitionRequest(request: WorldTransitionRequest, now: Dat
   return built;
 }
 
+/** The `authority_settle_receipt` wire payload for one single-exchange receipt relay call. */
+export function buildSettleReceiptRelayRequest(operationId: string, actor: SeaForgeActor): { readonly verb: "authority_settle_receipt"; readonly operation_id: string; readonly request_id: string; readonly actor: SeaForgeActor } {
+  if (!str(operationId)) throw new Error("operationId must be a non-empty string");
+  if (!isActor(actor)) throw new Error("actor must carry a non-empty actor_id and role");
+  return { verb: "authority_settle_receipt", operation_id: operationId, request_id: `settle:${operationId}:${randomUUID()}`, actor: { actor_id: actor.actor_id, role: actor.role } };
+}
+
 /** One move SEA-Forge allowed and recorded, as read back from its ledger. */
 export interface RecordedTransition {
   readonly operationId: string;
@@ -268,13 +275,14 @@ export function interpretDecision(response: unknown, sent: { envelope: Obj; oper
   if (approval && namedApproval !== undefined && namedApproval !== approval.approvalId) return unknown("decision names a different approval than the one relied on");
   if (approval && decision === "allow" && ext.approval_used === true && namedApproval !== approval.approvalId) return unknown("approved allow does not name the approval relied on");
 
-  const decisionRef = str(ext.ledger_entry) ?? str(ext.decision_id);
+  const ledgerEntry = str(ext.ledger_entry);
+  const decisionRef = ledgerEntry ?? str(ext.decision_id);
   const decisionEnvelopeId = str(envelope.envelope_id);
   if (decision === "allow" && !decisionEnvelopeId) return unknown("allow decision carries no envelope id");
   const authority: AuthorityReference | undefined = decisionEnvelopeId
     ? { operationId: sent.operationId, requestEnvelopeId: String(sent.envelope.envelope_id), decisionEnvelopeId, worldRef, ...(decisionRef ? { decisionRef } : {}) }
     : undefined;
-  const base = { reason: `sea-forge decided ${decision}${str(ext.decision_id) ? ` (${str(ext.decision_id)})` : ""}`, ...(decisionRef ? { decisionRef } : {}), ...(authority ? { authority } : {}) };
+  const base = { reason: `sea-forge decided ${decision}${str(ext.decision_id) ? ` (${str(ext.decision_id)})` : ""}`, ...(decisionRef ? { decisionRef } : {}), ...(ledgerEntry ? { ledgerEntry } : {}), ...(authority ? { authority } : {}) };
   if (decision === "escalate" && namedApproval) {
     const expires = str(ext.approval_expires_at) ? Date.parse(str(ext.approval_expires_at)!) : Number.NaN;
     return { disposition: "escalate", ...base, escalation: { approvalId: namedApproval, ...(Number.isFinite(expires) ? { expiresAt: expires } : {}) } };
@@ -401,6 +409,7 @@ export function interpretSettlement(response: unknown, operationId: string, worl
   if (response.ok !== true) return { ok: false, errorClass: str(response.error_class) ?? "error", error: str(response.error) ?? "no detail" };
   const envelope = response.envelope;
   if (!isObj(envelope) || envelope.envelope_kind !== "settlement_packet") return refuse("response carries no settlement_packet");
+  if (envelope.created_by !== "sea-forge-authority" || typeof envelope.envelope_id !== "string" || envelope.envelope_id.trim().length === 0 || envelope.cep_version !== "1.0.0" || envelope.envelope_version !== "1.0" || typeof envelope.created_at !== "string" || !Number.isFinite(Date.parse(envelope.created_at))) return refuse("invalid settlement envelope identity");
   const extensions = isObj(envelope.extensions) ? envelope.extensions : {};
   const profile = isObj(extensions["cep.profile"]) ? extensions["cep.profile"] : {};
   if (profile.profile_id !== "godspeed.settlement_packet" || profile.profile_version !== PROFILE_VERSION) return refuse("response declares the wrong profile");
@@ -412,7 +421,10 @@ export function interpretSettlement(response: unknown, operationId: string, worl
   if (status !== "settled" && status !== "unsettled" && status !== "rejected") return refuse("settlement status is not recognized");
   // The packet and the summary must agree: a summary cannot be upgraded past what the packet says.
   if (ext.overall_status !== status) return refuse("settlement summary disagrees with its packet");
-  return { ok: true, status, final: response.final === true, replayed: response.replayed === true, envelope, ledgerEntry: String(response.ledger_entry) };
+  if (typeof response.final !== "boolean" || typeof ext.final !== "boolean" || ext.final !== response.final) return refuse("settlement finality disagrees with its packet");
+  if (status !== "unsettled" && !response.final) return refuse("settled or rejected settlement must be final");
+  if (typeof response.ledger_entry !== "string" || response.ledger_entry.trim().length === 0) return refuse("settlement has no ledger entry");
+  return { ok: true, status, final: response.final, replayed: response.replayed === true, envelope, ledgerEntry: response.ledger_entry };
 }
 
 export class SeaForgeAuthority implements GovernanceAuthority {

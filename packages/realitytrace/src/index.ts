@@ -4,6 +4,7 @@ export * from "./interaction-event.ts";
 import type { DurableStore, Json, OutboxIntent, StoredEvent } from "@godspeedai/cognate-events";
 import { OutboxDispatcher } from "@godspeedai/cognate-events";
 import type { Observation, ObservationPort, ObservationStatus } from "./types.ts";
+import { seaSettlementReceipt } from "./sea-settlement-receipt.ts";
 
 export const OBSERVATION_TOPIC = "observation.deliver";
 
@@ -11,9 +12,10 @@ const OBSERVATIONS_COLLECTION = "observations";
 
 /** Build the observation for a committed event and the outbox intent to include in the SAME decision (spec §13.1). */
 export function observationIntent(
-  event: Pick<StoredEvent, "eventId" | "tenant" | "correlationId" | "causationId" | "runId" | "scopeId" | "componentId" | "fiberId" | "semanticRef" | "recordedAt">,
+  event: Pick<StoredEvent, "eventId" | "tenant" | "correlationId" | "causationId" | "runId" | "scopeId" | "componentId" | "fiberId" | "semanticRef" | "recordedAt"> & Partial<Pick<StoredEvent, "eventType" | "payload">>,
   extra: Pick<Observation, "classification"> & Partial<Pick<Observation, "capabilityId" | "continuationId" | "inputRef" | "outputRef" | "trace" | "interactionEvent">>,
 ): OutboxIntent {
+  const receipt = seaSettlementReceipt(event.eventType, event.payload);
   const observation: Observation = {
     observationId: `obs-${event.eventId}`,
     eventId: event.eventId,
@@ -32,6 +34,7 @@ export function observationIntent(
     ...(extra.outputRef !== undefined ? { outputRef: extra.outputRef } : {}),
     ...(extra.trace !== undefined ? { trace: extra.trace } : {}),
     ...(extra.interactionEvent !== undefined ? { interactionEvent: extra.interactionEvent } : {}),
+    ...(receipt ? { seaSettlementReceipt: receipt } : {}),
     timestamp: event.recordedAt,
   };
   return {

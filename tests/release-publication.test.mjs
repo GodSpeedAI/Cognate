@@ -142,8 +142,14 @@ test("release target loading derives the complete linked package set and exact v
   const root = fileURLToPath(new URL("../", import.meta.url));
   const targets = await loadReleaseTargets(root);
   expect(targets.version).toMatch(/^\d+\.\d+\.\d+/);
-  expect(targets.packages).toHaveLength(45);
-  expect(new Set(targets.packages.map((item) => item.name)).size).toBe(45);
+  // The release set is the declared one: every package the release config lists, and nothing else.
+  const declared = Object.keys(
+    JSON.parse(await readFile(new URL("../release-please-config.json", import.meta.url), "utf8")).packages,
+  );
+  expect(targets.packages).toHaveLength(declared.length);
+  expect(targets.packages).toHaveLength(46);
+  expect(new Set(targets.packages.map((item) => item.name)).size).toBe(46);
+  expect(new Set(declared).size).toBe(46);
 });
 
 test("release-created workflow runs the publication gate and fails when publishing was disabled", async () => {

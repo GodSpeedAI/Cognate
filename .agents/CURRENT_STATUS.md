@@ -1,46 +1,23 @@
-# Cognate Current Status
+# Current status
 
-**Status revision:** 97
+**Status revision:** 101
 
-**Stage:** PR #94 nested RLM marker correction
+**Stage:** T18 (#155): store-backed suites state a PostgreSQL precondition instead of timing out per test
 
-**Summary:** Runtime-created RLM children carry the modern parent-history marker, allowing an admitted child to create a nested attempt while unmarked histories remain conservative.
+**Summary:** A shared tests/support/postgres-precondition.ts probes PostgreSQL once per suite. With a reachable database the gated test is the real bunTest, so the nine store-backed suites are unchanged; without one the suite reports exactly one named precondition result quoting COGNATE_TEST_POSTGRES_URL and the start command, with no per-test failures; with COGNATE_REQUIRE_POSTGRES=1 an unreachable database is one named failure, so a required-database run stays possible. A reachable TCP port is the precondition; deeper failures still surface from the store's own open.
 
-## Verified
+**Verified:**
 
-- The input-state mutation and repeated SQLite erasure regressions reproduced before the fixes.
-- The focused SQLite, crash and purity run passed 41 tests. All 24 named model regressions and both updated purity tests passed.
-- The replay regression retains the restart invariant check and compares the complete child output with the accepted outcome while checking zero fresh-facade invokes.
-- Full local typecheck passed with the locked dependencies available. The typed fold-purity and accepted-outcome replay regressions each passed on the follow-up.
-- Concurrent erasure recovery reproduced a stale completion conflict before the fix.
-- PostgreSQL concurrent completion and first-erasure races passed in the hosted-included rlm-recovery suite (2 tests); bun run typecheck passed.
-- The refusal replay, clock-dependent admission, unchecked legacy release and erased unmarked-parent regressions failed before their corrections.
-- Focused RLM and purity tests passed 102/102; named model regressions passed 31/31; seed 20261128 model smoke passed 5/5; bun run typecheck passed.
-- A nested attempt from an admitted RLM child failed on 6b228db with the unmarked-history refusal and passed after the marker correction.
-- On 6b228db, the one-process runtime suite reported 455 pass, 17 live-service skips and 0 fail; SQLite model passed 2000/2000 and PostgreSQL model passed 50/50 (seed 20261128). Those results precede this correction.
+- bun run typecheck: exit 0
+- no database (COGNATE_TEST_POSTGRES_URL at a dead port): 9 files -> 9 pass / 0 fail, one precondition result per suite
+- required run (COGNATE_REQUIRE_POSTGRES=1 at a dead port): each suite -> one named failure, 0 pass
+- with PostgreSQL: 87 pass / 0 fail across the nine suites (store-postgres conformance included), exit 0
 
-## Limits
+**Limits:**
 
-- This correction still needs exact-head typecheck, full runtime, 2000-run SQLite model, 50-run PostgreSQL model, hosted, substrate and live gates. Local typecheck was interrupted because available memory fell below the 2.5 GB preflight threshold.
-- DEBT-034 and DEBT-037 still apply. Mixed-version RLM fleets remain unsupported.
-- The effect runner can repeat provider cancellation. The provider must record a cancellation even if its run has not started.
-- Workbench consumes this work after Cognate releases and Workbench updates its dependency pins.
-- Pre-marker parents remain conservatively blocked from new RLM admissions: an operator must verify and recover ambiguous history outside this runtime before migration; no automatic clearance is provided.
+- Scoped to Cognate: the reported false-failure signal was packages/runtime-bun/test/rlm-recovery.test.ts. Cognate-Workbench's default store is SQLite (T3) and its PostgreSQL path is an explicit COGNATE_POSTGRES_URL opt-in, so it does not produce the per-test timeouts and was not changed.
+- The probe is TCP-only by design; a reachable port with unusable credentials still fails in the suite's own store open.
 
-## Next
+**Next:** T6 (#142) and T16 (#153) are the next frontier tickets.
 
-Review this exact commit and run its typecheck, full runtime, 2000-case SQLite model, 50-case PostgreSQL model and remaining hosted and live gates.
-
-## Evidence
-
-- `packages/runtime-bun/src/rlm-invocation.ts`
-- `packages/runtime-bun/test/rlm-invocation-purity.test.ts`
-- `packages/runtime-bun/test/rlm-model.test.ts`
-- `packages/store-sqlite/src/index.ts`
-- `packages/store-sqlite/test/erasure-file.test.ts`
-- `packages/runtime-bun/src/runtime.ts`
-- `packages/runtime-bun/test/rlm-recovery.test.ts`
-- `packages/runtime-bun/src/service.ts`
-- `packages/runtime-bun/src/EGM.md`
-
-Spec: `.agents/specs/software-design-spec-cognate.-frameworkmd`. Ledger: `requirements/ledger.yaml`.
+**Evidence:** `tests/support/postgres-precondition.ts`, `packages/store-postgres/test/`, `packages/runtime-bun/test/rlm-recovery.test.ts`

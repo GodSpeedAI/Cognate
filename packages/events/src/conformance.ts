@@ -420,3 +420,79 @@ export function storeConformance(name: string, factory: StoreFactory, options: S
     });
   }
 }
+
+// ── RLM provider-stop conformance (ADR-0014) ────────────────────────────────────────────────────────────────
+//
+// The provider port requires `cancel` to be idempotent and sticky on the child run id, because the runtime delivers a
+// stop at least once: a settlement record that fails to commit is retried from committed state, so the same stop can be
+// attempted twice. Nothing enforced that requirement before this kit. A provider runs it in its own test process.
+// The kit does not import the port's type, so it cannot create a package cycle with `runtime-api`; `runtime-api` proves
+// the alignment by assigning a real provider to `RlmCancelPort` in its own test.
+
+/** The one method this kit checks. A provider satisfies it structurally. */
+export interface RlmCancelPort {
+  cancel(runId: string, reason: string): Promise<void>;
+}
+
+export interface RlmProviderKitOptions {
+  /** The child run id the repeat and unknown-run checks use. Defaults to a fresh id, so two runs cannot collide. */
+  readonly runId?: string;
+  /** The reason passed to `cancel`. Defaults to the kit's own wording. */
+  readonly reason?: string;
+  /**
+   * Try to start `runId` after a cancel for it has been recorded, and resolve `true` when the provider started it.
+   * Required, because stickiness is the half of the obligation a duplicate-cancel check cannot see.
+   */
+  readonly attemptStart: (runId: string) => Promise<boolean>;
+}
+
+/** One unmet expectation, named. An empty list means the provider meets the obligation. */
+export interface RlmProviderFinding {
+  readonly expectation: string;
+  readonly detail: string;
+}
+
+/**
+ * Check a provider's stop behaviour without asserting: repeats are harmless, an unknown run is tolerated, and a stop
+ * recorded before a start prevents it. Returns every unmet expectation, so a caller can report without throwing.
+ */
+export async function checkRlmCancelPort(port: RlmCancelPort, options: RlmProviderKitOptions): Promise<readonly RlmProviderFinding[]> {
+  const runId = options.runId ?? `conformance-${crypto.randomUUID()}`;
+  const reason = options.reason ?? "conformance check";
+  const findings: RlmProviderFinding[] = [];
+
+  try {
+    await port.cancel(runId, reason);
+    await port.cancel(runId, reason);
+  } catch (error) {
+    findings.push({ expectation: "a repeated stop for one child run is a no-op, not an error", detail: error instanceof Error ? error.message : String(error) });
+  }
+
+  const unknown = `conformance-unknown-${crypto.randomUUID()}`;
+  try {
+    await port.cancel(unknown, reason);
+  } catch (error) {
+    findings.push({ expectation: "a stop for a run the provider never saw resolves rather than throwing", detail: error instanceof Error ? error.message : String(error) });
+  }
+
+  const sticky = `conformance-sticky-${crypto.randomUUID()}`;
+  try {
+    await port.cancel(sticky, reason);
+    if (await options.attemptStart(sticky)) {
+      findings.push({ expectation: "a stop recorded before the run starts is sticky: the later start does not happen", detail: "the provider started a run it had already been told to stop" });
+    }
+  } catch (error) {
+    findings.push({ expectation: "a stop recorded before the run starts is sticky: the later start does not happen", detail: error instanceof Error ? error.message : String(error) });
+  }
+
+  return findings;
+}
+
+/** Register the checks as tests, so a provider runs them inside its own suite and fails naming the expectation. */
+export function rlmProviderConformance(name: string, port: RlmCancelPort, options: RlmProviderKitOptions): void {
+  describe(`RLM provider stop: ${name}`, () => {
+    test("meets the cancellation obligation (ADR-0014)", async () => {
+      expect(await checkRlmCancelPort(port, options)).toEqual([]);
+    });
+  });
+}
