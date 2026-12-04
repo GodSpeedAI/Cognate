@@ -22,7 +22,11 @@
 //
 // Seeds: CI uses the fixed seed below with RLM_MODEL_RUNS (default 200); locally `RLM_MODEL_RUNS=2000 bun test ...`.
 // Regression examples (the round-6 findings) are the named tests below the property.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+// Every round-6 example waits on a durable fact (a provider effect that the runtime delivers
+// asynchronously). Bun's 5 s default per-test timeout is shorter than those waits under load, so the
+// suite sets one default that covers the eventually() budget; the property test states its own.
+setDefaultTimeout(60_000);
 import fc from "fast-check";
 import type { DurableStore, Json, StoredEvent } from "@godspeedai/cognate-events";
 import type { AgentDefinition, Caller, InvocationView, ProviderFacts, RlmInvokeInput, RlmInvokeRequest, RlmProvider, RunContext } from "@godspeedai/cognate-runtime-api";
