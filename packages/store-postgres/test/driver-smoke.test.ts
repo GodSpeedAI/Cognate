@@ -1,9 +1,11 @@
 // Driver smoke: postgres.js under Bun 1.4 against the local pg0 instance — transactions,
 // parameterized types (int8), LISTEN/NOTIFY, and FOR UPDATE SKIP LOCKED behavior.
-import { expect, test } from "bun:test";
+import { expect, test as bunTest } from "bun:test";
+import { postgresGateFor } from "../../../tests/support/postgres-precondition.ts";
 import postgres from "postgres";
 
 const url = process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/postgres";
+const { test } = await postgresGateFor("driver-smoke", bunTest, url);
 
 test("postgres.js connects, transacts, and types under Bun", async () => {
   const sql = postgres(url, { max: 5 });

@@ -1,11 +1,13 @@
 // CG-EVT-004's PostgreSQL counterpart: the unchanged DurableStore conformance kit against a live server.
 // Needs the development database: `just db-up` (pg0), or set COGNATE_TEST_POSTGRES_URL.
-import { expect, test } from "bun:test";
+import { expect, test as bunTest } from "bun:test";
+import { postgresGateFor } from "../../../tests/support/postgres-precondition.ts";
 import postgres from "postgres";
 import { storeConformance } from "@godspeedai/cognate-events/conformance";
 import { openPostgresStore } from "../src/index.ts";
 
 const url = process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/postgres";
+const { test, available } = await postgresGateFor("conformance", bunTest, url);
 
 test("the server is reachable", async () => {
   try {
@@ -18,7 +20,7 @@ test("the server is reachable", async () => {
 }, 30_000);
 
 let counter = 0;
-storeConformance(
+if (available) storeConformance(
   "store-postgres",
   async () => {
     const schema = `cognate_conformance_${Date.now().toString(36)}_${counter++}`;

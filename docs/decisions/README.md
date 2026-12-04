@@ -1,6 +1,6 @@
 # Architecture decision records
 
-Eleven records, each stating a context, a decision, its consequences, and what it rejected. They
+Fourteen records, each stating a context, a decision, its consequences, and what it rejected. They
 are the canonical answer to "why is it built this way" for the choices they cover.
 
 ## How to read them
@@ -26,6 +26,7 @@ that concern.
 | [ADR-0011](ADR-0011-runtime-service-contract-package.md) | A transport-independent `runtime-api` package owning `RuntimeService` and the agent surface | Accepted | Implemented; it is what makes Connect replaceable (`CG-WIR-003`) |
 | [ADR-0012](ADR-0012-cognate-package-naming.md) | SDK packages publish as `@godspeedai/cognate-<module>`; superseded names deprecated, umbrella `@godspeedai/cognate` | Accepted | 36 packages live on npm (0.1.0/0.1.1); `docs/package-naming.md` holds the old→new mapping; [DEBT-016](../../.agents/DEBT.md) narrowed |
 | [ADR-0013](ADR-0013-postgresql-authoritative-store.md) | PostgreSQL joins SQLite as an authoritative DurableStore (`@godspeedai/cognate-store-postgres`); position order equals commit order via a counter-row lock; projection reads carry their checkpoint; erasure redacts derived idempotency snapshots | Accepted | Multi-process proof and store/runtime conformance green on PostgreSQL 18.1 (pg0); CI matrix added to verify.yml; evidence in `.agents/evidence/2026-10-09-postgres-migration.md` |
+| [ADR-0014](ADR-0014-at-least-once-provider-stop-delivery.md) | Provider-stop delivery is at-least-once and the provider effect is idempotent and sticky on the child run id; a failed settlement write is reported as `pending`, not thrown | Proposed | Design report in `.agents/reports/2026-12-04-rlm-cancel-delivery/`; conformance kit and witness test are the implementation |
 
 ## What the records share
 

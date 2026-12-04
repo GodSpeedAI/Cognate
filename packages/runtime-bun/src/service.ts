@@ -5,13 +5,17 @@ import { ConcurrencyError, fingerprint, IdempotencyMismatchError, readProjection
 import { applyStateUpdate, AssignmentRefusedError, caseContextIssues, type Caller, spendOf, validateAssignment, type ContinuationView, foldState, type ObservationInput, type ObservationView, RLM_AGENT_ID, type RunView, type RuntimeService, ServiceError, type ServiceErrorCode, StatePatchError } from "@godspeedai/cognate-runtime-api";
 import { acceptLifecycleEvent, settleTerminalRun, finalizeStoppedRun, APPEND_MAX_ATTEMPTS, appendBackoffMs, assignmentMetadata, ASSIGNMENTS, foldAssignment, lifecycleEvent, readLifecycle } from "./assignment.ts";
 import type { Core } from "./core.ts";
-import { buildControlEvents, controlEnvelope, decide, execute, readParent, Refusal, requestFingerprint, RLM_PROTOCOL, rlmControlStream, structuredKey, type ParentState } from "./rlm-invocation.ts";
+import { buildControlEvents, controlEnvelope, decide, execute, readParent, Refusal, requestFingerprint, RLM_PROTOCOL, rlmControlStream, structuredKey, type AdmitFacts, type Attempt, type ParentState } from "./rlm-invocation.ts";
 import type { ActionName } from "./governed-operation.ts";
 import { assignmentControlStream, foldRun, isTerminal, observationStream, RUN_EXECUTE_TOPIC, RUNS, runStateStream, runStream, threadStateStream, toJson } from "./fold.ts";
 
 const PAGE = 500;
 
-export function createService(core: Core, publicProjections: ReadonlySet<string>): { readonly service: RuntimeService; readonly startRlmChild: (parentRunId: string, invocationId: string) => Promise<RunView> } {
+export function createService(core: Core, publicProjections: ReadonlySet<string>): {
+  readonly service: RuntimeService;
+  readonly startRlmChild: (parentRunId: string, invocationId: string) => Promise<RunView>;
+  readonly admitAndStartRlmChild: (parentRunId: string, facts: AdmitFacts, parentCancelledNow: boolean) => Promise<{ readonly view: RunView; readonly attempt: Attempt; readonly alreadyAdmitted: boolean }>;
+} {
   const { store } = core;
 
   const authorize = async (caller: Caller, action: ActionName, resource: string): Promise<void> => {
@@ -33,12 +37,24 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
   }
 
   /** What the runtime-internal start of an rlm child carries: everything about the run comes from the aggregate, not the caller. */
-  interface RlmStart {
-    readonly childRunId: string;
-    readonly parentRunId: string;
-    readonly invocationId: string;
-    readonly state: ParentState;
-  }
+  type RlmStart =
+    | {
+        readonly mode: "start-existing";
+        readonly childRunId: string;
+        readonly parentRunId: string;
+        readonly invocationId: string;
+        readonly state: ParentState;
+        readonly erasuresVersion: number;
+      }
+    | {
+        readonly mode: "admit-and-start";
+        readonly childRunId: string;
+        readonly parentRunId: string;
+        readonly invocationId: string;
+        readonly state: ParentState;
+        readonly facts: AdmitFacts;
+        readonly parentCancelledNow: boolean;
+      };
 
   async function startRunCore(caller: Parameters<RuntimeService["startRun"]>[0], request: Parameters<RuntimeService["startRun"]>[1], rlmAdmission?: RlmStart): Promise<RunView> {
       await authorize(caller, "run.start", request.agent);
@@ -65,8 +81,15 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
         const issues = caseContextIssues(caseContext);
         if (issues.length) throw new ServiceError("invalid_argument", `invalid caseContext: ${issues.join("; ")}`);
       }
-      const rlmDecision = rlmAdmission ? decide(rlmAdmission.state, { kind: "StartChild", invocationId: rlmAdmission.invocationId }) : undefined;
-      if (rlmDecision instanceof Refusal) throw new ServiceError("failed_precondition", `agent.rlm child not started: ${rlmDecision.reason}`);
+      const rlmDecision = rlmAdmission
+        ? decide(
+            rlmAdmission.state,
+            rlmAdmission.mode === "admit-and-start"
+              ? { kind: "AdmitAndStart", facts: rlmAdmission.facts, parentCancelledNow: rlmAdmission.parentCancelledNow }
+              : { kind: "StartChild", invocationId: rlmAdmission.invocationId },
+          )
+        : undefined;
+      if (rlmDecision instanceof Refusal) throw rlmDecision;
       const rlmAdmissionEvents = rlmDecision?.events ?? [];
       const runId = rlmAdmission?.childRunId ?? randomUUID();
       const correlationId = request.correlationId ?? (rlmAdmission ? `rlm:${rlmAdmission.parentRunId}:${rlmAdmission.invocationId}` : randomUUID());
@@ -74,7 +97,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       const startedMetadata = {
         agent: agent.id, agentVersion: agent.version, startedBy: caller.actor.id, startedByKind: caller.actor.kind,
         rlmParentHistory: 1,
-        ...(rlmAdmission ? { rlmProtocol: RLM_PROTOCOL } : {}),
+        ...(rlmAdmission ? { rlmProtocol: RLM_PROTOCOL, rlmParentRunId: rlmAdmission.parentRunId, rlmInvocationId: rlmAdmission.invocationId } : {}),
         ...(caseContext ? { caseContext: { ...caseContext, principal: caller.actor.id } as unknown as Json } : {}),
         // The brief is content: it goes in the erasable `run.started` payload, never metadata (see assignmentOf).
         ...(assignment ? { assignment: (({ brief: _brief, ...binding }) => binding)(assignment) as unknown as Json, ...(request.linkExpiresAt !== undefined ? { linkExpiresAt: request.linkExpiresAt } : {}) } : {}),
@@ -126,10 +149,12 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
               expectedVersion: 0,
               events: [{ ...startedEvent, eventId: startedId }, ...lifecycle],
             },
-            // The transition that licenses this run (`StartChild`), decided by the aggregate and committed atomically with it.
+            // The transition that licenses this run (`AdmitAndStart` or `StartChild`), decided by the aggregate and committed atomically with it.
             ...(rlmAdmission && rlmAdmissionEvents.length > 0
               ? [{ streamId: rlmControlStream(rlmAdmission.parentRunId), expectedVersion: rlmAdmission.state.version, events: buildControlEvents(await controlEnvelope(store, rlmAdmission.parentRunId), rlmAdmission.parentRunId, rlmAdmissionEvents, rlmAdmission.state.lastEventId) }]
               : []),
+            // When starting a pre-existing admission, guard against concurrent erasure of the source admission payload.
+            ...(rlmAdmission?.mode === "start-existing" ? [{ streamId: "$erasures", expectedVersion: rlmAdmission.erasuresVersion, events: [] }] : []),
             // Caller-seeded state, committed atomically with `run.started` on the state stream so the
             // agent's first `ctx.state()` read (even before suspending) always sees it (spec §29.1).
             ...(request.state !== undefined
@@ -172,7 +197,10 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
         return (await readRun(caller, (outcome.result as { runId: string }).runId)).view;
       } catch (error) {
         if (error instanceof IdempotencyMismatchError) throw new ServiceError("already_exists", `idempotency key ${request.idempotencyKey} was used for a different request`);
-        if (rlmAdmission && error instanceof ConcurrencyError) throw new ServiceError("failed_precondition", `agent.rlm start lost a compare-and-set: the control stream changed while it was starting (${error.message})`);
+        if (rlmAdmission && error instanceof ConcurrencyError) {
+          if (error.streamId === "$erasures") throw new ServiceError("failed_precondition", "rlm-request-erased: the admitted request was erased while starting");
+          throw new ServiceError("failed_precondition", `agent.rlm start lost a compare-and-set: the control stream changed while it was starting (${error.message})`);
+        }
         if (assignment && error instanceof RecordConflictError) throw new AssignmentRefusedError("ASSIGNMENT_ID_INVALID", `${assignment.assignment_id} was already issued to a run; resume it, or take a new k`);
         throw error;
       }
@@ -187,18 +215,56 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       const envelope = await controlEnvelope(store, parentRunId);
       const caller = { actor: { id: a.principalId, kind: a.principalKind as "user" | "agent" | "system" }, tenant: envelope.tenant };
       if (a.phase !== "admitted") return (await readRun(caller, a.childRunId)).view;
+      const erasuresVersion = await store.streamVersion("$erasures");
       const admitted = await store.getEvent(a.admissionEventId);
       const request = admitted && !admitted.erasure ? ((admitted.payload as { request?: Json } | null)?.request ?? null) : null;
       if (request === null || requestFingerprint(request) !== a.requestFingerprint) throw new ServiceError("failed_precondition", "rlm-request-erased: the admitted request is no longer available; the attempt stays unresolved until it is cancelled");
       const caseContext = (request as { caseContext?: Parameters<RuntimeService["startRun"]>[1]["caseContext"] }).caseContext;
       try {
-        return await startRunCore(caller, { agent: RLM_AGENT_ID, input: request, idempotencyKey: structuredKey("rlm.start", parentRunId, invocationId, String(a.attempt), a.childRunId), correlationId: `rlm:${parentRunId}:${invocationId}`, ...(caseContext ? { caseContext } : {}) }, { childRunId: a.childRunId, parentRunId, invocationId, state });
+        return await startRunCore(caller, { agent: RLM_AGENT_ID, input: request, idempotencyKey: structuredKey("rlm.start", parentRunId, invocationId, String(a.attempt), a.childRunId), correlationId: `rlm:${parentRunId}:${invocationId}`, ...(caseContext ? { caseContext } : {}) }, { mode: "start-existing", childRunId: a.childRunId, parentRunId, invocationId, state, erasuresVersion });
       } catch (error) {
+        if (error instanceof Refusal) throw new ServiceError("failed_precondition", `agent.rlm child not started: ${error.reason}`);
         if (error instanceof ServiceError && /lost a compare-and-set/.test(error.message)) continue; // a lost compare-and-set: decide again on the fresh state
         throw error;
       }
     }
     throw new ServiceError("unavailable", `too much contention starting the child of ${invocationId}`);
+  }
+
+  /** Atomic admission + child binding + run.started + execute outbox in one transaction (H5). */
+  async function admitAndStartRlmChild(parentRunId: string, facts: AdmitFacts, parentCancelledNow: boolean): Promise<{ readonly view: RunView; readonly attempt: Attempt; readonly alreadyAdmitted: boolean }> {
+    for (let tries = 0; tries < 6; tries++) {
+      const state = await readParent(store, parentRunId);
+      const decision = decide(state, { kind: "AdmitAndStart", facts, parentCancelledNow });
+      if (decision instanceof Refusal) throw decision;
+      const envelope = await controlEnvelope(store, parentRunId);
+      if (decision.events.length === 0) {
+        const held = decision.attempt!;
+        const caller = { actor: { id: held.principalId, kind: held.principalKind as "user" | "agent" | "system" }, tenant: envelope.tenant };
+        return { view: (await readRun(caller, held.childRunId)).view, attempt: held, alreadyAdmitted: true };
+      }
+      if (decision.attempt) {
+        // Pre-existing phase === "admitted" attempt: start it with source-erasure fencing.
+        const view = await startRlmChild(parentRunId, facts.invocationId);
+        const after = await readParent(store, parentRunId);
+        return { view, attempt: after.attempts.get(facts.invocationId)!, alreadyAdmitted: true };
+      }
+      const caller = { actor: { id: facts.principalId, kind: facts.principalKind as "user" | "agent" | "system" }, tenant: envelope.tenant };
+      const caseContext = (facts.request as { caseContext?: Parameters<RuntimeService["startRun"]>[1]["caseContext"] }).caseContext;
+      try {
+        const view = await startRunCore(
+          caller,
+          { agent: RLM_AGENT_ID, input: facts.request, idempotencyKey: structuredKey("rlm.start", parentRunId, facts.invocationId, String(facts.attempt), facts.childRunId), correlationId: `rlm:${parentRunId}:${facts.invocationId}`, ...(caseContext ? { caseContext } : {}) },
+          { mode: "admit-and-start", childRunId: facts.childRunId, parentRunId, invocationId: facts.invocationId, state, facts, parentCancelledNow },
+        );
+        const after = await readParent(store, parentRunId);
+        return { view, attempt: after.attempts.get(facts.invocationId)!, alreadyAdmitted: false };
+      } catch (error) {
+        if (error instanceof ServiceError && /lost a compare-and-set/.test(error.message)) continue;
+        throw error;
+      }
+    }
+    throw new ServiceError("unavailable", `too much contention starting the child of ${facts.invocationId}`);
   }
 
   const service: RuntimeService = {
@@ -224,9 +290,9 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       const ownerCancel = async (): Promise<{ streamId: string; expectedVersion: number; events: ReturnType<typeof buildControlEvents> } | undefined> => {
         if (!route) return undefined;
         const ps = await readParent(store, route[1]!);
-        if (ps.attempts.get(route[2]!)?.childRunId !== request.runId) return undefined;
+        if (ps.attempts.get(route[2]!)?.childRunId !== request.runId) throw new ServiceError("failed_precondition", "RLM child has no matching owner");
         const d = decide(ps, { kind: "RequestCancel", invocationId: route[2]!, reason: request.reason });
-        if (d instanceof Refusal || d.events.length === 0) return undefined;
+        if (d instanceof Refusal) throw new ServiceError("failed_precondition", d.reason);
         return { streamId: rlmControlStream(route[1]!), expectedVersion: ps.version, events: buildControlEvents(await controlEnvelope(store, route[1]!), route[1]!, d.events, ps.lastEventId) };
       };
       // Bounded retries with the same jittered backoff as the assignment controls (DEBT-033); a cancel that cannot commit
@@ -647,7 +713,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       if (!core.remoteOffers.revoke(caller, request.offerId)) throw new ServiceError("not_found", `remote offer ${request.offerId} not found`);
     },
   };
-  return { service, startRlmChild };
+  return { service, startRlmChild, admitAndStartRlmChild };
 }
 
 function continuationView(record: ContinuationRecord): ContinuationView {

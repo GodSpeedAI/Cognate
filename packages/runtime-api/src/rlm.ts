@@ -268,7 +268,8 @@ export interface RlmCancelOutput {
   readonly status: "cancelled" | "already-terminal";
   /** Additive (#113), present on `cancelled`: whether a dispatch intent existed and what the provider's own cancel did. */
   readonly dispatched?: boolean;
-  readonly providerCancel?: "not-dispatched" | "cancelled" | "failed";
+  /** `pending` (ADR-0014) is a stop the runtime asked for but could not yet record as settled: neither success nor failure. */
+  readonly providerCancel?: "not-dispatched" | "cancelled" | "failed" | "pending";
   readonly error?: string;
 }
 
@@ -331,6 +332,11 @@ export interface RlmProvider {
    * Stop the invocation; idempotent. `runId` is the child run's id, as for `inspect`. A cancel for a run the provider has not
    * started yet must be sticky: a later `invoke` for that run must not start (the runtime narrows but cannot close the window
    * between its last check and the `invoke` call).
+   *
+   * Delivery is at-least-once (ADR-0014): the runtime may call this more than once for one `runId`, because a settlement
+   * record that fails to commit is retried from committed state. A repeated stop must therefore be a no-op, which is why
+   * the child run id is the identity rather than a per-call token. A conformance kit for this obligation ships as
+   * `@godspeedai/cognate-events/conformance` (`rlmProviderConformance`).
    */
   cancel(runId: string, reason: string): Promise<void>;
   /** Optional: decide a lost effect's outcome after interruption. */
@@ -398,7 +404,7 @@ export interface RlmInvocationBinding {
     readonly reason: string;
     /** Whether a dispatch intent had been recorded; a provider is only asked to cancel after one. */
     readonly dispatched: boolean;
-    readonly providerCancel: "not-dispatched" | "cancelled" | "failed";
+    readonly providerCancel: "not-dispatched" | "cancelled" | "failed" | "pending";
     readonly error?: string;
   };
 }

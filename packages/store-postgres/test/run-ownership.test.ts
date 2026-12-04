@@ -4,11 +4,13 @@
 // enrolled runs, legacy behavior for unenrolled runs, and crash recovery where a reclaimed
 // owner fences the killed owner's late writes. They fail until the store implements the
 // extension, and must never pass by skipping.
-import { expect, test } from "bun:test";
+import { expect, test as bunTest } from "bun:test";
+import { postgresGateFor } from "../../../tests/support/postgres-precondition.ts";
 import { openPostgresStore } from "../src/index.ts";
 import { RunOwnershipHeldError, StaleRunOwnerError, type CommitRequest, type NewEvent } from "@godspeedai/cognate-events";
 
 const URL = process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/postgres";
+const { test } = await postgresGateFor("run-ownership", bunTest, URL);
 
 let clock = 1_000;
 const tick = (ms: number) => (clock += ms);

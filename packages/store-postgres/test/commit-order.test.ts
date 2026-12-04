@@ -3,13 +3,15 @@
 // commit. These tests prove the invariants that single-process conformance cannot: interleaved
 // multi-stream transactions, aborted allocations leaving no gaps, and idempotency races.
 // Needs the development database: `just db-up` (pg0), or set COGNATE_TEST_POSTGRES_URL.
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test as bunTest } from "bun:test";
+import { postgresGateFor } from "../../../tests/support/postgres-precondition.ts";
 import postgres from "postgres";
 import { ConcurrencyError, IdempotencyMismatchError, RecordConflictError } from "@godspeedai/cognate-events";
 import type { DurableStore, NewEvent } from "@godspeedai/cognate-events";
 import { openPostgresStore, type PostgresStoreHandle } from "../src/index.ts";
 
 const url = process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/postgres";
+const { test } = await postgresGateFor("commit-order", bunTest, url);
 
 const handles: PostgresStoreHandle[] = [];
 let counter = 0;
@@ -161,3 +163,26 @@ test("erasure racing erasure of one event: the loser records nothing and does no
   const tombstones = (await store.readStream("$erasures")).filter((e) => e.eventType === "erasure.recorded");
   expect(tombstones.length).toBe(1);
 });
+
+test("first-erasure racing commit guarded by $erasures CAS neither deadlocks (40P01) nor drops the fence", async () => {
+  for (let round = 0; round < 8; round++) {
+    const { store } = await open();
+    await store.commit({ appends: [{ streamId: "source", expectedVersion: 0, events: [event(1)] }] });
+    const sourceId = (await store.readStream("source"))[0]!.eventId;
+    const [commitOutcome, eraseOutcome] = await Promise.allSettled([
+      store.commit({
+        appends: [
+          { streamId: "target", expectedVersion: 0, events: [event(2)] },
+          { streamId: "$erasures", expectedVersion: 0, events: [] },
+        ],
+      }),
+      store.erasePayload(sourceId, "privacy", "alice"),
+    ]);
+    expect(eraseOutcome.status).toBe("fulfilled");
+    if (commitOutcome.status === "rejected") {
+      expect(commitOutcome.reason).toBeInstanceOf(ConcurrencyError);
+    } else {
+      expect(commitOutcome.value.kind).toBe("committed");
+    }
+  }
+}, 20_000);

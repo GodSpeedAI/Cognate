@@ -10,7 +10,8 @@
 //   ...run the file...; $COGNATE_PG0_BIN stop --name cog113
 // Two kinds of interruption: a graceful runtime.close() (abort signal, restartScenario) and a SIGKILL of a separate
 // process (no abort, no close, no release: crashScenario).
-import { expect, test } from "bun:test";
+import { expect, test as bunTest } from "bun:test";
+import { postgresGateFor } from "../../../tests/support/postgres-precondition.ts";
 import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +37,7 @@ async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, mes
 }
 
 const POSTGRES_URL = process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/postgres";
+const { test } = await postgresGateFor("rlm-recovery", bunTest, POSTGRES_URL);
 
 /** Opens the schema, or fails fast and clearly when no PostgreSQL is reachable (this suite is never skipped). */
 async function openSchema(schema: string) {
@@ -118,7 +120,7 @@ async function restartScenario(name: string, after: InvocationView["status"], ti
       agents: [parent, createRlmAgent({ registry, getService, getStore })],
       policy,
       actions,
-      components: [createRlmComponent({ registry, getService, getStore, getStartChild: () => (parentRunId: string, invocationId: string) => ref!.startRlmChild(parentRunId, invocationId) })],
+      components: [createRlmComponent({ registry, getService, getStore, getStartChild: () => (parentRunId: string, invocationId: string) => ref!.startRlmChild(parentRunId, invocationId), getAdmitAndStart: () => (parentRunId: string, facts, parentCancelledNow) => ref!.admitAndStartRlmChild(parentRunId, facts, parentCancelledNow) })],
       execution: { maxConcurrentRuns: 2, resourceKeys: () => [] },
     });
     ref = runtime;
@@ -272,7 +274,7 @@ async function crashScenario(mode: "after-invoke" | "before-invoke", marker: str
       agents: [parent, createRlmAgent({ registry, getService, getStore })],
       policy,
       actions,
-      components: [createRlmComponent({ registry, getService, getStore, getStartChild: () => (parentRunId: string, invocationId: string) => rt!.startRlmChild(parentRunId, invocationId) })],
+      components: [createRlmComponent({ registry, getService, getStore, getStartChild: () => (parentRunId: string, invocationId: string) => rt!.startRlmChild(parentRunId, invocationId), getAdmitAndStart: () => (parentRunId: string, facts, parentCancelledNow) => rt!.admitAndStartRlmChild(parentRunId, facts, parentCancelledNow) })],
       // A SIGKILLed owner never releases its lease: recovery proceeds when the lease lapses.
       execution: { maxConcurrentRuns: 2, resourceKeys: () => [], runOwnership: { leaseMs: 500 } },
     });

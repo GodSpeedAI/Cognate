@@ -148,7 +148,7 @@ describe("case runs emit the extension on every consequential event", () => {
 
 // Event types a case run produces that are NOT consequential interactions. Anything not listed here and not in
 // INTERACTION_EVENT_TYPES fails the test below, so a new event type cannot slip through unclassified.
-const NON_CONSEQUENTIAL: ReadonlySet<string> = new Set<string>(["state.changed", "run.step.completed", "run.invocation.progress", "run.recall", "run.remote_offers", "run.artifact", "run.waiting", "run.resumed", "run.wait.closed", "run.governance.escalated", "run.invocation.ambiguous", "observation.recorded"]);
+const NON_CONSEQUENTIAL: ReadonlySet<string> = new Set<string>(["state.changed", "run.step.completed", "run.invocation.progress", "run.recall", "run.remote_offers", "run.artifact", "run.waiting", "run.resumed", "run.wait.closed", "run.governance.escalated", "run.invocation.ambiguous", "observation.recorded", "rlm.parent.cancelled"]);
 
 describe("AT-05: 100 % of consequential events of a case run carry the extension", () => {
   test("every event type a case run produces (incl. run.started and run.cancelled) is either an interaction with a valid extension anchored to its own event id, or explicitly classified non-consequential", async () => {

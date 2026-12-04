@@ -22,7 +22,11 @@
 //
 // Seeds: CI uses the fixed seed below with RLM_MODEL_RUNS (default 200); locally `RLM_MODEL_RUNS=2000 bun test ...`.
 // Regression examples (the round-6 findings) are the named tests below the property.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+// Every round-6 example waits on a durable fact (a provider effect that the runtime delivers
+// asynchronously). Bun's 5 s default per-test timeout is shorter than those waits under load, so the
+// suite sets one default that covers the eventually() budget; the property test states its own.
+setDefaultTimeout(60_000);
 import fc from "fast-check";
 import type { DurableStore, Json, StoredEvent } from "@godspeedai/cognate-events";
 import type { AgentDefinition, Caller, InvocationView, ProviderFacts, RlmInvokeInput, RlmInvokeRequest, RlmProvider, RunContext } from "@godspeedai/cognate-runtime-api";
@@ -43,7 +47,7 @@ const FACTS: ProviderFacts = {
 };
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 /** Polls a condition (for work that is delivered asynchronously after the runtime looks idle). */
-async function eventually(what: string, check: () => Promise<boolean>, ms = 6000): Promise<void> {
+async function eventually(what: string, check: () => Promise<boolean>, ms = 15000): Promise<void> {
   const deadline = Date.now() + ms;
   while (!(await check())) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
@@ -193,6 +197,7 @@ class World {
   parents: string[] = [];
   next: number[] = [];
   readonly cancelledParents = new Set<number>();
+  readonly legacyParents = new Set<string>();
   available = true;
   /** Runs before every commit's events are applied (a barrier for races). */
   beforeCommit?: (events: StoredEvent[]) => Promise<void>;
@@ -201,6 +206,7 @@ class World {
   readonly whoami: string[] = [];
   /** Every committed event as first written (before any erasure): the un-erased side of the I6 differential. */
   readonly shadow = new Map<string, StoredEvent>();
+  readonly committedBatches: StoredEvent[][] = [];
   constructor() {
     this.registry.register({ provider: this.provider, label: "model", ...({ availability: { status: "available" } } as object) });
   }
@@ -214,11 +220,23 @@ class World {
     this.store = new Proxy(this.inner, {
       get(target, prop) {
         const value = Reflect.get(target, prop, target);
+        if (prop === "readStream") {
+          return async (stream: string, ...rest: Parameters<DurableStore["readStream"]> extends [string, ...infer R] ? R : never) => {
+            const events = await target.readStream(stream, ...rest);
+            if (!stream.startsWith("run-") || !self.legacyParents.has(stream.slice(4))) return events;
+            return events.map((e) => {
+              if (e.eventType !== "run.started") return e;
+              const { rlmParentHistory: _marker, ...metadata } = e.metadata ?? {};
+              return { ...e, metadata };
+            });
+          };
+        }
         if (prop !== "commit") return typeof value === "function" ? value.bind(target) : value;
         return async (...args: unknown[]) => {
           const appended = ((args[0] as { appends?: { events: StoredEvent[] }[] }).appends ?? []).flatMap((a) => a.events);
           await self.beforeCommit?.(appended);
           const outcome = (await (value as (...a: unknown[]) => Promise<{ events: StoredEvent[] }>).apply(target, args)) as { events: StoredEvent[] };
+          self.committedBatches.push(outcome.events ?? []);
           for (const event of outcome.events ?? []) {
             clock.eventTick.set(event.eventId, clock.now());
             self.shadow.set(event.eventId, structuredClone(event));
@@ -239,6 +257,13 @@ class World {
       }
       return (this.rt as unknown as { startRlmChild: (p: string, i: string) => Promise<unknown> }).startRlmChild(parentRunId, invocationId);
     };
+    const getAdmitAndStart = () => async (parentRunId: string, facts: import("../src/rlm-invocation.ts").AdmitFacts, parentCancelledNow: boolean): Promise<unknown> => {
+      if (self.failStarts > 0) {
+        self.failStarts--;
+        throw new Error("the start never happened");
+      }
+      return this.rt.admitAndStartRlmChild(parentRunId, facts, parentCancelledNow);
+    };
     const getStore = () => this.rt.store;
     const whoami: import("@godspeedai/cognate-kernel-api").Component = {
       id: "model-whoami",
@@ -248,7 +273,7 @@ class World {
         return {};
       }),
     };
-    const component = createRlmComponent({ registry: this.registry, getService, getStore, getStartChild } as never);
+    const component = createRlmComponent({ registry: this.registry, getService, getStore, getStartChild, getAdmitAndStart } as never);
     const agent = createRlmAgent({ registry: this.registry, getService, getStore } as never);
     this.rt = await createRuntime({ store: { store: this.store }, policy, actions, agents: [mailboxParent, agent], components: [component, whoami] });
   }
@@ -268,14 +293,14 @@ class World {
    * recovery must call no provider again and any completion must carry the accepted status.
    */
   async restartChecked(context: string): Promise<void> {
-    const accepted = new Map<string, string>();
+    const accepted = new Map<string, { status: string; terminal?: { kind?: string } }>();
     for (let p = 0; p < this.parents.length; p++) {
       for (const e of await this.control(p)) {
-        const m = (e.metadata ?? {}) as { invocationId?: string; childRunId?: string; status?: string };
+        const m = (e.metadata ?? {}) as { invocationId?: string; childRunId?: string; status?: string; terminal?: { kind?: string } };
         if (e.eventType === "rlm.outcome.accepted" && m.invocationId && m.status) {
           const admitted = (await this.control(p)).find((x) => x.eventType === "rlm.admitted" && (x.metadata as { invocationId?: string } | null)?.invocationId === m.invocationId);
           const childRunId = (admitted?.metadata as { childRunId?: string } | undefined)?.childRunId;
-          if (childRunId) accepted.set(childRunId, m.status);
+          if (childRunId) accepted.set(childRunId, { status: m.status, ...(m.terminal ? { terminal: m.terminal } : {}) });
         }
       }
     }
@@ -283,13 +308,18 @@ class World {
     for (const c of this.provider.calls) if (c.kind === "invoke") invokesBefore.set(c.child, (invokesBefore.get(c.child) ?? 0) + 1);
     await this.restart();
     await this.settle();
-    for (const [childRunId, status] of accepted) {
+    for (const [childRunId, { status, terminal }] of accepted) {
       const after = this.provider.calls.filter((c) => c.kind === "invoke" && c.child === childRunId).length;
       if (after !== (invokesBefore.get(childRunId) ?? 0)) throw new Error(`I5: replay of ${childRunId} (outcome ${status} already accepted) called provider.invoke ${after - (invokesBefore.get(childRunId) ?? 0)} more time(s) [${context}]`);
       const view = await this.rt.service.getRun(alice, { runId: childRunId }).catch(() => undefined);
-      if (view?.status === "completed") {
-        const out = (view.output as { status?: string } | null)?.status;
-        if (out !== status) throw new Error(`I5: replay of ${childRunId} completed as ${out}, its accepted outcome is ${status} [${context}]`);
+      if (view && ["completed", "failed", "cancelled"].includes(view.status)) {
+        if (terminal?.kind === "complete") {
+          if (view.status !== "completed") throw new Error(`I5: replay of ${childRunId} finished as ${view.status}, its accepted terminal is complete (${status}) [${context}]`);
+          const out = (view.output as { status?: string } | null)?.status;
+          if (out !== status) throw new Error(`I5: replay of ${childRunId} completed as ${out}, its accepted outcome is ${status} [${context}]`);
+        } else if (terminal?.kind === "provider-refused" || terminal?.kind === "ambiguous-no-outcome" || terminal?.kind === "ambiguous-contradiction") {
+          if (view.status !== "failed") throw new Error(`I5: replay of ${childRunId} finished as ${view.status}, its accepted terminal ${terminal.kind} must fail [${context}]`);
+        }
       }
     }
   }
@@ -299,6 +329,11 @@ class World {
     this.next.push(0);
     await this.waitCmd(this.parents.length - 1, 0);
     return this.parents.length - 1;
+  }
+  async addLegacyParent(): Promise<number> {
+    const idx = await this.addParent();
+    this.legacyParents.add(this.parents[idx]!);
+    return idx;
   }
   private async waitCmd(p: number, i: number): Promise<boolean> {
     const deadline = Date.now() + 1500;
@@ -343,10 +378,22 @@ class World {
     return this.store.readStream(`rlm-control/${this.parents[p]}`);
   }
   async settle(): Promise<void> {
-    let last = -1;
-    for (let i = 0; i < 30; i++) {
-      await Promise.race([this.rt.idle(300).catch(() => undefined), sleep(40)]);
-      await sleep(10);
+    // The runtime's own quiescence is the only reliable synchronization: idle() resolves exactly when
+    // there is no in-flight delivery, no pending outbox item and every projection has caught up. The
+    // suite previously raced idle() against a fixed sleep, which on PostgreSQL could return before a
+    // delivery landed and let an assertion read a fact that had not happened yet. A deliberately hung
+    // provider invoke (the "hang" plan that only resolves on abort) can keep idle() from ever finishing,
+    // so its timeout falls back to a commit-quiet window rather than failing.
+    try {
+      await this.rt.idle(3_000);
+      return;
+    } catch {
+      // idle() is unreachable because a hung provider effect is still outstanding: fall through.
+    }
+    let last = this.clock.n;
+    for (let i = 0; i < 60; i++) {
+      await Promise.race([this.rt.idle(300).catch(() => undefined), sleep(200)]);
+      await sleep(20);
       if (this.clock.n === last) return;
       last = this.clock.n;
     }
@@ -383,17 +430,27 @@ async function checkInvariants(w: World, context: string): Promise<void> {
     throw new Error(`${what} [${context}]`);
   };
   const invokes = w.provider.calls.filter((c) => c.kind === "invoke");
-  // I1: no attempt of the same task was live at the provider when another was admitted.
+  // I1: no attempt of the same task was unresolved or live at the provider when another was admitted.
   for (const b of attempts) {
     const admitted = streams[b.parent]![b.admittedPos]!;
     const tB = tick(admitted);
     for (const a of attempts) {
       if (a === b || a.parent !== b.parent || a.task !== b.task) continue;
+      const tA = tick(streams[a.parent]![a.admittedPos]!);
+      if (tA >= tB) continue;
+      const releasedAt = streams[a.parent]!.some((e) => {
+        const m = (e.metadata ?? {}) as { invocationId?: string; observed?: string; outcome?: string };
+        if (m.invocationId !== a.inv || tick(e) > tB) return false;
+        return e.eventType === "rlm.dispatch.aborted"
+          || (e.eventType === "rlm.outcome.accepted" && m.observed === "terminal")
+          || (e.eventType === "rlm.cancel.settled" && (m.outcome === "cancelled" || m.outcome === "not-dispatched"));
+      });
+      if (!releasedAt) fail(`I1: attempt ${b.inv} admitted while ${a.inv} of the same task was still unresolved`);
       const call = invokes.find((c) => c.child === a.childRunId);
       if (!call || call.start > tB) continue;
       const cancelled = w.provider.calls.find((c) => c.kind === "cancel" && c.child === a.childRunId && c.ok && (c.end ?? Infinity) <= tB);
       const ended = call.remoteEnd !== undefined && call.remoteEnd <= tB;
-      if (!ended && !cancelled && tick(streams[a.parent]![a.admittedPos]!) < tB) fail(`I1: attempt ${b.inv} admitted while ${a.inv} of the same task was live at the provider`);
+      if (!ended && !cancelled) fail(`I1: attempt ${b.inv} admitted while ${a.inv} of the same task was live at the provider`);
     }
   }
   // I2: a provider call needs a dispatch intent first, ordered before any withdrawal; a child is invoked at most once.
@@ -411,7 +468,19 @@ async function checkInvariants(w: World, context: string): Promise<void> {
   // from the admitted request. And no admitted attempt is bound twice, whether or not its run is still listed.
   const runs = await w.rt.service.listRuns(alice, {});
   const rlmRuns = runs.filter((r) => r.agent === RLM_AGENT_ID);
-  for (const a of attempts) if (a.started > 1) fail(`I3: ${a.inv} was bound ${a.started} times`);
+  for (const a of attempts) {
+    if (a.started > 1) fail(`I3: ${a.inv} was bound ${a.started} times`);
+    const admitEv = streams[a.parent]![a.admittedPos]!;
+    const batch = w.committedBatches.find((events) => events.some((e) => e.eventId === admitEv.eventId));
+    if (batch) {
+      const admitIdx = batch.findIndex((e) => e.eventId === admitEv.eventId);
+      const boundIdx = batch.findIndex((e) => e.eventType === "rlm.child.started" && e.metadata?.childRunId === a.childRunId);
+      const runStartIdx = batch.findIndex((e) => e.eventType === "run.started" && e.runId === a.childRunId);
+      if (boundIdx < 0 || runStartIdx < 0 || admitIdx > boundIdx) {
+        fail(`I3: ${a.inv} admission, child binding, and run.started did not commit atomically in order`);
+      }
+    }
+  }
   for (const run of rlmRuns) {
     const a = attempts.find((x) => x.childRunId === run.runId);
     if (!a) {
@@ -476,20 +545,33 @@ async function checkErasureInvariance(w: World, context: string): Promise<void> 
         { kind: "IntendDispatch", invocationId: inv, requestFingerprint: fp, childRunId: child },
         { kind: "IntendDispatch", invocationId: inv, requestFingerprint: "other", childRunId: child },
         { kind: "RecordDispatchAborted", invocationId: inv, reason: "diff" },
+        { kind: "ClassifyOperator", invocationId: inv, classification: { kind: "result", override: false } },
+        { kind: "ClassifyProvider", invocationId: inv, tied: true, status: "completed" },
         { kind: "AcceptOutcome", invocationId: inv, status: "completed", observed: "terminal" },
         { kind: "AcceptOutcome", invocationId: inv, status: "failed", observed: "operator" },
         { kind: "RecordOperatorDisposition", invocationId: inv, disposition: "result" },
         { kind: "RequestCancel", invocationId: inv, reason: "diff" },
         { kind: "SettleCancel", invocationId: inv, outcome: "cancelled" },
         { kind: "SettleCancel", invocationId: inv, outcome: "failed", errorClass: "Error" },
+        { kind: "EnsureRevokedCancel", invocationId: inv },
         { kind: "ReleaseLegacy", invocationId: inv },
         { kind: "Revoke", key: inv, reason: "diff" },
       );
       for (const task of TASKS) {
         for (const attempt of [1, 2]) {
           for (const parentCancelledNow of [false, true]) {
-            commands.push({ kind: "Admit", parentCancelledNow, facts: { invocationId: inv, attempt, childRunId: held?.childRunId ?? `new-${inv}`, taskKey: `task:${task}`, providerId: "model-provider", requestFingerprint: held?.requestFingerprint ?? `fp-${task}`, principalId: "alice", principalKind: "agent", caseContextFingerprint: "cc", depth: 1, admittedAt: "2026-01-01T00:00:00Z", budgetLimit: "unknown", request: { task } as unknown as Json } });
+            const facts = { invocationId: inv, attempt, childRunId: held?.childRunId ?? `new-${inv}`, taskKey: `task:${task}`, providerId: "model-provider", requestFingerprint: held?.requestFingerprint ?? `fp-${task}`, principalId: "alice", principalKind: "agent", caseContextFingerprint: "cc", depth: 1, admittedAt: "2026-01-01T00:00:00Z", budgetLimit: "unknown" as const, request: { task } as unknown as Json };
+            commands.push({ kind: "Admit", parentCancelledNow, facts }, { kind: "AdmitAndStart", parentCancelledNow, facts });
           }
+        }
+      }
+    }
+    for (const [name, state] of states.slice(1)) {
+      for (const inv of ids) {
+        const a = base.attempts.get(inv);
+        const b = state.attempts.get(inv);
+        if (JSON.stringify(canon(a?.accepted ?? null)) !== JSON.stringify(canon(b?.accepted ?? null))) {
+          throw new Error(`I6: accepted outcome for ${inv} differs on ${name} history [${context}]`);
         }
       }
     }
@@ -700,10 +782,28 @@ describe("round-6 regressions", () => {
     return world;
   };
 
+  const seedAdmitted = async (w: World, p: number, inv: string, task: string): Promise<string> => {
+    const parent = w.parents[p]!;
+    const childRunId = crypto.randomUUID();
+    const request = childInputOf(w, p, inv, task);
+    const { requestFingerprint: fp, taskKeyOf } = await import("../src/rlm-invocation.ts");
+    await execute(w.store, parent, {
+      kind: "Admit",
+      parentCancelledNow: false,
+      facts: {
+        invocationId: inv, attempt: 1, childRunId, taskKey: taskKeyOf({ purpose: task, acceptance: ["done"], contextRefs: [`ctx/${task}`] }),
+        providerId: "model-provider", requestFingerprint: fp(request), principalId: "alice", principalKind: "agent",
+        caseContextFingerprint: (await import("@godspeedai/cognate-events")).fingerprint(null), depth: 1,
+        admittedAt: new Date().toISOString(), budgetLimit: "unknown", request,
+      },
+    });
+    return childRunId;
+  };
+
   test("#1 a public start cannot claim a pending admission, whatever principal it presents", async () => {
     const w = await fresh();
     w.failStarts = 1000; // every worker's start attempt fails: the admission stays pending
-    await w.invoke(0, "a", "t1", 1);
+    await seedAdmitted(w, 0, "a", "t1");
     await w.settle();
     expect(await admittedFor(w, 0, "a")).toBe(true); // admitted, never started
     await expect(w.rt.service.startRun(alice, { agent: RLM_AGENT_ID, input: childInputOf(w, 0, "a", "t1"), idempotencyKey: "claim-1" })).rejects.toThrow();
@@ -722,6 +822,8 @@ describe("round-6 regressions", () => {
 
   test("#3 a running pre-change attempt and a pre-change revocation both block a new admission", async () => {
     const w = await fresh();
+    w.legacyParents.add(w.parents[0]!);
+    w.legacyParents.add(w.parents[1]!);
     const old = { invocationId: "old", runId: w.parents[1], providerId: "model-provider", parentRunId: w.parents[0], depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "started" };
     await w.rt.service.updateState(alice, { runId: w.parents[0]!, update: { snapshot: { rlm: { invocations: { old } } } as unknown as Json }, idempotencyKey: "old-attempt" });
     await w.invoke(0, "a", "t1", 1);
@@ -778,7 +880,43 @@ describe("round-6 regressions", () => {
     await w.cancelRun(0, "a");
     await w.settle();
     const c = await child(w, 0, "a");
+    await eventually("provider cancel through the invocation", async () => w.provider.calls.some((x) => x.kind === "cancel" && x.child === c), 15000);
     expect(w.provider.calls.some((x) => x.kind === "cancel" && x.child === c)).toBe(true);
+  });
+
+  // WITNESS (design ADR-0014): a settlement write that fails must be reported, not thrown. The provider
+  // has already been told to stop; failing the operator's call would claim a stop that happened did not.
+  test("a lost settlement write is reported as pending, not thrown, and the stop still lands", async () => {
+    const w = await fresh(1);
+    const parent = w.parents[0]!;
+    w.provider.plans.set("a", "hang");
+    await w.invoke(0, "a", "t1", 1);
+    await w.settle();
+    const childRunId = (await child(w, 0, "a"))!;
+    await eventually("provider entry", async () => w.provider.calls.some((c) => c.kind === "invoke" && c.child === childRunId));
+    // Lose every settlement write until after the call: the response must be computed while the
+    // settlement is still unwritten, so the pending witness does not depend on a store's retry cadence.
+    let loseSettles = true;
+    let lost = 0;
+    w.beforeCommit = async (events) => {
+      if (loseSettles && events.some((e) => e.eventType === "rlm.cancel.settled")) {
+        lost += 1;
+        throw new Error("settlement write lost");
+      }
+    };
+    const out = (await w.rt.service.invoke(alice, {
+      capability: RLM_CAPABILITIES.cancel,
+      input: { parentRunId: parent, invocationId: "a", reason: "operator stop" } as unknown as Json,
+    })) as { providerCancel?: string };
+    expect(lost).toBeGreaterThanOrEqual(1);
+    expect(out.providerCancel).toBe("pending");
+    // The background pass recovers: the invocation settles, and the provider was told at least once.
+    loseSettles = false;
+    // Recovery from the recorded loss is the next reconcile pass; a worker restart reconciles every
+    // unfinished transition, which is the deterministic way to exercise it without waiting on a sweep.
+    await w.restart();
+    await eventually("settled cancel", async () => (await readParent(w.store, parent)).attempts.get("a")?.cancel?.settled?.outcome === "cancelled", 15_000);
+    expect(w.provider.calls.some((c) => c.kind === "cancel" && c.child === childRunId && c.ok)).toBe(true);
   });
 
   test("#7 and #8 the provider cannot forge a reserved step id through coercion, nor mutate the identity authorization sees", async () => {
@@ -801,7 +939,7 @@ describe("round-6 regressions", () => {
     await w.cancelParent(0);
     await w.settle();
     const c = (await child(w, 0, "a"))!;
-    expect(w.provider.calls.some((x) => x.kind === "cancel" && x.child === c)).toBe(true);
+    await eventually("parent cancel delivered to the dispatched attempt", async () => w.provider.calls.some((x) => x.kind === "cancel" && x.child === c), 15000);
   });
 
   test("#10 a parent cancelled while an admission is paused at control version zero refuses that admission", async () => {
@@ -824,7 +962,7 @@ describe("round-6 regressions", () => {
   test("#12 a lost settlement write on a never-started attempt is settled by the retry, so a successor is admitted", async () => {
     const w = await fresh();
     w.failStarts = 1000;
-    await w.invoke(0, "a", "t1", 1);
+    await seedAdmitted(w, 0, "a", "t1");
     await w.settle();
     let thrown = false;
     w.beforeCommit = async (events) => {
@@ -837,6 +975,7 @@ describe("round-6 regressions", () => {
     w.beforeCommit = undefined;
     await w.cancelChild(0, "a"); // the retry
     await w.settle();
+    w.failStarts = 0;
     await w.invoke(0, "b", "t1", 1);
     await w.settle();
     expect(await admittedFor(w, 0, "b")).toBe(true);
@@ -944,14 +1083,15 @@ describe("round-6 regressions", () => {
       };
       await w.invoke(0, "a", "t1", 1);
       await w.settle();
+      await eventually("the crash hook observed run.failed", async () => crashed, 15000);
       expect(crashed).toBe(true);
       const runId = (await child(w, 0, "a"))!;
-      expect((await w.control(0)).some((e) => e.eventType === "rlm.outcome.accepted")).toBe(true);
+      await eventually("the accepted outcome recorded", async () => (await w.control(0)).some((e) => e.eventType === "rlm.outcome.accepted"), 15000);
       const invokes = w.provider.calls.filter((c) => c.kind === "invoke").length;
       const inspects = w.provider.inspectCalls;
       w.beforeCommit = undefined;
       await w.restart();
-      await eventually("replayed refusal failure", async () => (await w.rt.service.getRun(alice, { runId })).status === "failed", 1500);
+      await eventually("replayed refusal failure", async () => (await w.rt.service.getRun(alice, { runId })).status === "failed", 15000);
       const actual = await w.rt.service.getRun(alice, { runId });
       expect({ status: actual.status, error: actual.error, output: actual.output }).toEqual({ status: expected.status, error: expected.error, output: expected.output });
       expect(w.provider.calls.filter((c) => c.kind === "invoke")).toHaveLength(invokes);
@@ -1007,10 +1147,107 @@ describe("round-6 regressions", () => {
     await checkInvariants(w, "crash window");
   });
 
+  test("accepted outcome replays after child input erasure without provider activity", async () => {
+    const w = await fresh(1);
+    let crashed = false;
+    let childId: string | undefined;
+    w.beforeCommit = async (events) => {
+      const done = events.find((e) => e.eventType === "run.completed" && e.metadata?.agent === RLM_AGENT_ID);
+      if (done && !crashed) { crashed = true; childId = done.runId ?? undefined; throw new Error("crash before child completion"); }
+      if (crashed && events.some((e) => e.eventType === "run.failed" && e.runId === childId)) throw new Error("process stopped before terminal write");
+    };
+    await w.invoke(0, "a", "t1", 1);
+    await eventually("accepted-outcome crash", async () => crashed);
+    if (!childId) throw new Error("child id not captured");
+    const runId: string = childId;
+    const accepted = (await w.control(0)).find((e) => e.eventType === "rlm.outcome.accepted")!;
+    expect(accepted).toBeDefined();
+    const status = accepted.metadata?.status;
+    if (typeof status !== "string") throw new Error("accepted status missing");
+    const invokes = w.provider.calls.filter((c) => c.kind === "invoke").length;
+    const inspects = w.provider.inspectCalls;
+    await w.rt.close();
+    w.beforeCommit = undefined;
+    const started = (await w.store.readStream(`run-${runId}`))[0]!;
+    await w.store.erasePayload(started.eventId, "privacy", "alice");
+    await w.open();
+    await eventually("completion from accepted metadata", async () => (await w.rt.service.getRun(alice, { runId })).status === "completed", 15000);
+    const recovered = await w.rt.service.getRun(alice, { runId });
+    expect(recovered.output).toEqual({ runId, status });
+    expect(w.provider.calls.filter((c) => c.kind === "invoke")).toHaveLength(invokes);
+    expect(w.provider.inspectCalls).toBe(inspects);
+    expect((await w.store.getEvent(started.eventId))?.payload).toBeNull();
+  });
+
+  for (const variant of ["missing-locator", "wrong-principal"] as const) {
+    test(`erased child input with ${variant} stays unresolved without provider calls`, async () => {
+      world = new World();
+      const w = world;
+      await w.init();
+      const inner = w.store;
+      let target: string | undefined;
+      w.store = new Proxy(inner, { get(store, property) {
+        if (property === "readStream") return async (stream: string, options?: { afterSequence?: number; limit?: number }) => {
+          const events = await store.readStream(stream, options);
+          if (!target || stream !== `run-${target}`) return events;
+          return events.map((event) => {
+            if (event.eventType !== "run.started") return event;
+            const { rlmParentRunId: _parent, rlmInvocationId: _invocation, ...rest } = event.metadata ?? {};
+            return { ...event, metadata: variant === "missing-locator" ? rest : { ...event.metadata, startedBy: "other" } };
+          });
+        };
+        const value = Reflect.get(store, property, store);
+        return typeof value === "function" ? value.bind(store) : value;
+      } });
+      await w.open();
+      await w.addParent();
+      let crashed = false;
+      w.beforeCommit = async (events) => {
+        const done = events.find((e) => e.eventType === "run.completed" && e.metadata?.agent === RLM_AGENT_ID);
+        if (done && !crashed) { crashed = true; target = done.runId ?? undefined; throw new Error("crash before child completion"); }
+        if (crashed && events.some((e) => e.eventType === "run.failed" && e.runId === target)) throw new Error("process stopped before terminal write");
+      };
+      await w.invoke(0, "a", "t1", 1);
+      await eventually("accepted-outcome crash", async () => crashed);
+      if (!target) throw new Error("child id not captured");
+      const runId: string = target;
+      const invokes = w.provider.calls.filter((c) => c.kind === "invoke").length;
+      const inspects = w.provider.inspectCalls;
+      await w.rt.close();
+      w.beforeCommit = undefined;
+      const started = (await inner.readStream(`run-${runId}`))[0]!;
+      await inner.erasePayload(started.eventId, "privacy", "alice");
+      await w.open();
+      await w.settle();
+      const terminal = await w.rt.service.getRun(alice, { runId });
+      if (["completed", "failed", "cancelled"].includes(terminal.status)) throw new Error(`unexpected terminal ${terminal.status}: ${terminal.error}`);
+      expect(w.provider.calls.filter((c) => c.kind === "invoke")).toHaveLength(invokes);
+      expect(w.provider.inspectCalls).toBe(inspects);
+    });
+  }
+
+  test("inspection retains accepted failure status after completed output erasure", async () => {
+    const w = await fresh(1);
+    w.provider.plans.set("a", "lost");
+    await w.invoke(0, "a", "t1", 1);
+    const runId = (await child(w, 0, "a"))!;
+    await eventually("ambiguous continuation", async () => (await w.rt.service.listContinuations(alice, { runId, status: "OPEN" })).some((c) => c.type === "ambiguous-invocation"));
+    await apply(w, { t: "operator", mode: "failure" });
+    await eventually("reconciled child completion", async () => (await w.rt.service.getRun(alice, { runId })).status === "completed");
+    const accepted = (await w.control(0)).find((e) => e.eventType === "rlm.outcome.accepted")!;
+    expect(accepted.metadata?.status).toBe("failed");
+    const completed = (await w.store.readStream(`run-${runId}`)).find((e) => e.eventType === "run.completed")!;
+    await w.store.erasePayload(completed.eventId, "privacy", "alice");
+    const view = await w.rt.service.invoke(alice, { capability: RLM_CAPABILITIES.inspect, input: { parentRunId: w.parents[0]!, invocationId: "a" } });
+    expect(view).toMatchObject({ status: "failed" });
+    expect((await w.store.getEvent(completed.eventId))?.payload).toBeNull();
+  });
+
   // ── the CodeRabbit round on the aggregate head ──────────────────────────────────────────────────────────
 
   test("#20 an imported legacy revocation keeps its reason in the erasable payload; the fold still enforces the revocation after erasure", async () => {
     const w = await fresh();
+    w.legacyParents.add(w.parents[0]!);
     await execute(w.store, w.parents[0]!, { kind: "ImportLegacy", attempts: [], revoked: [{ key: "zz", reason: "PRIVATE-REASON-TEXT" }], source: "test" });
     const imported = (await w.control(0)).find((e) => e.eventType === "rlm.legacy.imported")!;
     expect(JSON.stringify(imported.metadata)).not.toContain("PRIVATE-REASON-TEXT");
@@ -1025,6 +1262,7 @@ describe("round-6 regressions", () => {
 
   test("#21 a legacy child terminal status alone cannot release its provider exclusion", async () => {
     const w = await fresh();
+    w.legacyParents.add(w.parents[0]!);
     await execute(w.store, w.parents[0]!, { kind: "ImportLegacy", attempts: [{ invocationId: "old", childRunId: "old-child", providerId: "model-provider", released: true }], revoked: [], source: "test" });
     const state = await readParent(w.store, w.parents[0]!);
     const facts = (id: string) => ({ invocationId: id, attempt: 1, childRunId: `c-${id}`, taskKey: "task:x", providerId: "model-provider", requestFingerprint: "fp", principalId: "alice", principalKind: "agent", caseContextFingerprint: "cc", depth: 1, admittedAt: "2026-01-01T00:00:00Z", budgetLimit: "unknown" as const, request: {} as Json });
@@ -1077,11 +1315,10 @@ describe("round-6 regressions", () => {
     test(`legacy ${providerStatus} provider evidence settles only the verified attempt`, async () => {
       const w = await fresh(1);
       const parent = w.parents[0]!;
+      w.legacyParents.add(parent);
       const oldChild = `old-${providerStatus}`;
       const original = (await w.store.readStream(`run-${parent}`))[0]!;
-      await w.store.commit({ appends: [{ streamId: `run-${oldChild}`, expectedVersion: 0, events: [{ eventType: "run.started", schemaVersion: 1, occurredAt: "2026-01-01T00:00:00Z", tenant: original.tenant, correlationId: `rlm:${parent}:old`, causationId: null, runId: oldChild, scopeId: original.scopeId, metadata: { agent: RLM_AGENT_ID, startedBy: "alice", startedByKind: "agent" }, payload: { input: { private: "erasable" } } }] }] });
-      const legacyStart = (await w.store.readStream(`run-${oldChild}`))[0]!;
-      await w.store.erasePayload(legacyStart.eventId, "privacy", "alice");
+      await w.store.commit({ appends: [{ streamId: `run-${oldChild}`, expectedVersion: 0, events: [{ eventType: "run.started", schemaVersion: 1, occurredAt: "2026-01-01T00:00:00Z", tenant: original.tenant, correlationId: `rlm:${parent}:old`, causationId: null, runId: oldChild, scopeId: original.scopeId, metadata: { agent: RLM_AGENT_ID, startedBy: "alice", startedByKind: "agent" }, payload: { input: { invocationId: "old", runId: parent, providerId: "model-provider", private: "erasable" } } }] }] });
       const binding = { invocationId: "old", runId: oldChild, providerId: "model-provider", parentRunId: parent, depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "started" };
       await w.rt.service.updateState(alice, { runId: parent, update: { snapshot: { rlm: { invocations: { old: binding } } } }, idempotencyKey: "legacy-bound" });
       w.provider.views.set(oldChild, { status: providerStatus === "foreign" ? "running" : providerStatus, invocationId: providerStatus === "foreign" ? "other" : "old", evidence: [], payment: { currency: "time", spent: "unknown", basis: "unmeasured" }, isolation: "process", lastEventAt: "t" });
@@ -1100,12 +1337,54 @@ describe("round-6 regressions", () => {
       await w.rt.service.invoke(alice, { capability: RLM_CAPABILITIES.cancel, input: { parentRunId: parent, invocationId: "old", reason: "model" } });
       expect((await readParent(w.store, parent)).attempts.get("old")?.legacyReleased).toBe(true);
       expect(w.provider.calls.filter((call) => call.kind === "invoke")).toHaveLength(0);
-      expect(w.provider.calls.filter((call) => call.kind === "cancel")).toHaveLength(providerStatus === "running" ? 2 : 0);
+      // ADR-0014: a stop is delivered at least once, so the running case is not an exact count.
+      const cancels = w.provider.calls.filter((call) => call.kind === "cancel").length;
+      if (providerStatus === "running") expect(cancels).toBeGreaterThanOrEqual(2);
+      else expect(cancels).toBe(0);
     });
   }
 
+  test("legacy binding without durable provider corroboration stays unresolved and never settles", async () => {
+    const w = await fresh(1);
+    const parent = w.parents[0]!;
+    w.legacyParents.add(parent);
+    const oldChild = "old-uncorroborated";
+    const original = (await w.store.readStream(`run-${parent}`))[0]!;
+    await w.store.commit({ appends: [{ streamId: `run-${oldChild}`, expectedVersion: 0, events: [{ eventType: "run.started", schemaVersion: 1, occurredAt: "2026-01-01T00:00:00Z", tenant: original.tenant, correlationId: `rlm:${parent}:old`, causationId: null, runId: oldChild, scopeId: original.scopeId, metadata: { agent: RLM_AGENT_ID, startedBy: "alice", startedByKind: "agent" }, payload: { input: { private: "erasable" } } }] }] });
+    const legacyStart = (await w.store.readStream(`run-${oldChild}`))[0]!;
+    await w.store.erasePayload(legacyStart.eventId, "privacy", "alice");
+    const binding = { invocationId: "old", runId: oldChild, providerId: "model-provider", parentRunId: parent, depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "started" };
+    await w.rt.service.updateState(alice, { runId: parent, update: { snapshot: { rlm: { invocations: { old: binding } } } }, idempotencyKey: "legacy-uncorroborated" });
+    w.provider.views.set(oldChild, { status: "completed", invocationId: "old", evidence: [], payment: { currency: "time", spent: "unknown", basis: "unmeasured" }, isolation: "process", lastEventAt: "t" });
+    await expect(w.rt.service.invoke(alice, { capability: RLM_CAPABILITIES.cancel, input: { parentRunId: parent, invocationId: "old", reason: "model" } })).rejects.toThrow(/ownership cannot be verified/);
+    expect((await readParent(w.store, parent)).attempts.get("old")?.legacyReleased).toBe(false);
+    expect(w.provider.calls).toHaveLength(0);
+  });
+
+  test("verified legacy stop persists cancel request before provider.cancel and resumes on restart", async () => {
+    const w = await fresh(1);
+    const parent = w.parents[0]!;
+    w.legacyParents.add(parent);
+    const oldChild = "old-stop-restart";
+    const original = (await w.store.readStream(`run-${parent}`))[0]!;
+    await w.store.commit({ appends: [{ streamId: `run-${oldChild}`, expectedVersion: 0, events: [{ eventType: "run.started", schemaVersion: 1, occurredAt: "2026-01-01T00:00:00Z", tenant: original.tenant, correlationId: `rlm:${parent}:old`, causationId: null, runId: oldChild, scopeId: original.scopeId, metadata: { agent: RLM_AGENT_ID, startedBy: "alice", startedByKind: "agent" }, payload: { input: { invocationId: "old", runId: parent, providerId: "model-provider" } } }] }] });
+    const binding = { invocationId: "old", runId: oldChild, providerId: "model-provider", parentRunId: parent, depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "started" };
+    await w.rt.service.updateState(alice, { runId: parent, update: { snapshot: { rlm: { invocations: { old: binding } } } }, idempotencyKey: "legacy-stop" });
+    w.provider.views.set(oldChild, { status: "running", invocationId: "old", evidence: [], payment: { currency: "time", spent: "unknown", basis: "unmeasured" }, isolation: "process", lastEventAt: "t" });
+    w.provider.failCancel = true;
+    await w.cancelChild(0, "old");
+    expect((await w.control(0)).some((e) => e.eventType === "rlm.cancel.requested" && e.metadata?.invocationId === "old")).toBe(true);
+    expect((await readParent(w.store, parent)).attempts.get("old")?.legacyReleased).toBe(false);
+    await w.rt.close();
+    w.provider.failCancel = false;
+    await w.open();
+    await eventually("legacy cancel settlement on restart", async () => (await readParent(w.store, parent)).attempts.get("old")?.legacyReleased === true, 15000);
+    expect(w.provider.calls.some((c) => c.kind === "cancel" && c.child === oldChild && c.ok)).toBe(true);
+  });
+
   test("#22 cancelling a planted legacy binding never touches an rlm child of another parent", async () => {
     const w = await fresh();
+    w.legacyParents.add(w.parents[0]!);
     w.provider.plans.set("b", "hang");
     await w.invoke(1, "b", "t1", 1);
     await w.settle();
@@ -1124,7 +1403,7 @@ describe("round-6 regressions", () => {
     w.provider.plans.set("a", "hang");
     await w.invoke(0, "a", "t1", 1);
     await w.settle();
-    expect(w.provider.calls.some((c) => c.kind === "invoke")).toBe(true);
+    await eventually("the runtime dispatched the child", async () => w.provider.calls.some((c) => c.kind === "invoke"), 15000);
     const old = w.rt;
     await old.close();
     await execute(w.store, w.parents[0]!, { kind: "RequestCancel", invocationId: "a", reason: "while no runtime is up" });
@@ -1132,7 +1411,7 @@ describe("round-6 regressions", () => {
     expect(w.provider.calls.filter((c) => c.kind === "cancel").length).toBe(0); // the closed runtime's worker is silent
     await w.open();
     await w.settle();
-    expect((await readParent(w.store, w.parents[0]!)).attempts.get("a")!.cancel?.settled).toBeDefined(); // the new runtime delivers it from state
+    await eventually("the new runtime delivers the pending stop from state", async () => (await readParent(w.store, w.parents[0]!)).attempts.get("a")!.cancel?.settled !== undefined, 15000);
   });
 
   test("#24 a crash after the outcome was accepted, with the provider no longer registered: the child still completes from the accepted outcome", async () => {
@@ -1164,37 +1443,147 @@ describe("round-6 regressions", () => {
         crashed = true;
         throw new Error("crash before acceptance");
       }
+      if (crashed && events.some((e) => e.eventType === "run.failed" && e.runId === (events.find((x) => x.runId)?.runId ?? ""))) {
+        throw new Error("process stopped before terminal write");
+      }
     };
     await w.invoke(0, "a", "t1", 1);
-    await w.settle();
-    expect(crashed).toBe(true);
-    w.beforeCommit = undefined;
+    await eventually("acceptance crash", async () => crashed);
     const runId = (await child(w, 0, "a"))!;
+    await w.rt.close();
+    w.beforeCommit = undefined;
     for (const e of await eventsOf(w, runId)) {
       const step = (e.metadata as { stepId?: string } | null)?.stepId;
-      if (step === "step:rlm.dispatch.result" || step === "step:rlm.dispatch.view") await w.rt.erase(e.eventId, "privacy", { id: "alice", kind: "user" });
+      if (step === "step:rlm.dispatch.result" || step === "step:rlm.dispatch.view") await w.store.erasePayload(e.eventId, "privacy", "alice");
     }
-    await w.restart();
+    await w.open();
+    await eventually("ambiguous continuation after erased dispatch", async () => (await w.rt.service.listContinuations(alice, { runId, status: "OPEN" })).some((c) => c.type === "ambiguous-invocation"), 15000);
     await w.settle();
     const view = await w.rt.service.getRun(alice, { runId });
     expect(String(view.error ?? "")).not.toMatch(/TypeError|Cannot read/);
-    expect(w.provider.calls.filter((c) => c.kind === "invoke").length).toBe(1);
+    expect(w.provider.calls.filter((c) => c.kind === "invoke")).toHaveLength(1);
+  });
+
+  test("an already requested child cancellation cannot commit over a winning accepted outcome", async () => {
+    const w = await fresh(1);
+    w.provider.plans.set("a", "lost");
+    await w.invoke(0, "a", "t1", 1);
+    const runId = (await child(w, 0, "a"))!;
+    await eventually("ambiguous continuation", async () => (await w.rt.service.listContinuations(alice, { runId, status: "OPEN" })).some((c) => c.type === "ambiguous-invocation"));
+    let interleaved = false;
+    w.beforeCommit = async (events) => {
+      if (!interleaved && events.some((e) => e.eventType === "run.cancelled" && e.runId === runId)) {
+        interleaved = true;
+        await execute(w.store, w.parents[0]!, { kind: "AcceptOutcome", invocationId: "a", status: "completed", observed: "terminal", terminal: { kind: "complete", reconciled: false } });
+      }
+    };
+    await execute(w.store, w.parents[0]!, { kind: "RequestCancel", invocationId: "a", reason: "stop" });
+    await eventually("cancel interleaving", async () => interleaved);
+    await w.settle();
+    w.beforeCommit = undefined;
+    const accepted = (await w.control(0)).some((e) => e.eventType === "rlm.outcome.accepted" && e.metadata?.invocationId === "a");
+    const cancelled = (await w.store.readStream(`run-${runId}`)).some((e) => e.eventType === "run.cancelled");
+    expect(accepted).toBe(false);
+    expect(cancelled).toBe(true);
+  });
+
+  test("an accepted operator outcome prevents a concurrent child cancellation", async () => {
+    const w = await fresh(1);
+    w.provider.plans.set("a", "lost");
+    await w.invoke(0, "a", "t1", 1);
+    const runId = (await child(w, 0, "a"))!;
+    await eventually("ambiguous continuation", async () => (await w.rt.service.listContinuations(alice, { runId, status: "OPEN" })).some((c) => c.type === "ambiguous-invocation"));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let completing = false;
+    w.beforeCommit = async (events) => {
+      if (events.some((e) => e.eventType === "run.completed" && e.runId === runId)) { completing = true; await gate; }
+    };
+    try {
+      await apply(w, { t: "operator", mode: "result" });
+      await eventually("accepted completion ready", async () => completing);
+      await expect(w.rt.service.cancelRun(alice, { runId, reason: "concurrent cancel", idempotencyKey: "accept-owner" })).rejects.toThrow();
+    } finally { w.beforeCommit = undefined; release(); }
+    await eventually("accepted child completion", async () => (await w.rt.service.getRun(alice, { runId })).status === "completed");
+    expect((await w.store.readStream(`run-${runId}`)).some((e) => e.eventType === "run.cancelled")).toBe(false);
+  });
+
+  test("erasing a reconciled provider view after a crash cannot change the operator terminal action", async () => {
+    const w = await fresh(1);
+    w.provider.plans.set("a", "lost");
+    await w.invoke(0, "a", "t1", 1);
+    const runId = (await child(w, 0, "a"))!;
+    await eventually("ambiguous continuation", async () => (await w.rt.service.listContinuations(alice, { runId, status: "OPEN" })).some((c) => c.type === "ambiguous-invocation"));
+    w.provider.views.set(runId, { status: "failed", invocationId: "a", evidence: [], payment: { currency: "time", spent: "unknown", basis: "unmeasured" }, isolation: "process", lastEventAt: "t" });
+    let crashed = false;
+    w.beforeCommit = async (events) => {
+      if (!crashed && events.some((e) => e.eventType === "rlm.outcome.accepted")) { crashed = true; throw new Error("crash before accepted outcome"); }
+      if (crashed && events.some((e) => e.eventType === "run.failed" && e.runId === runId)) throw new Error("process stopped before terminal write");
+    };
+    await apply(w, { t: "operator", mode: "result" });
+    await eventually("acceptance crash", async () => crashed);
+    await w.rt.close();
+    w.beforeCommit = undefined;
+    const view = (await w.store.readStream(`run-${runId}`)).find((e) => e.eventType === "run.step.completed" && e.metadata?.stepId === "step:rlm.reconcile.view");
+    expect(view).toBeDefined();
+    await w.store.erasePayload(view!.eventId, "privacy", "alice");
+    await w.open();
+    await eventually("recovered terminal outcome", async () => ["failed", "completed"].includes((await w.rt.service.getRun(alice, { runId })).status));
+    const terminal = await w.rt.service.getRun(alice, { runId });
+    expect(terminal.status).toBe("failed");
+    expect(terminal.error).toContain("contradicts the provider's failed view");
+  });
+
+  test("erasure racing operator classification cannot commit stale semantic facts", async () => {
+    const w = await fresh(1);
+    w.provider.plans.set("a", "lost");
+    await w.invoke(0, "a", "t1", 1);
+    const runId = (await child(w, 0, "a"))!;
+    await eventually("ambiguous continuation", async () => (await w.rt.service.listContinuations(alice, { runId, status: "OPEN" })).some((c) => c.type === "ambiguous-invocation"));
+    let erased = false;
+    w.beforeCommit = async (events) => {
+      if (!erased && events.some((e) => e.eventType === "rlm.operator.classified")) {
+        erased = true;
+        const resumed = (await w.store.readStream(`run-${runId}`)).find((e) => e.eventType === "run.resumed" && e.metadata?.stepId === "wait:ambiguous:a")!;
+        await w.store.erasePayload(resumed.eventId, "privacy", "alice");
+      }
+    };
+    await apply(w, { t: "operator", mode: "result" });
+    await eventually("resolution erasure", async () => erased);
+    await w.settle();
+    w.beforeCommit = undefined;
+    const events = await w.control(0);
+    expect(events.some((e) => e.eventType === "rlm.operator.classified")).toBe(false);
+    expect(events.some((e) => e.eventType === "rlm.outcome.accepted")).toBe(false);
+    expect((await w.rt.service.getRun(alice, { runId })).status).not.toBe("completed");
+  });
+
+  test("operator disposition and accepted action commit together", async () => {
+    const w = await fresh(1);
+    w.provider.plans.set("a", "lost");
+    await w.invoke(0, "a", "t1", 1);
+    await w.settle();
+    await apply(w, { t: "operator", mode: "result" });
+    await eventually("operator acceptance", async () => (await w.control(0)).some((e) => e.eventType === "rlm.outcome.accepted"));
+    const batch = w.committedBatches.find((events) => events.some((e) => e.eventType === "rlm.outcome.accepted"));
+    expect(batch?.map((e) => e.eventType)).toContain("rlm.operator.disposition");
+    expect(batch?.map((e) => e.eventType)).toContain("rlm.cancel.requested");
   });
 
   test("#26 an operator result while the provider runs commits the accepted outcome and the stop request together, and the child completes (is not cancelled)", async () => {
     const w = await fresh();
     w.provider.plans.set("a", "lost");
-    const batches: string[][] = [];
-    w.beforeCommit = async (events) => void batches.push(events.map((e) => e.eventType));
     await w.invoke(0, "a", "t1", 1);
     await w.settle();
     await apply(w, { t: "operator", mode: "result" });
     await eventually("the accepted outcome", async () => (await w.control(0)).some((e) => e.eventType === "rlm.outcome.accepted"));
     await w.settle();
-    expect(batches.some((b) => b.includes("rlm.outcome.accepted") && b.includes("rlm.cancel.requested"))).toBe(true);
+    const batch = w.committedBatches.find((b) => b.some((e) => e.eventType === "rlm.outcome.accepted"));
+    expect(batch?.map((e) => e.eventType)).toContain("rlm.cancel.requested");
     const runId = (await child(w, 0, "a"))!;
     await eventually("the child to complete", async () => (await w.rt.service.getRun(alice, { runId })).status === "completed");
     await eventually("the provider stop", async () => w.provider.calls.some((c) => c.kind === "cancel" && c.ok));
+    await eventually("durable stop settlement", async () => (await w.control(0)).some((e) => e.eventType === "rlm.cancel.settled" && e.metadata?.invocationId === "a" && e.metadata?.outcome === "cancelled"), 15000);
   });
 
   test("#27 a cancel of another tenant's child records no request; a reused idempotency key cannot cancel a second child", async () => {
@@ -1216,4 +1605,236 @@ describe("round-6 regressions", () => {
     expect((await w.control(1)).some((e) => e.eventType === "rlm.cancel.requested")).toBe(false);
     expect((await w.rt.service.getRun(alice, { runId: b })).status).not.toBe("cancelled");
   });
+  test("an old revoke-only import never unblocks an unmarked parent", async () => {
+    world = new World(); const w = world; await w.init();
+    const inner = w.store;
+    w.store = new Proxy(inner, { get(target, property) {
+      if (property === "readStream") return async (stream: string, ...rest: Parameters<DurableStore["readStream"]> extends [string, ...infer R] ? R : never) => {
+        const events = await target.readStream(stream, ...rest);
+        if (stream !== `run-${w.parents[0]}`) return events;
+        return events.map(e => { if (e.eventType !== "run.started") return e; const { rlmParentHistory: _marker, ...metadata } = e.metadata ?? {}; return { ...e, metadata }; });
+      };
+      const value = Reflect.get(target, property, target); return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await w.open(); await w.addParent();
+    await execute(w.store, w.parents[0]!, { kind: "ImportLegacy", attempts: [], revoked: [{ key: "other", reason: "legacy" }], source: "v1", ambiguous: false });
+    await w.invoke(0, "new", "t1", 1); await w.settle();
+    expect(await admittedFor(w, 0, "new")).toBe(false);
+    expect(w.provider.calls.filter(c => c.kind === "invoke")).toHaveLength(0);
+  });
+
+  test("marked parent ignores mutable legacy revocations, including prior import", async () => {
+    const w = await fresh(1); const parent = w.parents[0]!;
+    await execute(w.store, parent, { kind: "ImportLegacy", attempts: [], revoked: [{ key: "*", reason: "planted" }], source: "v1", ambiguous: false });
+    await w.rt.service.updateState(alice, { runId: parent, update: { snapshot: { rlm: { revoked: { "*": "planted" } } } }, idempotencyKey: "legacy-plant" });
+    await w.invoke(0, "new", "t1", 1); await w.settle();
+    expect(await admittedFor(w, 0, "new")).toBe(true);
+  });
+
+  for (const erased of [false, true] as const) {
+    test(`prior-format failure acceptance without terminal (erased=${erased})`, async () => {
+      world = new World();
+      const w = world;
+      await w.init();
+      const inner = w.store;
+      let stripTerminal = false;
+      w.store = new Proxy(inner, { get(target, property) {
+        if (property === "readStream") return async (stream: string, ...rest: Parameters<DurableStore["readStream"]> extends [string, ...infer R] ? R : never) => {
+          const events = await target.readStream(stream, ...rest);
+          if (!stripTerminal || !stream.startsWith("rlm-control/")) return events;
+          return events.map((ev) => {
+            if (ev.eventType !== "rlm.outcome.accepted" || !ev.metadata || !("terminal" in ev.metadata)) return ev;
+            const { terminal: _t, ...restMeta } = ev.metadata;
+            return { ...ev, metadata: restMeta };
+          });
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      } });
+      await w.open();
+      await w.addParent();
+      w.provider.plans.set("a", "refusal");
+      let crashed = false;
+      w.beforeCommit = async (events) => {
+        if (!crashed && events.some((e) => e.eventType === "run.failed")) { crashed = true; throw new Error("crash before terminal failure"); }
+      };
+      await w.invoke(0, "a", "t1", 1);
+      await eventually("refusal crash", async () => crashed);
+      const runId = (await child(w, 0, "a"))!;
+      await w.rt.close();
+      w.beforeCommit = undefined;
+      stripTerminal = true;
+      if (erased) {
+        for (const e of await eventsOf(w, runId)) {
+          if (e.metadata?.stepId === "step:rlm.outcome") await w.store.erasePayload(e.eventId, "privacy", "alice");
+        }
+        const aborted = (await inner.readStream(`rlm-control/${w.parents[0]!}`)).find((e) => e.eventType === "rlm.dispatch.aborted")!;
+        await w.store.erasePayload(aborted.eventId, "privacy", "alice");
+      }
+      await w.open();
+      await w.settle();
+      const view = await w.rt.service.getRun(alice, { runId });
+      if (!erased) {
+        await eventually("recovered failure", async () => (await w.rt.service.getRun(alice, { runId })).status === "failed", 15000);
+        expect((await w.rt.service.getRun(alice, { runId })).status).toBe("failed");
+      } else {
+        expect(["completed", "failed", "cancelled"]).not.toContain(view.status);
+      }
+      expect(w.provider.calls.filter((c) => c.kind === "invoke")).toHaveLength(1);
+    });
+  }
+
+  test("prior-format rlm.revoked after dispatch intent delivers provider cancel on restart", async () => {
+    const w = await fresh(1);
+    w.provider.plans.set("a", "hang");
+    await w.invoke(0, "a", "t1", 1);
+    const runId = (await child(w, 0, "a"))!;
+    await eventually("provider entry", async () => w.provider.calls.some((c) => c.kind === "invoke" && c.child === runId));
+    await w.rt.close();
+    // Simulate a remote provider that is still running across the worker restart (not cancelled by local abort).
+    w.provider.views.set(runId, { status: "running", invocationId: "a", evidence: ["model:running"], payment: { currency: "time", spent: 1, basis: "model" }, isolation: "process", lastEventAt: new Date().toISOString() });
+    const ctrl = await w.control(0);
+    const parentStarted = (await w.store.readStream(`run-${w.parents[0]!}`))[0]!;
+    await w.store.commit({
+      appends: [{
+        streamId: `rlm-control/${w.parents[0]!}`,
+        expectedVersion: ctrl.length,
+        events: [{
+          eventType: "rlm.revoked",
+          schemaVersion: 1,
+          occurredAt: new Date().toISOString(),
+          tenant: parentStarted.tenant,
+          correlationId: parentStarted.correlationId,
+          causationId: ctrl.at(-1)!.eventId,
+          runId: w.parents[0]!,
+          scopeId: parentStarted.scopeId,
+          metadata: { key: "*", parentRunId: w.parents[0]! },
+          payload: { reason: "legacy revoke", at: new Date().toISOString() },
+        }],
+      }],
+    });
+    await w.open();
+    await eventually("provider cancellation on restart", async () => w.provider.calls.some((c) => c.kind === "cancel" && c.child === runId && c.ok), 15000);
+    // The cancel reaches the provider before its settlement is written; wait for the durable fact.
+    await eventually("settled restart cancel", async () => (await readParent(w.store, w.parents[0]!)).attempts.get("a")?.cancel?.settled?.outcome === "cancelled", 15000);
+    const after = await readParent(w.store, w.parents[0]!);
+    expect(after.attempts.get("a")?.cancel?.settled?.outcome).toBe("cancelled");
+  });
+
+  test("rlm.invoke commits admission, child binding, run.started and execute outbox in one transaction", async () => {
+    const w = await fresh(1);
+    await w.invoke(0, "a", "t1", 1);
+    await w.settle();
+    const batch = w.committedBatches.find((events) => events.some((e) => e.eventType === "rlm.admitted"));
+    expect(batch).toBeDefined();
+    const types = batch!.map((e) => e.eventType);
+    expect(types).toContain("rlm.admitted");
+    expect(types).toContain("rlm.child.started");
+    expect(types).toContain("run.started");
+    expect(types.indexOf("rlm.admitted")).toBeLessThan(types.indexOf("rlm.child.started"));
+  });
+
+  test("failed start during rlm.invoke leaves no orphaned admission", async () => {
+    const w = await fresh(1);
+    let aborted = false;
+    w.beforeCommit = async (events) => {
+      if (!aborted && events.some((e) => e.eventType === "run.started" && e.metadata?.agent === RLM_AGENT_ID)) {
+        aborted = true;
+        throw new Error("start failed");
+      }
+    };
+    await w.invoke(0, "a", "t1", 1);
+    await w.settle();
+    expect(aborted).toBe(true);
+    expect(await admittedFor(w, 0, "a")).toBe(false);
+    expect((await w.rt.service.listRuns(alice, {})).filter((r) => r.agent === RLM_AGENT_ID)).toHaveLength(0);
+  });
+
+  test("startRlmChild refuses an admission whose payload was erased before the start and persists no child", async () => {
+    const w = await fresh(1);
+    w.failStarts = 1000;
+    const parent = w.parents[0]!;
+    const request = childInputOf(w, 0, "a", "t1");
+    await execute(w.store, parent, {
+      kind: "Admit",
+      parentCancelledNow: false,
+      facts: {
+        invocationId: "a", attempt: 1, childRunId: crypto.randomUUID(), taskKey: "t1", providerId: "model-provider",
+        requestFingerprint: (await import("../src/rlm-invocation.ts")).requestFingerprint(request),
+        principalId: "alice", principalKind: "agent", caseContextFingerprint: "cc", depth: 1,
+        admittedAt: new Date().toISOString(), budgetLimit: "unknown", request,
+      },
+    });
+    const admitted = (await w.control(0)).find((e) => e.eventType === "rlm.admitted")!;
+    // The erasure is applied before the start so the ordering is deterministic. The concurrent case (an erase
+    // that interleaves the child-start commit) is guarded by the store's `$erasures` compare-and-set, which the
+    // store suites exercise; asserting the interleaving from here races with whichever commit emits
+    // `rlm.child.started` and is not deterministic across stores.
+    await w.store.erasePayload(admitted.eventId, "privacy", "alice");
+    w.failStarts = 0;
+    await expect((w.rt as unknown as { startRlmChild: (p: string, i: string) => Promise<unknown> }).startRlmChild(parent, "a")).rejects.toThrow(/rlm-request-erased/);
+    expect((await w.rt.service.listRuns(alice, {})).filter((r) => r.agent === RLM_AGENT_ID)).toHaveLength(0);
+  });
+
+  test("inspection retains reconciled and resultRef semantics from accepted metadata when outcome step is erased", async () => {
+    const w = await fresh(1);
+    w.provider.plans.set("a", "lost");
+    await w.invoke(0, "a", "t1", 1);
+    const runId = (await child(w, 0, "a"))!;
+    await eventually("ambiguous continuation", async () => (await w.rt.service.listContinuations(alice, { runId, status: "OPEN" })).some((c) => c.type === "ambiguous-invocation"));
+    w.provider.views.set(runId, { status: "completed", invocationId: "a", evidence: ["ev"], payment: { currency: "time", spent: 1, basis: "model" }, isolation: "process", lastEventAt: "t", resultRef: "art:1" });
+    await apply(w, { t: "operator", mode: "result" });
+    await eventually("reconciled child completion", async () => (await w.rt.service.getRun(alice, { runId })).status === "completed");
+    const outcomeEv = (await eventsOf(w, runId)).find((e) => e.metadata?.stepId === "step:rlm.outcome")!;
+    await w.store.erasePayload(outcomeEv.eventId, "privacy", "alice");
+    const view = await w.rt.service.invoke(alice, { capability: RLM_CAPABILITIES.inspect, input: { parentRunId: w.parents[0]!, invocationId: "a" } });
+    expect(view).toMatchObject({ status: "completed", resultRef: "art:1", reconciled: true });
+  });
+
+  test("erased child input after dispatch intent still recovers terminal provider outcome without re-invoking", async () => {
+    const w = await fresh(1);
+    w.provider.plans.set("a", "lost");
+    await w.invoke(0, "a", "t1", 1);
+    const runId = (await child(w, 0, "a"))!;
+    await eventually("ambiguous continuation", async () => (await w.rt.service.listContinuations(alice, { runId, status: "OPEN" })).some((c) => c.type === "ambiguous-invocation"));
+    await w.rt.close();
+    const started = (await eventsOf(w, runId))[0]!;
+    await w.store.erasePayload(started.eventId, "privacy", "alice");
+    w.provider.views.set(runId, { status: "completed", invocationId: "a", evidence: ["recovered"], payment: { currency: "time", spent: 1, basis: "model" }, isolation: "process", lastEventAt: "t" });
+    await w.open();
+    await apply(w, { t: "operator", mode: "result" });
+    await eventually("recovered child completion", async () => (await w.rt.service.getRun(alice, { runId })).status === "completed", 15000);
+    expect(w.provider.calls.filter((c) => c.kind === "invoke")).toHaveLength(1);
+  });
+
+  test("arbitrary bounded provider refusal code does not survive erasure in terminal metadata", async () => {
+    const w = await fresh(1);
+    const customProvider: RlmProvider = {
+      id: "custom-refusal-provider",
+      probe: async () => FACTS,
+      invoke: async () => { throw new RlmProviderRefusal("provider secret", "tenant-secret-42"); },
+      inspect: async () => ({ status: "unknown", evidence: [], payment: { currency: "time", spent: "unknown", basis: "unmeasured" }, isolation: "process", lastEventAt: "t" }),
+      cancel: async () => {},
+    };
+    w.registry.register({ provider: customProvider, label: "custom", ...({ availability: { status: "available" } } as object) });
+    const args: RlmInvokeInput = {
+      invocationId: "refuse-m9",
+      providerId: "custom-refusal-provider",
+      parent: { runId: w.parents[0]!, assignmentId: null, attempt: 0, depth: 0, maxDepth: 2, authorityTools: ["read"] },
+      task: { purpose: "t-m9", acceptance: ["done"], contextRefs: ["ctx/m9"], contextDigest: DIGEST },
+      authority: { tools: ["read"], mode: "read-only" },
+      budget: { currency: "time", limit: "unknown" },
+      attempt: 1,
+    } as unknown as RlmInvokeInput;
+    await w.rt.service.resolveContinuation(alice, { continuationId: `${w.parents[0]!}.wait.cmd-0`, action: "resume", input: { args: args as unknown as Json }, idempotencyKey: "cmd-m9" });
+    await eventually("refused child", async () => {
+      const r = (await child(w, 0, "refuse-m9"));
+      return !!r && (await w.rt.service.getRun(alice, { runId: r })).status === "failed";
+    }, 15000);
+    const runId = (await child(w, 0, "refuse-m9"))!;
+    const accepted = (await w.control(0)).find((e) => e.eventType === "rlm.outcome.accepted")!;
+    expect(JSON.stringify(accepted.metadata)).not.toContain("tenant-secret-42");
+    expect((await w.rt.service.getRun(alice, { runId })).error).toBe("provider refused the invocation (refused)");
+  });
+
 });

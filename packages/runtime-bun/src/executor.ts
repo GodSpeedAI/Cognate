@@ -572,6 +572,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
         guard();
         outcome = { ok: true, value: toJson(await agent.run(field(started.payload, "input"), context)) };
       } catch (error) {
+        if (error instanceof Halt) throw error;
         outcome = { ok: false, error };
       }
     }
