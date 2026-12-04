@@ -346,9 +346,10 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
     ).run(commitReq.name, commitReq.version, commitReq.toPosition);
   });
 
-  const erasePayloadTxn = db.transaction((eventId: string, reason: string, actorId: string): StoredEvent => {
+  const erasePayloadTxn = db.transaction((eventId: string, reason: string, actorId: string): StoredEvent | undefined => {
     const original = db.query(`${EVENT_SELECT} WHERE e.event_id = ?`).get(eventId) as Row;
     if (!original) throw new NotFoundError(`event ${eventId} not found`);
+    if (original.erasure_reason != null) return undefined;
     const erasedAt = new Date().toISOString();
     db.query("DELETE FROM payloads WHERE event_id = ?").run(eventId);
     db.query("UPDATE events SET erasure_reason = ?, erasure_at = ? WHERE event_id = ?").run(reason, erasedAt, eventId);
@@ -592,7 +593,7 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
       // Flush and truncate the WAL so the secure-delete-zeroed pages (and the tombstone) are the
       // only trace left on disk; the erased plaintext must not linger in either file (spec §32).
       db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-      for (const listener of listeners) listener([tombstone]);
+      if (tombstone) for (const listener of listeners) listener([tombstone]);
     },
 
     async close(): Promise<void> {

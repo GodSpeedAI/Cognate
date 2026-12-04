@@ -85,8 +85,9 @@ jobs:
       - name: PostgreSQL-backed suites
         run: |
           bun test packages/store-postgres
-          bun test packages/runtime-bun/test/concurrency.test.ts packages/runtime-bun/test/async-admission.test.ts packages/runtime-bun/test/shutdown-recovery.test.ts
+          bun test packages/runtime-bun/test/concurrency.test.ts packages/runtime-bun/test/async-admission.test.ts packages/runtime-bun/test/shutdown-recovery.test.ts packages/runtime-bun/test/rlm-recovery.test.ts packages/runtime-bun/test/rlm.test.ts packages/runtime-api/test/rlm.test.ts packages/runtime-bun/test/rlm-model.test.ts
           bun test packages/runtime-bun/test/service-postgres.test.ts
+          RLM_MODEL_STORE=postgres RLM_MODEL_RUNS=50 bun test packages/runtime-bun/test/rlm-model.test.ts
           bun test tests/integration/postgres-multiprocess.test.ts
           bun test tests/integration/projection-convergence.test.ts
           bun test tests/integration/erasure.test.ts

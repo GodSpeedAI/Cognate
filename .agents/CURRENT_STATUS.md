@@ -1,39 +1,46 @@
-# Current status
+# Cognate Current Status
 
-**Status revision:** 88
+**Status revision:** 97
 
-**Stage:** Owner-approved GodSpeed vocabulary consolidation
+**Stage:** PR #94 nested RLM marker correction
 
-**Summary:** Reconciled the owning glossary against the review patch and authoritative sources. The owner approved the conceptual distinctions. Runtime, frozen specifications, and identifiers retain their existing contracts. Merged with main after revision 87; earlier snapshot facts are carried forward.
+**Summary:** Runtime-created RLM children carry the modern parent-history marker, allowing an admitted child to create a nested attempt while unmarked histories remain conservative.
 
 ## Verified
 
-- Cross-checked glossary targets, source links and the eleven semantic scenarios.
-- Merged origin/main into the vocabulary branch; only the status files conflicted, and main's history is kept.
-- assignment-lifecycle 48/48 (4 failed against cbb3857 sources), assignment 25, assignment-streaming 2, assignment-multiruntime-postgres 3, service-postgres alone 28/28, runtime-api assignment 74, protocol-connect assignment-wire 2, realitytrace interaction-event 14 and assignment-at17 4; typecheck clean; check 81/81; the one-command runtime-bun suite was not run on this head (left to a quiet window)
-- New packages/runtime-bun/test/assignment-lifecycle.test.ts (14 tests, 1 test.failing known gap) and assignment-multiruntime-postgres.test.ts: against b4f2195 sources 8 of 12 lifecycle tests and the multi-runtime test failed; after the change all pass
-- bun run typecheck clean; bun run check substrate 81/81
-- Each run alone: runtime-bun assignment 25, assignment-streaming 2, assignment-lifecycle 14, service 53, rlm 15, observation 11, cognition 2; with isolated PostgreSQL (pg0 port 5438): shutdown-recovery 2, run-ownership 3, concurrency 11, service-postgres 28, assignment-multiruntime-postgres 1; runtime-api assignment 74; protocol-connect assignment-wire 2; realitytrace interaction-event 14, assignment-at17 4
+- The input-state mutation and repeated SQLite erasure regressions reproduced before the fixes.
+- The focused SQLite, crash and purity run passed 41 tests. All 24 named model regressions and both updated purity tests passed.
+- The replay regression retains the restart invariant check and compares the complete child output with the accepted outcome while checking zero fresh-facade invokes.
+- Full local typecheck passed with the locked dependencies available. The typed fold-purity and accepted-outcome replay regressions each passed on the follow-up.
+- Concurrent erasure recovery reproduced a stale completion conflict before the fix.
+- PostgreSQL concurrent completion and first-erasure races passed in the hosted-included rlm-recovery suite (2 tests); bun run typecheck passed.
+- The refusal replay, clock-dependent admission, unchecked legacy release and erased unmarked-parent regressions failed before their corrections.
+- Focused RLM and purity tests passed 102/102; named model regressions passed 31/31; seed 20261128 model smoke passed 5/5; bun run typecheck passed.
+- A nested attempt from an admitted RLM child failed on 6b228db with the unmarked-history refusal and passed after the marker correction.
+- On 6b228db, the one-process runtime suite reported 455 pass, 17 live-service skips and 0 fail; SQLite model passed 2000/2000 and PostgreSQL model passed 50/50 (seed 20261128). Those results precede this correction.
 
 ## Limits
 
-- The observation ordering coordinate of a progress event reads the lifecycle length at its guard; a control committing between that read and the commit can tie with it (not decreasing across controls read consistently)
-- Not run against Cognate Workbench's browser journey; the fix reaches it only after a release and dependency bump
-- Full bun test packages/runtime-bun not run as one command; files were run individually
-- DEBT-034: resume re-runs the agent body, so effects outside a completed step repeat (known gap, exact double-effect test)
-- Mixed-version fleets are unsupported for assignment runs (drain, then upgrade); no version fence
+- This correction still needs exact-head typecheck, full runtime, 2000-run SQLite model, 50-run PostgreSQL model, hosted, substrate and live gates. Local typecheck was interrupted because available memory fell below the 2.5 GB preflight threshold.
+- DEBT-034 and DEBT-037 still apply. Mixed-version RLM fleets remain unsupported.
+- The effect runner can repeat provider cancellation. The provider must record a cancellation even if its run has not started.
+- Workbench consumes this work after Cognate releases and Workbench updates its dependency pins.
+- Pre-marker parents remain conservatively blocked from new RLM admissions: an operator must verify and recover ambiguous history outside this runtime before migration; no automatic clearance is provided.
 
 ## Next
 
-Re-review PR 93, merge, release Cognate, bump the dependency in Workbench and drop the refusal retry in its handoff tests; then DEBT-034.
+Review this exact commit and run its typecheck, full runtime, 2000-case SQLite model, 50-case PostgreSQL model and remaining hosted and live gates.
 
 ## Evidence
 
-- GLOSSARY.md
-- packages/runtime-bun/src/assignment.ts (readLifecycle, foldAssignment, append, finalizeStoppedRun)
-- packages/runtime-bun/src/executor.ts (durableGuard, terminal commit loop)
-- packages/runtime-bun/src/service.ts (cancelRun)
-- packages/runtime-bun/src/fold.ts (assignmentControlStream)
-- packages/runtime-bun/test/assignment-lifecycle.test.ts
-- packages/runtime-bun/test/assignment-multiruntime-postgres.test.ts
-- .agents/DEBT.md DEBT-033, DEBT-034
+- `packages/runtime-bun/src/rlm-invocation.ts`
+- `packages/runtime-bun/test/rlm-invocation-purity.test.ts`
+- `packages/runtime-bun/test/rlm-model.test.ts`
+- `packages/store-sqlite/src/index.ts`
+- `packages/store-sqlite/test/erasure-file.test.ts`
+- `packages/runtime-bun/src/runtime.ts`
+- `packages/runtime-bun/test/rlm-recovery.test.ts`
+- `packages/runtime-bun/src/service.ts`
+- `packages/runtime-bun/src/EGM.md`
+
+Spec: `.agents/specs/software-design-spec-cognate.-frameworkmd`. Ledger: `requirements/ledger.yaml`.
