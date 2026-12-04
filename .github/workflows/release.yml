@@ -158,9 +158,17 @@ jobs:
             git push origin "refs/tags/v$version"
             echo "Created unified tag v$version"
           fi
-          release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/cognate-v$version" --jq .id)
-          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/$release_id" -f tag_name="v$version"
-          gh release edit "v$version" --title "v$version"
+          if release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/cognate-v$version" --jq .id 2>/dev/null); then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/$release_id" -f tag_name="v$version"
+            gh release edit "v$version" --title "v$version"
+          elif gh api "repos/${GITHUB_REPOSITORY}/releases/tags/v$version" >/dev/null 2>&1; then
+            # Recovery: the public release for this version was already moved onto v$version. Nothing
+            # to rename; the publish and verify jobs still run for any package not yet on the registry.
+            echo "recovery: the public release is already on v$version; nothing to move"
+          else
+            echo "no GitHub release for v$version or cognate-v$version; refusing to invent one" >&2
+            exit 1
+          fi
 
   publish:
     name: publish ${{ matrix.path }}
