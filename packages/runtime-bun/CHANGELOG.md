@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.12.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.11.0...cognate-runtime-bun-v0.12.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **runtime:** createRlmAgent requires getService for any dispatch (without it the agent fails closed with rlm-authority-exceeds-parent), and an ordinary throw from provider.invoke no longer fails the child: it is a lost response that is inspected or parked. Throw RlmProviderRefusal to declare that nothing ran.
+* **runtime:** a mixed-version fleet is unsupported for assignment runs. An older node never reads the run-assignment-<id> lifecycle stream and can complete a run whose interrupt a newer node accepted. Drain assignment runs, then upgrade every node.
+
+### Features
+
+* **convergence:** 0.11.0 identity and sdk exports (T1a, T1b) ([#98](https://github.com/GodSpeedAI/Cognate/issues/98)) ([42568d7](https://github.com/GodSpeedAI/Cognate/commit/42568d76fdc9da63d5f1abca3f1c061b010b00c7))
+
+
+### Bug Fixes
+
+* **runtime:** assignment controls go on a control stream, not the run stream (DEBT-033) ([#93](https://github.com/GodSpeedAI/Cognate/issues/93)) ([4d9b80c](https://github.com/GodSpeedAI/Cognate/commit/4d9b80c9cd3ad96b6c40fb8de3bd84737cae594e))
+* **runtime:** back off between assignment append retries (DEBT-033) ([#91](https://github.com/GodSpeedAI/Cognate/issues/91)) ([e33978a](https://github.com/GodSpeedAI/Cognate/commit/e33978a90c6f1643c773a35b6e3020c12dcf2a93))
+* **runtime:** rlm dispatch intent and no second provider invoke on re-entry ([#113](https://github.com/GodSpeedAI/Cognate/issues/113)) ([#94](https://github.com/GodSpeedAI/Cognate/issues/94)) ([af9c85f](https://github.com/GodSpeedAI/Cognate/commit/af9c85fec6f842cae233b41ff5d3db015ead2f7f))
+
 ## [0.11.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.10.0...cognate-runtime-bun-v0.11.0) (2026-11-20)
 
 
