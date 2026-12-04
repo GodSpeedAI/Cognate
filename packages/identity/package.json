@@ -1,6 +1,6 @@
 {
   "name": "@godspeed/identity",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Shared operator identity contract: pairing, WebAuthn passkey verification, durable operator identity, sessions, devices and execution posture.",
   "type": "module",
   "license": "Apache-2.0",
