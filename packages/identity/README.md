@@ -1,4 +1,4 @@
-# @godspeed/identity
+# @godspeedai/cognate-identity
 
 One definition of the operator for Horizon and Workbench. Portable TypeScript on `node:crypto`, no third-party dependencies.
 
