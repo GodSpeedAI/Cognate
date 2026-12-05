@@ -1,5 +1,5 @@
 {
-  "name": "@godspeed/identity",
+  "name": "@godspeedai/cognate-identity",
   "version": "0.11.0",
   "description": "Shared operator identity contract: pairing, WebAuthn passkey verification, durable operator identity, sessions, devices and execution posture.",
   "type": "module",

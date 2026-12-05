@@ -1,4 +1,4 @@
-# @godspeed/identity
+# @godspeedai/cognate-identity
 
 One definition of the operator for Horizon and Workbench. Portable TypeScript on `node:crypto`, no third-party dependencies.
 
@@ -8,3 +8,7 @@ One definition of the operator for Horizon and Workbench. Portable TypeScript on
 - Execution posture: `contained` (default) or `uncontained-local`; anything else throws.
 
 Not included: the HTTP/mobile surface, QR and cookie handling, and the registry wrapper that enforces posture (it depends on the execution package and stays in the application).
+
+## License
+
+Apache-2.0

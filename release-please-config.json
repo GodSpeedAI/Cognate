@@ -32,7 +32,7 @@
         "cognate-execution-ssh",
         "cognate-execution-wsl",
         "cognate-hook-interoperability",
-        "godspeed-identity",
+        "cognate-identity",
         "cognate-kernel-api",
         "cognate-kernel-cordis",
         "cognate-mcp",
@@ -121,8 +121,7 @@
       "skip-github-release": true
     },
     "packages/identity": {
-      "skip-github-release": true,
-      "component": "godspeed-identity"
+      "skip-github-release": true
     },
     "packages/kernel-api": {
       "skip-github-release": true
