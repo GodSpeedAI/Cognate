@@ -6,6 +6,7 @@ import type { AgentDefinition, AssignmentService, Caller, RuntimeService, RunVie
 import type { GovernanceOptions } from "./governed-operation.ts";
 import { startRuntime } from "./runtime.ts";
 
+export { canonicalJson, hashCanonical, pinLedgerTrust, verifyAuthorityDecision, type DecisionVerification, type LedgerTrust, type PinResult } from "./authority-decision-proof.ts";
 export { LIST_RESPONSE_LIMIT, SeaForgeAuthority, buildAuthorityRequest, buildSettleReceiptRelayRequest, buildTransitionRequest, interpretDecision, interpretSettlement, parseApprovalStanding, type ApprovalListResult, type ApprovalResolution, type ApprovalStanding, type AuthorityFailure, type CarriedWork, type ClosureResult, type ReceiptResult, type EvidenceReceipt, type RecordedTransition, type SeaForgeActor, type SeaForgeAuthorityOptions, type SeaForgeDelegation, type SettlementReceipt, type WorldTransitionRequest } from "./sea-forge-authority.ts";
 export { ENV_ACTOR, ENV_MODE, ENV_SOCKET, ENV_WORLD, governanceFromEnv } from "./governance-env.ts";
 export { createRlmAgent, createRlmComponent, createRlmRegistry, revokeRlmGrant, RlmRefusedError } from "./rlm.ts";

@@ -6,6 +6,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
+import { pinLedgerTrust, verifyAuthorityDecision } from "./authority-decision-proof.ts";
 import type { ApprovalReference, ApprovalState, AuthorityClaims, AuthorityReference, GovernanceAuthority, GovernanceConstraint, GovernanceDecision, GovernedOperation } from "./governed-operation.ts";
 
 export interface SeaForgeAuthorityOptions {
@@ -27,6 +28,13 @@ export interface SeaForgeAuthorityOptions {
    * The relay must run as a uid different from `serverUid`.
    */
   readonly receiptRelay?: { readonly binaryPath: string; readonly serverUid: number };
+  /**
+   * Verify every granting decision against the gateway's signed ledger proof (SEA-Forge#190). `publishedPath` is the
+   * gateway's `ledger-trust.json`; `pinPath` is Cognate's own copy, written on first use (0600) and trusted after.
+   * An allow whose proof is missing, unavailable or invalid becomes `unknown`. Without this option decisions are
+   * accepted as before and `decisionVerified` is `false`.
+   */
+  readonly ledgerTrust?: { readonly publishedPath: string; readonly pinPath: string };
 }
 
 /** The identity claim SEA-Forge verifies against the socket peer (and the shape of `on_behalf_of`). */
@@ -252,6 +260,13 @@ export interface RecordedTransition {
   readonly kind: string;
   readonly compatibility: string;
   readonly semanticClosureEqual: boolean;
+}
+
+/** The requesting principal as the request envelope names it. */
+function subjectOf(envelope: Obj): string {
+  const authority = envelope.authority;
+  const first = Array.isArray(authority) && isObj(authority[0]) ? authority[0].subject_actor_ref : undefined;
+  return typeof first === "string" ? first : "";
 }
 
 const unknown = (reason: string): GovernanceDecision => ({ disposition: "unknown", reason });
@@ -633,7 +648,18 @@ export class SeaForgeAuthority implements GovernanceAuthority {
     } catch (error) {
       return unknown(`sea-forge unreachable: ${error instanceof Error ? error.message : String(error)}`);
     }
-    return interpretDecision(response, sent, worldRef, approval);
+    return this.verified(interpretDecision(response, sent, worldRef, approval), response, sent);
+  }
+
+  /** With `ledgerTrust` set, a granting decision stands only if its committed proof verifies; see `SeaForgeAuthorityOptions`. */
+  private verified(decision: GovernanceDecision, response: unknown, sent: { envelope: Obj; operationId: string }): GovernanceDecision {
+    if (!this.options.ledgerTrust) return { ...decision, decisionVerified: false };
+    if (decision.disposition === "deny" || decision.disposition === "escalate" || decision.disposition === "unknown") return { ...decision, decisionVerified: false };
+    const pin = pinLedgerTrust(this.options.ledgerTrust.publishedPath, this.options.ledgerTrust.pinPath);
+    if (pin.ok !== true) return unknown(`decision proof not verified: ${pin.reason}`);
+    const result = verifyAuthorityDecision(response, sent, pin.trust, subjectOf(sent.envelope));
+    if (!result.ok) return unknown(`decision proof not verified: ${result.reason}`);
+    return { ...decision, decisionVerified: true };
   }
 
   /**
@@ -649,7 +675,7 @@ export class SeaForgeAuthority implements GovernanceAuthority {
     } catch (error) {
       return unknown(`sea-forge unreachable: ${error instanceof Error ? error.message : String(error)}`);
     }
-    return interpretDecision(response, sent, request.sourceWorldRef, approval);
+    return this.verified(interpretDecision(response, sent, request.sourceWorldRef, approval), response, sent);
   }
 
   /** Every move SEA-Forge allowed, oldest first. Malformed rows are dropped, never guessed at; failure is an empty list. */

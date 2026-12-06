@@ -107,6 +107,8 @@ export interface GovernanceDecision {
   readonly escalation?: GovernanceEscalation;
   /** Which decision this was, when the authority identifies it. */
   readonly authority?: AuthorityReference;
+  /** True only when the authority's signed ledger proof for this decision was verified against a pinned key. */
+  readonly decisionVerified?: boolean;
 }
 
 /** What SEA-Forge implements (Stage 6 supplies the CEP-backed implementation). */
