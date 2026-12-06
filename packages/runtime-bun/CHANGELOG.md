@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.12.0...cognate-runtime-bun-v0.13.0) (2026-12-06)
+
+
+### Features
+
+* **runtime-bun:** verify the SEA-Forge authority decision proof (SEA-Forge[#190](https://github.com/GodSpeedAI/Cognate/issues/190)) ([#102](https://github.com/GodSpeedAI/Cognate/issues/102)) ([db85ed6](https://github.com/GodSpeedAI/Cognate/commit/db85ed668ddaea08d72a9107dc5ff93b1afd9ca4))
+
 ## [0.12.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.11.0...cognate-runtime-bun-v0.12.0) (2026-12-06)
 
 
