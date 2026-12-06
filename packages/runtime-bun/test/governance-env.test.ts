@@ -61,3 +61,48 @@ describe("governanceFromEnv", () => {
     for (const env of bad) expect(() => governanceFromEnv(env), JSON.stringify(env)).toThrow();
   });
 });
+
+describe("governanceFromEnv: verified receipt relay", () => {
+  const base = { COGNATE_GOVERNANCE: "sea-forge", COGNATE_SEA_FORGE_SOCKET: "/tmp/x.sock", COGNATE_WORLD_REF: WORLD };
+  const relay = { COGNATE_SEA_FORGE_RECEIPT_RELAY: "/usr/bin/true" }; // any trusted, existing executable; the relay chain is checked at construction
+
+  test("(b) exactly one of the two settings is a configuration error", () => {
+    expect(() => governanceFromEnv({ ...base, ...relay })).toThrow(/COGNATE_SEA_FORGE_SERVER_UID/);
+    expect(() => governanceFromEnv({ ...base, COGNATE_SEA_FORGE_SERVER_UID: "997" })).toThrow(/COGNATE_SEA_FORGE_RECEIPT_RELAY/);
+  });
+
+  test("both set configure the relay with a decimal uid", () => {
+    expect(governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: "997" }).authority).toBeInstanceOf(SeaForgeAuthority);
+  });
+
+  test("F4: an account name is not resolved (no `id` lookup through PATH); only a decimal uid is accepted", () => {
+    for (const name of ["root", "godspeed-sea-forge", "no-such-account-zz9"]) expect(() => governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: name }), name).toThrow(/decimal uid/);
+  });
+
+  test("F9: pairing is by presence; an empty or whitespace value is a startup error", () => {
+    for (const blank of ["", "   "]) {
+      expect(() => governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: blank }), `uid '${blank}'`).toThrow();
+      expect(() => governanceFromEnv({ ...base, COGNATE_SEA_FORGE_RECEIPT_RELAY: blank, COGNATE_SEA_FORGE_SERVER_UID: "997" }), `relay '${blank}'`).toThrow();
+      expect(() => governanceFromEnv({ ...base, COGNATE_SEA_FORGE_RECEIPT_RELAY: blank, COGNATE_SEA_FORGE_SERVER_UID: blank }), `both '${blank}'`).toThrow();
+    }
+  });
+
+  test("a relative path, a bad uid, or an unresolvable account fails at startup", () => {
+    expect(() => governanceFromEnv({ ...base, COGNATE_SEA_FORGE_RECEIPT_RELAY: "sea-forge", COGNATE_SEA_FORGE_SERVER_UID: "997" })).toThrow(/absolute/);
+    expect(() => governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: "-1" })).toThrow();
+    expect(() => governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: "1; id" })).toThrow();
+  });
+
+  test("R8: the pairing check applies in every governance mode", () => {
+    for (const mode of [{}, { COGNATE_GOVERNANCE: "off" }, { COGNATE_GOVERNANCE: "" }]) {
+      expect(() => governanceFromEnv({ ...mode, COGNATE_SEA_FORGE_RECEIPT_RELAY: "" }), JSON.stringify(mode)).toThrow();
+      expect(() => governanceFromEnv({ ...mode, COGNATE_SEA_FORGE_SERVER_UID: "  " }), JSON.stringify(mode)).toThrow();
+      expect(() => governanceFromEnv({ ...mode, COGNATE_SEA_FORGE_RECEIPT_RELAY: "", COGNATE_SEA_FORGE_SERVER_UID: "" }), JSON.stringify(mode)).toThrow();
+      expect(() => governanceFromEnv({ ...mode, COGNATE_SEA_FORGE_RECEIPT_RELAY: "/x" }), JSON.stringify(mode)).toThrow();
+    }
+  });
+
+  test("relay settings without governance are a misconfiguration", () => {
+    expect(() => governanceFromEnv({ ...relay, COGNATE_SEA_FORGE_SERVER_UID: "997" })).toThrow();
+  });
+});

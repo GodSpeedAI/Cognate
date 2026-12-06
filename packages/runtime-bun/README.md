@@ -122,6 +122,27 @@ kept current automatically), `cognition` (index completed runs and recall them v
 `outboxFor` (extra outbox intents committed atomically with each run event), `governance`, and
 `tickMs` (background loop interval, default 10 ms).
 
+## Verified settlement receipts (SEA-Forge)
+
+Bun cannot read the peer credentials of a Unix socket it connects to, so `SeaForgeAuthority` cannot tell a real SEA-Forge server from any process that owns the socket path. Settlement receipts are therefore accepted only through the native `sea-forge receipt-relay`, which checks the server's uid (SO_PEERCRED) before it sends anything. Two environment variables enable it; they are parsed by `governanceFromEnv` and must be set together:
+
+| Variable | Meaning |
+| --- | --- |
+| `COGNATE_SEA_FORGE_RECEIPT_RELAY` | Absolute path of the `sea-forge` binary. |
+| `COGNATE_SEA_FORGE_SERVER_UID` | Decimal uid of the SEA-Forge server. Account names are not accepted (no lookup through `PATH`); resolve the uid at provisioning time, e.g. `id -u godspeed-sea-forge`. |
+
+```sh
+COGNATE_GOVERNANCE=sea-forge
+COGNATE_WORLD_REF=world:<name>@sha256:<64 hex>
+COGNATE_SEA_FORGE_SOCKET=/run/godspeed-sea-forge/sea-forge.sock
+COGNATE_SEA_FORGE_RECEIPT_RELAY=/usr/local/bin/sea-forge
+COGNATE_SEA_FORGE_SERVER_UID=997   # id -u godspeed-sea-forge
+```
+
+Neither set: `settleReceipt` refuses with `receipt_peer_unverified`, as before. Only one set, or either set but empty: startup configuration error, never a silent fallback. The relay must run as a uid different from the server's (it refuses otherwise), so Cognate must not run as `godspeed-sea-forge`. A nonzero exit, timeout, oversized or malformed output, or a projection for another operation, world or status is a refusal (`receipt_relay_failed`, `response_too_large`, `malformed_response`, `invalid_receipt`). A failure after the relay connected is ambiguous: the settlement may be committed, so do not retry it automatically. Before spawning, the relay path is resolved with `realpath` and must be a regular file, owned by root or the current user and not group or other writable, and every directory above it up to `/` must meet the same rule (like ssh StrictModes); otherwise constructing `SeaForgeAuthority` (and so `governanceFromEnv`) throws a `RelayUntrustedError`. There is no sticky-directory exception. Only a result with `peerVerified: true` (from `settleReceipt`) is an authentic SEA-Forge receipt; `settle()` over the direct socket returns `peerVerified: false` and is a governed attempt. The relay is a single-request child process; the server binds the actor from the relay's peer uid; the projection is bound to the operation and world (the relay does not yet echo `request_id`; that needs a later SEA-side change). Only the receipt exchange uses the relay; every other verb keeps the direct socket exchange. The relay is Linux only.
+
+**Threat model.** The path chain to the relay binary and the relay itself are trusted; other OS users are not, which is why the whole chain must be closed to them. Code and configuration inside the Cognate process are trusted by definition. The server's peer uid is verified by the relay (SO_PEERCRED), not by Bun. The chain is checked once at startup, and the resolved path is stored and spawned for every request; after that it can only be changed by root or the Cognate user, who are trusted. The receipt envelope id is matched exactly against the server's format.
+
 ## Limitations
 
 - **One runtime execution owner per store.** PostgreSQL supports multiple durable-store writers;
