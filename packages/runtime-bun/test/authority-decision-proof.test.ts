@@ -23,6 +23,12 @@ describe("verifyAuthorityDecision (golden vector)", () => {
     expect(canonicalJson({ b: 2, a: `Ä`, z: { m: "x" } })).toBe('{"a":"Ä","b":2,"z":{"m":"x"}}');
     expect(canonicalJson({ "￿": 1, "\u{10000}": 2 })).toBe('{"￿":1,"\u{10000}":2}'); // UTF-8 order; UTF-16 (RFC 8785) would put U+10000 first
   });
+  test("canonicalization accepts plain decimals and refuses exponent or unsafe numbers", () => {
+    expect(canonicalJson({ threshold_position: 0.5, small: 0.000001 })).toBe('{"small":0.000001,"threshold_position":0.5}');
+    expect(() => canonicalJson({ big: 1e21 })).toThrow();
+    expect(() => canonicalJson({ tiny: 1e-7 })).toThrow();
+    expect(() => canonicalJson({ unsafe: 2 ** 53 })).toThrow();
+  });
   test("wrong key", () => {
     const b = golden();
     const wrong = { ...b.trust, public_key: "11".repeat(32) };
@@ -71,6 +77,11 @@ describe("verifyAuthorityDecision (golden vector)", () => {
     expect(missing).toEqual({ ok: false, reason: "response carries no proof" });
     const unavailable = verifyAuthorityDecision({ ok: true, envelope: b.envelope, proof_unavailable: "no signing key" }, sent, b.trust, PRINCIPAL);
     expect(unavailable).toEqual({ ok: false, reason: "proof unavailable: no signing key" });
+  });
+  test("inclusion position differs from the committed entry", () => {
+    const b = golden();
+    b.proof.inclusion.leaf_index = 3; // selects the same sibling branch as 1
+    expect(refusal(b)).toBe("inclusion position is not the committed entry's");
   });
   test("non-allow", () => {
     const b = golden();
@@ -186,11 +197,19 @@ describe("SeaForgeAuthority decision proof wiring", () => {
     const socketPath = join(dir, "server.sock");
     const world = `world:demo@sha256:${"a".repeat(64)}`;
     let trust: Obj = {};
+    const pending = new Map<unknown, string>();
     const server = Bun.listen({
       unix: socketPath,
       socket: {
         data(socket, data) {
-          const request = JSON.parse(Buffer.from(data).toString("utf8"));
+          // A request may arrive in several chunks: parse only once its terminating newline is in.
+          const buffered = (pending.get(socket) ?? "") + Buffer.from(data).toString("utf8");
+          if (!buffered.includes("\n")) {
+            pending.set(socket, buffered);
+            return;
+          }
+          pending.delete(socket);
+          const request = JSON.parse(buffered.slice(0, buffered.indexOf("\n")));
           const sent = { envelope: request.envelope, operationId: request.request_id };
           const made = proofFor(sent, world, mode === "tampered");
           trust = made.trust;

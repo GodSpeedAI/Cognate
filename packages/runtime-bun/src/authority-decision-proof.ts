@@ -5,7 +5,7 @@
 // Formulas are ported from SEA-Forge `sea-forge-core::canonical` and `sea-forge-ledger::types`
 // (see test/fixtures/README.md); the golden vector pins them across languages.
 import { createHash, createPublicKey, verify } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 type Obj = Record<string, unknown>;
@@ -38,7 +38,9 @@ export function canonicalJson(value: unknown): string {
       const keys = Object.keys(v).sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
       return new Map(keys.map((k) => [k, norm(v[k])] as const));
     }
-    if (typeof v === "number" && !(Number.isSafeInteger(v))) return refuse("canonicalization supports only safe integers as numbers");
+    // serde_json (ryu) and JS print the same shortest round-trip digits in plain decimal form; they differ only in
+    // exponent notation (`1e21` vs `1e+21`) and past 2^53, so those are refused rather than guessed.
+    if (typeof v === "number" && !(Number.isSafeInteger(v) || (Number.isFinite(v) && !Number.isInteger(v) && !/e/i.test(String(v))))) return refuse("canonicalization supports only safe integers and plain decimals as numbers");
     if (v === undefined || typeof v === "function" || typeof v === "bigint") return refuse("value is not JSON");
     return v;
   };
@@ -133,6 +135,8 @@ function check(response: unknown, sent: { envelope: Obj; operationId: string }, 
   if (raw.length !== 64 || !verify(null, Buffer.from(bytes, "utf8"), publicKeyOf(trust.public_key), raw)) refuse("checkpoint signature invalid");
 
   if (sha256Domain("sea-forge/mmr-root/v1", canonicalJson(mmr)) !== checkpoint.mmr_root) refuse("mmr state does not hash to the checkpoint root");
+  const leaf = inclusion.leaf_index;
+  if (leaf !== entry.mmr_leaf_index || typeof mmr.leaf_count !== "number" || typeof leaf !== "number" || leaf >= mmr.leaf_count) refuse("inclusion position is not the committed entry's");
   const peaks = mmr.peaks;
   if (!Array.isArray(peaks) || !peaks.some((p) => typeof p === "string" && inclusionHolds(text(claimedEntryHash, "entry_hash"), p, inclusion))) refuse("inclusion proof invalid");
 }
@@ -171,13 +175,19 @@ export function pinLedgerTrust(publishedPath: string, pinPath: string): PinResul
     }
     const published = readTrust(publishedPath, "published ledger trust");
     mkdirSync(dirname(pinPath), { recursive: true, mode: 0o700 });
+    // Write a private temp file in full, then hard-link it into place: the pin appears only complete, and link()
+    // never overwrites a pin another process created first.
+    const tmp = `${pinPath}.${process.pid}.${Date.now()}.tmp`;
     try {
-      writeFileSync(pinPath, `${JSON.stringify(published, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-      chmodSync(pinPath, 0o600);
+      writeFileSync(tmp, `${JSON.stringify(published, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+      chmodSync(tmp, 0o600);
+      linkSync(tmp, pinPath);
     } catch (error) {
       // Lost a race with another first use: the pin that won is the one to compare against.
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       return pinLedgerTrust(publishedPath, pinPath);
+    } finally {
+      rmSync(tmp, { force: true });
     }
     return { ok: true, trust: published, pinned: "created" };
   } catch (error) {
