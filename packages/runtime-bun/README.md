@@ -133,6 +133,7 @@ Bun cannot read the peer credentials of a Unix socket it connects to, so `SeaFor
 
 ```sh
 COGNATE_GOVERNANCE=sea-forge
+COGNATE_WORLD_REF=world:<name>@sha256:<64 hex>
 COGNATE_SEA_FORGE_SOCKET=/run/godspeed-sea-forge/sea-forge.sock
 COGNATE_SEA_FORGE_RECEIPT_RELAY=/usr/local/bin/sea-forge
 COGNATE_SEA_FORGE_SERVER_UID=997   # id -u godspeed-sea-forge

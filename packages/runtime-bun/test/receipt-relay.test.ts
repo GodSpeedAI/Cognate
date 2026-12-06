@@ -6,6 +6,8 @@ import * as api from "../src/index.ts";
 import { interpretSettlement, SeaForgeAuthority } from "../src/index.ts";
 
 const WORLD = `world:demo@sha256:${"a".repeat(64)}`;
+/** Single-quote a path for the generated shell scripts, escaping embedded quotes. */
+const sh = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const dir = mkdtempSync(join(import.meta.dir, ".relay-"))  // not under /tmp: a sticky world-writable ancestor is refused;
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -23,13 +25,13 @@ let n = 0;
 /** A fake relay: records argv and stdin next to itself, then runs `body`. */
 function fakeRelay(body: string): { path: string; argv: () => string; stdin: () => string } {
   const base = join(dir, `relay-${n++}`);
-  writeFileSync(base, `#!/bin/sh\nprintf '%s ' "$@" > ${base}.argv\n${body}\n`);
+  writeFileSync(base, `#!/bin/sh\nprintf '%s ' "$@" > ${sh(`${base}.argv`)}\n${body}\n`);
   chmodSync(base, 0o755);
   return { path: base, argv: () => readFileSync(`${base}.argv`, "utf8").trim(), stdin: () => readFileSync(`${base}.stdin`, "utf8") };
 }
 const echoing = (response: unknown) => {
   const r = fakeRelay("");
-  writeFileSync(r.path, `#!/bin/sh\nprintf '%s ' "$@" > ${r.path}.argv\nhead -n 1 > ${r.path}.stdin\ncat <<'JSON'\n${JSON.stringify(response)}\nJSON\n`);
+  writeFileSync(r.path, `#!/bin/sh\nprintf '%s ' "$@" > ${sh(`${r.path}.argv`)}\nhead -n 1 > ${sh(`${r.path}.stdin`)}\ncat <<'JSON'\n${JSON.stringify(response)}\nJSON\n`);
   return r;
 };
 const authority = (relay: string | undefined, timeoutMs = 3_000) =>
@@ -56,7 +58,7 @@ describe("settleReceipt through a verified peer", () => {
   });
 
   test("(d) a hanging relay times out, is killed, and is refused", async () => {
-    const r = fakeRelay(`echo $$ > ${join(dir, "hang.pid")}\nexec sleep 30`);
+    const r = fakeRelay(`echo $$ > ${sh(join(dir, "hang.pid"))}\nexec sleep 30`);
     const started = Date.now();
     const result = await authority(r.path, 300).settleReceipt("op-1", WORLD);
     expect(result).toMatchObject({ ok: false, errorClass: "receipt_relay_failed" });
