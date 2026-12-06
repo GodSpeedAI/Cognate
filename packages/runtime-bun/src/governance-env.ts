@@ -25,6 +25,9 @@ function parseServerUid(value: string): number {
  * `off` or unset gives `{ mode: "off" }`. Anything else throws.
  */
 export function governanceFromEnv(env: Readonly<Record<string, string | undefined>>): GovernanceOptions {
+  // Pairing is by presence, in every governance mode: a set but blank value, or exactly one of the two, is an error.
+  if ((env[ENV_RELAY] !== undefined) !== (env[ENV_SERVER_UID] !== undefined)) throw new Error(`${ENV_RELAY} and ${ENV_SERVER_UID} must be set together; refusing to fall back`);
+  if (env[ENV_RELAY] !== undefined && (env[ENV_RELAY]!.trim() === "" || env[ENV_SERVER_UID]!.trim() === "")) throw new Error(`${ENV_RELAY} and ${ENV_SERVER_UID} must not be empty when set`);
   const mode = env[ENV_MODE]?.trim();
   if (mode === undefined || mode === "" || mode === "off") {
     const stray = [ENV_SOCKET, ENV_WORLD, ENV_ACTOR, ENV_RELAY, ENV_SERVER_UID].filter((name) => env[name] !== undefined && env[name] !== "");
@@ -39,12 +42,7 @@ export function governanceFromEnv(env: Readonly<Record<string, string | undefine
   const actorId = env[ENV_ACTOR]?.trim();
   const relayPath = env[ENV_RELAY]?.trim();
   const serverUid = env[ENV_SERVER_UID]?.trim();
-  // Pairing is by presence: a set but blank value is an error, not "unset".
-  if ((env[ENV_RELAY] !== undefined) !== (env[ENV_SERVER_UID] !== undefined)) throw new Error(`${ENV_RELAY} and ${ENV_SERVER_UID} must be set together; refusing to fall back`);
-  if (relayPath !== undefined && serverUid !== undefined) {
-    if (relayPath === "" || serverUid === "") throw new Error(`${ENV_RELAY} and ${ENV_SERVER_UID} must not be empty when set`);
-    if (!relayPath.startsWith("/")) throw new Error(`${ENV_RELAY} must be an absolute path`);
-  }
+  if (relayPath !== undefined && !relayPath.startsWith("/")) throw new Error(`${ENV_RELAY} must be an absolute path`);
   const receiptRelay = relayPath !== undefined && serverUid !== undefined ? { binaryPath: relayPath, serverUid: parseServerUid(serverUid) } : undefined;
   return {
     mode: "sea-forge",

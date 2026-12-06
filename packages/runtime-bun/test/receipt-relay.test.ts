@@ -15,7 +15,7 @@ const projection = (operationId: string, overrides: Record<string, unknown> = {}
   receipt: {
     representation: "verified_projection", operation_id: operationId, subject_refs: ["cognate", operationId], world_ref: WORLD,
     authority_decision_ref: `env-authority_decision-${operationId}`, issuer: "sea-forge-authority", status: "settled", final: true,
-    ledger_id: "cognate-authority", ledger_entry: "01ENTRY", payload_hash: `sha256:${"b".repeat(64)}`, envelope_id: `env-settlement_packet-${operationId}-1`,
+    ledger_id: "cognate-authority", ledger_entry: "01ENTRY", payload_hash: `sha256:${"b".repeat(64)}`, envelope_id: `env-settlement_packet-${operationId}-0123456789ab`,
     ...overrides,
   },
 });
@@ -68,18 +68,18 @@ describe("settleReceipt through a verified peer", () => {
   });
 
   test("an oversized response is refused", async () => {
-    const r = fakeRelay("head -c 600000 /dev/zero | tr '\\0' 'a'; echo");
+    const r = fakeRelay("head -n 1 >/dev/null; head -c 600000 /dev/zero | tr '\\0' 'a'; echo");
     expect(await authority(r.path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "response_too_large" });
   });
 
   test("a non-JSON response is refused", async () => {
-    const r = fakeRelay("echo not-json");
+    const r = fakeRelay("head -n 1 >/dev/null; echo not-json");
     expect(await authority(r.path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "malformed_response" });
   });
 
   test("(e) a valid projection is accepted", async () => {
     const r = echoing(projection("op-1"));
-    expect(await authority(r.path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: true, status: "settled", final: true, ledgerEntry: "01ENTRY", envelopeId: "env-settlement_packet-op-1-1" });
+    expect(await authority(r.path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: true, status: "settled", final: true, ledgerEntry: "01ENTRY", envelopeId: "env-settlement_packet-op-1-0123456789ab" });
   });
 
   test("a final rejected projection is accepted", async () => {
@@ -194,15 +194,81 @@ describe("review findings", () => {
   });
 
   test("F6: the byte limit applies from the first byte, even before a newline or exit", async () => {
-    const r = fakeRelay("head -c 300000 /dev/zero | tr '\\0' 'a'; exec sleep 30");
+    const r = fakeRelay("head -n 1 >/dev/null; head -c 300000 /dev/zero | tr '\\0' 'a'; exec sleep 30");
     const started = Date.now();
     expect(await authority(r.path, 10_000).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "response_too_large" });
     expect(Date.now() - started).toBeLessThan(5_000);
   });
 
   test("F7: invalid UTF-8 output is malformed_response", async () => {
-    const r = fakeRelay("printf '\\377\\376\\n'");
+    const r = fakeRelay("head -n 1 >/dev/null; printf '\\377\\376\\n'");
     expect(await authority(r.path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "malformed_response" });
+  });
+});
+
+describe("review round 2", () => {
+  const refused = async (path: string, cls = "receipt_relay_untrusted") => expect(await authority(path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: cls });
+  const clean = () => echoing(projection("op-1")).path;
+
+  test("R1: a clean parent inside a group or other writable grandparent is untrusted (whole chain, like StrictModes)", async () => {
+    for (const mode of [0o770, 0o707]) {
+      const gp = join(dir, `gp-${n++}`);
+      const parent = join(gp, "p");
+      mkdirSync(parent, { recursive: true });
+      chmodSync(parent, 0o700);
+      const path = join(parent, "relay");
+      writeFileSync(path, readFileSync(clean()), { mode: 0o755 });
+      chmodSync(gp, mode);
+      await refused(path);
+      chmodSync(gp, 0o700);
+    }
+  });
+
+  test("R1: a sticky world-writable ancestor is allowed only when the next component is ours", async () => {
+    const gp = join(dir, `sticky-${n++}`);
+    mkdirSync(gp);
+    chmodSync(gp, 0o1777);
+    const parent = join(gp, "p");
+    mkdirSync(parent, { mode: 0o700 });
+    const path = join(parent, "relay");
+    writeFileSync(path, readFileSync(clean()), { mode: 0o755 });
+    expect(await authority(path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: true });
+  });
+
+  test("R1: a trusted symlinked chain is judged on its resolved path", async () => {
+    const gp = join(dir, `real-${n++}`);
+    mkdirSync(gp, { mode: 0o700 });
+    const path = join(gp, "relay");
+    writeFileSync(path, readFileSync(clean()), { mode: 0o755 });
+    const link = join(dir, `viadir-${n++}`);
+    symlinkSync(gp, link);
+    chmodSync(dir, 0o770);
+    try {
+      await refused(join(link, "relay"));
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  });
+
+  test("R2: the projection interpreter is not exported from its module either", async () => {
+    const mod = (await import("../src/sea-forge-authority.ts")) as Record<string, unknown>;
+    expect(mod.interpretReceiptProjection).toBeUndefined();
+  });
+
+  test("R6: the envelope id is exact: another operation's extension, a wrong suffix or trailing text is invalid_receipt", async () => {
+    for (const envelope of ["env-settlement_packet-op-1-extra", "env-settlement_packet-op-1-0123456789a", "env-settlement_packet-op-1-0123456789abc", "env-settlement_packet-op-1-0123456789AB", "env-settlement_packet-op-1-0123456789ab ", "xenv-settlement_packet-op-1-0123456789ab"]) {
+      await refused(echoing(projection("op-1", { envelope_id: envelope })).path, "invalid_receipt");
+    }
+    expect(await authority(echoing(projection("op-1", { envelope_id: "env-settlement_packet-op-1-obligation" })).path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: true });
+    // `op-1` must not accept the packet of `op-1-extra`
+    await refused(echoing(projection("op-1", { envelope_id: "env-settlement_packet-op-1-extra-0123456789ab" })).path, "invalid_receipt");
+  });
+
+  test("R7: a timeout returns promptly even when a forked sleeper still holds stdout", async () => {
+    const r = fakeRelay("sleep 30 &\nexec sleep 30");
+    const started = Date.now();
+    expect(await authority(r.path, 300).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "receipt_relay_failed" });
+    expect(Date.now() - started).toBeLessThan(1_500);
   });
 });
 

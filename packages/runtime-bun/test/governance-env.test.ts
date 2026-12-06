@@ -93,6 +93,15 @@ describe("governanceFromEnv: verified receipt relay", () => {
     expect(() => governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: "1; id" })).toThrow();
   });
 
+  test("R8: the pairing check applies in every governance mode", () => {
+    for (const mode of [{}, { COGNATE_GOVERNANCE: "off" }, { COGNATE_GOVERNANCE: "" }]) {
+      expect(() => governanceFromEnv({ ...mode, COGNATE_SEA_FORGE_RECEIPT_RELAY: "" }), JSON.stringify(mode)).toThrow();
+      expect(() => governanceFromEnv({ ...mode, COGNATE_SEA_FORGE_SERVER_UID: "  " }), JSON.stringify(mode)).toThrow();
+      expect(() => governanceFromEnv({ ...mode, COGNATE_SEA_FORGE_RECEIPT_RELAY: "", COGNATE_SEA_FORGE_SERVER_UID: "" }), JSON.stringify(mode)).toThrow();
+      expect(() => governanceFromEnv({ ...mode, COGNATE_SEA_FORGE_RECEIPT_RELAY: "/x" }), JSON.stringify(mode)).toThrow();
+    }
+  });
+
   test("relay settings without governance are a misconfiguration", () => {
     expect(() => governanceFromEnv({ ...relay, COGNATE_SEA_FORGE_SERVER_UID: "997" })).toThrow();
   });

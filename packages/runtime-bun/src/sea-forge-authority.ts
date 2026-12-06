@@ -451,7 +451,7 @@ const RECEIPT_KEYS = ["representation", "operation_id", "subject_refs", "world_r
 const HEX64 = /^[0-9a-f]{64}$/;
 
 /** Accept a relay response only if it is the final, allowlisted receipt projection of this operation in this world. Mirrors the relay's own validation. */
-export function interpretReceiptProjection(response: unknown, operationId: string, worldRef: string): ReceiptResult {
+function interpretReceiptProjection(response: unknown, operationId: string, worldRef: string): ReceiptResult {
   const refuse = (error: string): ReceiptResult => ({ ok: false, errorClass: "invalid_receipt", error });
   if (!isObj(response)) return { ok: false, errorClass: "malformed_response", error: "response is not an object" };
   if (response.ok !== true) return { ok: false, errorClass: str(response.error_class) ?? "error", error: str(response.error) ?? "no detail" };
@@ -479,8 +479,9 @@ export function interpretReceiptProjection(response: unknown, operationId: strin
   const payloadHash = field("payload_hash");
   if (!payloadHash?.startsWith("sha256:") || !HEX64.test(payloadHash.slice(7))) return refuse("receipt payload hash is invalid");
   const envelopeId = field("envelope_id");
-  const prefix = `env-settlement_packet-${operationId}-`;
-  if (!envelopeId || !envelopeId.startsWith(prefix) || envelopeId.length === prefix.length) return refuse("receipt envelope does not belong to this operation");
+  // The server's format (cep.rs, obligation.rs): `env-settlement_packet-<operation_id>-<12 hex set hash | "obligation">`.
+  const envelopePattern = new RegExp(`^env-settlement_packet-${operationId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-(?:[0-9a-f]{12}|obligation)$`);
+  if (!envelopeId || !envelopePattern.test(envelopeId)) return refuse("receipt envelope does not belong to this operation");
   return { ok: true, peerVerified: true, status, final: true, ledgerEntry, envelopeId, payloadHash, receipt: { ...receipt } };
 }
 
@@ -495,11 +496,9 @@ function trustedRelayPath(binaryPath: string): string {
   if (!binaryPath.startsWith("/")) throw new RelayUntrustedError("receipt relay path must be absolute");
   let resolved: string;
   let file: ReturnType<typeof statSync>;
-  let parent: ReturnType<typeof statSync>;
   try {
     resolved = realpathSync(binaryPath);
     file = statSync(resolved);
-    parent = statSync(dirname(resolved));
   } catch {
     throw new RelayUntrustedError("receipt relay cannot be resolved");
   }
@@ -508,7 +507,23 @@ function trustedRelayPath(binaryPath: string): string {
   const owned = (uid: number) => uid === 0 || uid === euid;
   const closed = (mode: number) => (mode & 0o022) === 0;
   if (!owned(file.uid) || !closed(file.mode)) throw new RelayUntrustedError("receipt relay must be owned by root or the current user and not group or other writable");
-  if (!owned(parent.uid) || !closed(parent.mode)) throw new RelayUntrustedError("receipt relay directory must be owned by root or the current user and not group or other writable");
+  // Every ancestor up to `/` (like ssh StrictModes). A sticky ancestor may be writable only if the next component under it is ours.
+  let child = file;
+  let current = resolved;
+  for (;;) {
+    const up = dirname(current);
+    let dirStat: ReturnType<typeof statSync>;
+    try {
+      dirStat = statSync(up);
+    } catch {
+      throw new RelayUntrustedError("receipt relay directory cannot be resolved");
+    }
+    const sticky = (dirStat.mode & 0o1000) !== 0;
+    if (!owned(dirStat.uid) || !(closed(dirStat.mode) || (sticky && owned(child.uid)))) throw new RelayUntrustedError("every directory above the receipt relay must be owned by root or the current user and not group or other writable");
+    if (up === current || up === "/") break;
+    child = dirStat;
+    current = up;
+  }
   return resolved;
 }
 
@@ -524,13 +539,18 @@ async function exchangeViaRelay(relay: { readonly binaryPath: string; readonly s
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       proc.kill("SIGKILL");
+      stopReading();
       reject(new Error(`receipt relay gave no response within ${timeoutMs} ms`));
     }, timeoutMs);
   });
+  const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+  const stopReading = () => void reader.cancel().catch(() => {});
   const read = (async () => {
     const chunks: Uint8Array[] = [];
     let total = 0;
-    for await (const chunk of proc.stdout as unknown as AsyncIterable<Uint8Array>) {
+    for (;;) {
+      const { done, value: chunk } = await reader.read();
+      if (done) break;
       total += chunk.byteLength;
       if (total > maxBytes) {
         proc.kill("SIGKILL");
@@ -578,6 +598,7 @@ async function exchangeViaRelay(relay: { readonly binaryPath: string; readonly s
   } finally {
     clearTimeout(timer);
     if (proc.exitCode === null) proc.kill("SIGKILL");
+    stopReading();
   }
 }
 
