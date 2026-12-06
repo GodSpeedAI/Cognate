@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.11.0...cognate-events-v0.12.0) (2026-12-06)
+
+
+### Features
+
+* **convergence:** 0.11.0 identity and sdk exports (T1a, T1b) ([#98](https://github.com/GodSpeedAI/Cognate/issues/98)) ([42568d7](https://github.com/GodSpeedAI/Cognate/commit/42568d76fdc9da63d5f1abca3f1c061b010b00c7))
+
 ## [0.11.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.10.0...cognate-events-v0.11.0) (2026-11-20)
 
 

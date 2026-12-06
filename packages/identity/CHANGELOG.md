@@ -1,0 +1,8 @@
+# Changelog
+
+## [0.12.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-identity-v0.11.0...cognate-identity-v0.12.0) (2026-12-06)
+
+
+### Bug Fixes
+
+* **identity:** publish as @godspeedai/cognate-identity ([#100](https://github.com/GodSpeedAI/Cognate/issues/100)) ([f570459](https://github.com/GodSpeedAI/Cognate/commit/f57045965da8070b891ef9a296fb57a775e778ce))
