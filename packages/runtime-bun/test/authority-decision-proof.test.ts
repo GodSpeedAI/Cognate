@@ -75,7 +75,12 @@ describe("verifyAuthorityDecision (golden vector)", () => {
   test("non-allow", () => {
     const b = golden();
     b.envelope.extensions["godspeed.authority_decision"].decision = "deny";
-    expect(refusal(b)).toBe("decision is not allow");
+    expect(refusal(b)).toBe("decision does not grant");
+  });
+  test("a granting disposition changed after commit", () => {
+    const b = golden();
+    b.envelope.extensions["godspeed.authority_decision"].decision = "constrained_allow";
+    expect(refusal(b)).not.toBeNull();
   });
   test("wrong principal", () => expect(refusal(golden(), undefined, "actor:mallory")).toBe("decision subject is not the requesting principal"));
   test("wrong action_request_hash", () => {

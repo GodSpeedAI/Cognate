@@ -80,6 +80,9 @@ function text(value: unknown, what: string): string {
   return typeof value === "string" && value.length > 0 ? value : (refuse(`${what} is missing`) as never);
 }
 
+/** Dispositions that grant the operation. The proof binds the disposition and its constraints, so each must verify. */
+const GRANTING: ReadonlySet<string> = new Set(["allow", "constrained_allow", "boundary", "degraded"]);
+
 /**
  * Check that `response` is the committed, signed, provable decision for `sent` made for `principal`
  * (`actor:<tenant>/<id>`, the subject Cognate put in the request) under the pinned `trust`. Never throws.
@@ -99,7 +102,7 @@ function check(response: unknown, sent: { envelope: Obj; operationId: string }, 
   if (res.ok !== true) refuse("authority response is not ok");
   const envelope = obj(res.envelope, "decision envelope");
   const ext = obj(obj(envelope.extensions, "envelope extensions")[DECISION_EXT], "decision extension");
-  if (ext.decision !== "allow") refuse("decision is not allow");
+  if (typeof ext.decision !== "string" || !GRANTING.has(ext.decision)) refuse("decision does not grant");
   if (ext.operation_id !== sent.operationId) refuse("decision is for a different operation");
   if (ext.action_request_hash !== hashCanonical(sent.envelope)) refuse("decision is bound to a different request");
   const authority = envelope.authority;
