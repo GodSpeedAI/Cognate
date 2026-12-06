@@ -19,6 +19,12 @@ export interface SeaForgeAuthorityOptions {
    * (`<prefix>:<approvalId>:<resolution>`, `<prefix>:closure:<operationId>`). Without it those two calls return `not_configured`.
    */
   readonly requestIdPrefix?: string;
+  /**
+   * Receipts are accepted only through the native `sea-forge receipt-relay`, which checks the server peer's uid
+   * (SO_PEERCRED) before sending anything; Bun cannot. Without it every receipt request is refused.
+   * The relay must run as a uid different from `serverUid`.
+   */
+  readonly receiptRelay?: { readonly binaryPath: string; readonly serverUid: number };
 }
 
 /** The identity claim SEA-Forge verifies against the socket peer (and the shape of `on_behalf_of`). */
@@ -98,7 +104,7 @@ export function parseApprovalStanding(row: unknown): ApprovalStanding | null {
 /** A failed call. Never thrown: `errorClass` is a client class (below) or SEA-Forge's own `error_class`, passed through. */
 export interface AuthorityFailure {
   readonly ok: false;
-  readonly errorClass: "invalid_input" | "not_configured" | "unreachable" | "response_too_large" | "malformed_response" | (string & {});
+  readonly errorClass: "invalid_input" | "not_configured" | "unreachable" | "receipt_peer_unverified" | "receipt_relay_failed" | "invalid_receipt" | "response_too_large" | "malformed_response" | (string & {});
   readonly error: string;
 }
 export type ApprovalListResult = { readonly ok: true; readonly approvals: ApprovalStanding[]; readonly excluded: number } | AuthorityFailure;
@@ -427,6 +433,98 @@ export function interpretSettlement(response: unknown, operationId: string, worl
   return { ok: true, status, final: response.final, replayed: response.replayed === true, envelope, ledgerEntry: response.ledger_entry };
 }
 
+/** A receipt accepted through a verified peer: the SEA-Forge allowlisted projection of one final settlement. */
+export type ReceiptResult =
+  | { readonly ok: true; readonly status: "settled" | "rejected"; readonly final: true; readonly ledgerEntry: string; readonly envelopeId: string; readonly payloadHash: string; readonly receipt: Obj }
+  | AuthorityFailure;
+
+const RECEIPT_KEYS = ["representation", "operation_id", "subject_refs", "world_ref", "authority_decision_ref", "issuer", "status", "final", "ledger_id", "ledger_entry", "payload_hash", "envelope_id"] as const;
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/** Accept a relay response only if it is the final, allowlisted receipt projection of this operation in this world. Mirrors the relay's own validation. */
+export function interpretReceiptProjection(response: unknown, operationId: string, worldRef: string): ReceiptResult {
+  const refuse = (error: string): ReceiptResult => ({ ok: false, errorClass: "invalid_receipt", error });
+  if (!isObj(response)) return { ok: false, errorClass: "malformed_response", error: "response is not an object" };
+  if (response.ok !== true) return { ok: false, errorClass: str(response.error_class) ?? "error", error: str(response.error) ?? "no detail" };
+  const receipt = response.receipt;
+  if (Object.keys(response).length !== 2 || !isObj(receipt)) return refuse("response carries no receipt projection");
+  const keys = Object.keys(receipt);
+  if (keys.length !== RECEIPT_KEYS.length || !RECEIPT_KEYS.every((key) => key in receipt)) return refuse("receipt is not the allowlisted projection");
+  const field = (key: string) => {
+    const value = str(receipt[key]);
+    return value !== undefined && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value) ? value : undefined;
+  };
+  if (field("representation") !== "verified_projection") return refuse("receipt is not a verified projection");
+  if (field("operation_id") !== operationId) return refuse("receipt is for a different operation");
+  const subjects = receipt.subject_refs;
+  if (!Array.isArray(subjects) || subjects.length !== 2 || subjects[0] !== "cognate" || subjects[1] !== operationId) return refuse("receipt subjects do not match the operation");
+  if (field("world_ref") !== worldRef) return refuse("receipt is for a different world");
+  if (field("authority_decision_ref") !== `env-authority_decision-${operationId}`) return refuse("receipt does not reference this operation's decision");
+  if (field("issuer") !== "sea-forge-authority") return refuse("receipt issuer is not sea-forge-authority");
+  const status = field("status");
+  if (status !== "settled" && status !== "rejected") return refuse("receipt status is not a final disposition");
+  if (receipt.final !== true) return refuse("receipt is not final");
+  if (field("ledger_id") !== "cognate-authority") return refuse("receipt names the wrong ledger");
+  const ledgerEntry = field("ledger_entry");
+  if (!ledgerEntry) return refuse("receipt has no ledger entry");
+  const payloadHash = field("payload_hash");
+  if (!payloadHash?.startsWith("sha256:") || !HEX64.test(payloadHash.slice(7))) return refuse("receipt payload hash is invalid");
+  const envelopeId = field("envelope_id");
+  const prefix = `env-settlement_packet-${operationId}-`;
+  if (!envelopeId || !envelopeId.startsWith(prefix) || envelopeId.length === prefix.length) return refuse("receipt envelope does not belong to this operation");
+  return { ok: true, status, final: true, ledgerEntry, envelopeId, payloadHash, receipt: { ...receipt } };
+}
+
+/**
+ * One exchange with the native receipt relay: one NDJSON request on stdin, one JSON line on stdout.
+ * Rejects on timeout (the process is killed), nonzero exit, oversize or malformed output. Never logs either stream.
+ */
+async function exchangeViaRelay(relay: { readonly binaryPath: string; readonly serverUid: number }, socketPath: string, request: unknown, timeoutMs: number, maxBytes: number): Promise<unknown> {
+  const proc = Bun.spawn([relay.binaryPath, "receipt-relay", "--socket", socketPath, "--server-uid", String(relay.serverUid)], { stdin: "pipe", stdout: "pipe", stderr: "ignore", env: {} });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      proc.kill("SIGKILL");
+      reject(new Error(`receipt relay gave no response within ${timeoutMs} ms`));
+    }, timeoutMs);
+  });
+  const work = (async () => {
+    try {
+      proc.stdin.write(`${JSON.stringify(request)}\n`);
+      await proc.stdin.end();
+    } catch {
+      // The relay may exit before reading; its exit status decides.
+    }
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for await (const chunk of proc.stdout as unknown as AsyncIterable<Uint8Array>) {
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        proc.kill("SIGKILL");
+        throw new ResponseTooLargeError();
+      }
+      chunks.push(chunk);
+    }
+    const code = await proc.exited;
+    if (code !== 0) throw new Error(`receipt relay exited with status ${code}`);
+    const text = Buffer.concat(chunks).toString("utf8");
+    const newline = text.indexOf("\n");
+    if (newline < 0 || newline !== text.length - 1) throw new MalformedResponseError();
+    try {
+      return JSON.parse(text.slice(0, newline)) as unknown;
+    } catch {
+      throw new MalformedResponseError();
+    }
+  })();
+  work.catch(() => {});
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+    if (proc.exitCode === null) proc.kill("SIGKILL");
+  }
+}
+
 export class SeaForgeAuthority implements GovernanceAuthority {
   private readonly actor: { actor_id: string; role: string };
   /** The actor exactly as given, if any; the listing sends it only when present. */
@@ -533,6 +631,31 @@ export class SeaForgeAuthority implements GovernanceAuthority {
       return { ok: false, errorClass: "unreachable", error: error instanceof Error ? error.message : String(error) };
     }
     return interpretSettlement(response, operationId, worldRef);
+  }
+
+  /**
+   * Fetch the final settlement receipt of an operation, but only through the native relay that verified the
+   * server peer. Without a configured relay, or on any relay failure, nothing is accepted. A failure after the
+   * relay connected is ambiguous (the settlement may be committed) and must not be retried automatically.
+   */
+  async settleReceipt(operationId: string, worldRef: string): Promise<ReceiptResult> {
+    const relay = this.options.receiptRelay;
+    if (!relay) return { ok: false, errorClass: "receipt_peer_unverified", error: "no verified receipt relay is configured; receipts are not accepted from an unverified peer" };
+    let request: ReturnType<typeof buildSettleReceiptRelayRequest>;
+    try {
+      request = buildSettleReceiptRelayRequest(operationId, this.actor);
+    } catch (error) {
+      return { ok: false, errorClass: "invalid_input", error: error instanceof Error ? error.message : String(error) };
+    }
+    let response: unknown;
+    try {
+      response = await exchangeViaRelay(relay, this.options.socketPath, request, this.timeoutMs, this.maxBytes);
+    } catch (error) {
+      if (error instanceof ResponseTooLargeError) return { ok: false, errorClass: "response_too_large", error: error.message };
+      if (error instanceof MalformedResponseError) return { ok: false, errorClass: "malformed_response", error: error.message };
+      return { ok: false, errorClass: "receipt_relay_failed", error: error instanceof Error ? error.message : String(error) };
+    }
+    return interpretReceiptProjection(response, operationId, worldRef);
   }
 
   /** Where an escalation stands. Only used to decide when to try again; an `approved` here never allows anything. */

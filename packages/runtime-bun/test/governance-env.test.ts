@@ -61,3 +61,29 @@ describe("governanceFromEnv", () => {
     for (const env of bad) expect(() => governanceFromEnv(env), JSON.stringify(env)).toThrow();
   });
 });
+
+describe("governanceFromEnv: verified receipt relay", () => {
+  const base = { COGNATE_GOVERNANCE: "sea-forge", COGNATE_SEA_FORGE_SOCKET: "/tmp/x.sock", COGNATE_WORLD_REF: WORLD };
+  const relay = { COGNATE_SEA_FORGE_RECEIPT_RELAY: "/usr/local/bin/sea-forge" };
+
+  test("(b) exactly one of the two settings is a configuration error", () => {
+    expect(() => governanceFromEnv({ ...base, ...relay })).toThrow(/COGNATE_SEA_FORGE_SERVER_UID/);
+    expect(() => governanceFromEnv({ ...base, COGNATE_SEA_FORGE_SERVER_UID: "997" })).toThrow(/COGNATE_SEA_FORGE_RECEIPT_RELAY/);
+  });
+
+  test("both set configure the relay; a numeric uid and an account name both work", () => {
+    expect(governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: "997" }).authority).toBeInstanceOf(SeaForgeAuthority);
+    expect(governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: "root" }).authority).toBeInstanceOf(SeaForgeAuthority);
+  });
+
+  test("a relative path, a bad uid, or an unresolvable account fails at startup", () => {
+    expect(() => governanceFromEnv({ ...base, COGNATE_SEA_FORGE_RECEIPT_RELAY: "sea-forge", COGNATE_SEA_FORGE_SERVER_UID: "997" })).toThrow(/absolute/);
+    expect(() => governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: "no-such-account-zz9" })).toThrow(/resolve/);
+    expect(() => governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: "-1" })).toThrow();
+    expect(() => governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: "1; id" })).toThrow();
+  });
+
+  test("relay settings without governance are a misconfiguration", () => {
+    expect(() => governanceFromEnv({ ...relay, COGNATE_SEA_FORGE_SERVER_UID: "997" })).toThrow();
+  });
+});

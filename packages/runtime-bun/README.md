@@ -122,6 +122,24 @@ kept current automatically), `cognition` (index completed runs and recall them v
 `outboxFor` (extra outbox intents committed atomically with each run event), `governance`, and
 `tickMs` (background loop interval, default 10 ms).
 
+## Verified settlement receipts (SEA-Forge)
+
+Bun cannot read the peer credentials of a Unix socket it connects to, so `SeaForgeAuthority` cannot tell a real SEA-Forge server from any process that owns the socket path. Settlement receipts are therefore accepted only through the native `sea-forge receipt-relay`, which checks the server's uid (SO_PEERCRED) before it sends anything. Two environment variables enable it; they are parsed by `governanceFromEnv` and must be set together:
+
+| Variable | Meaning |
+| --- | --- |
+| `COGNATE_SEA_FORGE_RECEIPT_RELAY` | Absolute path of the `sea-forge` binary. |
+| `COGNATE_SEA_FORGE_SERVER_UID` | Decimal uid of the SEA-Forge server, or its account name (resolved once at startup with `id -u`; startup fails if it does not resolve). |
+
+```sh
+COGNATE_GOVERNANCE=sea-forge
+COGNATE_SEA_FORGE_SOCKET=/run/godspeed-sea-forge/sea-forge.sock
+COGNATE_SEA_FORGE_RECEIPT_RELAY=/usr/local/bin/sea-forge
+COGNATE_SEA_FORGE_SERVER_UID=godspeed-sea-forge
+```
+
+Neither set: `settleReceipt` refuses with `receipt_peer_unverified`, as before. Only one set: startup configuration error, never a silent fallback. The relay must run as a uid different from the server's (it refuses otherwise), so Cognate must not run as `godspeed-sea-forge`. A nonzero exit, timeout, oversized or malformed output, or a projection for another operation, world or status is a refusal (`receipt_relay_failed`, `response_too_large`, `malformed_response`, `invalid_receipt`). A failure after the relay connected is ambiguous: the settlement may be committed, so do not retry it automatically. Only the receipt exchange uses the relay; every other verb keeps the direct socket exchange. The relay is Linux only.
+
 ## Limitations
 
 - **One runtime execution owner per store.** PostgreSQL supports multiple durable-store writers;
