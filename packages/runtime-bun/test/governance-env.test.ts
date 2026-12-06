@@ -64,7 +64,7 @@ describe("governanceFromEnv", () => {
 
 describe("governanceFromEnv: verified receipt relay", () => {
   const base = { COGNATE_GOVERNANCE: "sea-forge", COGNATE_SEA_FORGE_SOCKET: "/tmp/x.sock", COGNATE_WORLD_REF: WORLD };
-  const relay = { COGNATE_SEA_FORGE_RECEIPT_RELAY: "/usr/local/bin/sea-forge" };
+  const relay = { COGNATE_SEA_FORGE_RECEIPT_RELAY: "/usr/bin/true" }; // any trusted, existing executable; the relay chain is checked at construction
 
   test("(b) exactly one of the two settings is a configuration error", () => {
     expect(() => governanceFromEnv({ ...base, ...relay })).toThrow(/COGNATE_SEA_FORGE_SERVER_UID/);

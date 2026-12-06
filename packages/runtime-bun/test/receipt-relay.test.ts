@@ -1,13 +1,12 @@
 // Settlement receipts are accepted only through a native relay that verified the SEA-Forge server peer (SEA-Forge#117).
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as api from "../src/index.ts";
 import { interpretSettlement, SeaForgeAuthority } from "../src/index.ts";
 
 const WORLD = `world:demo@sha256:${"a".repeat(64)}`;
-const dir = mkdtempSync(join(tmpdir(), "cognate-relay-"));
+const dir = mkdtempSync(join(import.meta.dir, ".relay-"))  // not under /tmp: a sticky world-writable ancestor is refused;
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const projection = (operationId: string, overrides: Record<string, unknown> = {}) => ({
@@ -53,7 +52,7 @@ describe("settleReceipt through a verified peer", () => {
   });
 
   test("a relay binary that does not exist is a refusal", async () => {
-    expect(await authority(join(dir, "missing")).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "receipt_relay_untrusted" });
+    expect(() => authority(join(dir, "missing"))).toThrow(/receipt relay/);
   });
 
   test("(d) a hanging relay times out, is killed, and is refused", async () => {
@@ -140,7 +139,16 @@ describe("review findings", () => {
   });
 
   describe("F2: the relay binary must be trusted before it is spawned", () => {
-    const refused = async (path: string) => expect(await authority(path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "receipt_relay_untrusted" });
+    /** An untrusted relay is a construction error, checked once; there is no per-request check. */
+    const refused = async (path: string) => {
+      try {
+        authority(path);
+      } catch (error) {
+        expect((error as Error).name).toBe("RelayUntrustedError");
+        return;
+      }
+      throw new Error(`expected ${path} to be refused at construction`);
+    };
     const good = () => echoing(projection("op-1")).path;
 
     test("a trusted file (owned by us, not group or other writable) is spawned", async () => {
@@ -207,7 +215,8 @@ describe("review findings", () => {
 });
 
 describe("review round 2", () => {
-  const refused = async (path: string, cls = "receipt_relay_untrusted") => expect(await authority(path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: cls });
+  const refused = async (path: string) => expect(() => authority(path)).toThrow(/receipt relay|directory above/);
+  const invalid = async (path: string) => expect(await authority(path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "invalid_receipt" });
   const clean = () => echoing(projection("op-1")).path;
 
   test("R1: a clean parent inside a group or other writable grandparent is untrusted (whole chain, like StrictModes)", async () => {
@@ -224,7 +233,7 @@ describe("review round 2", () => {
     }
   });
 
-  test("R1: a sticky world-writable ancestor is allowed only when the next component is ours", async () => {
+  test("a sticky world-writable ancestor is refused (no exception)", async () => {
     const gp = join(dir, `sticky-${n++}`);
     mkdirSync(gp);
     chmodSync(gp, 0o1777);
@@ -232,7 +241,15 @@ describe("review round 2", () => {
     mkdirSync(parent, { mode: 0o700 });
     const path = join(parent, "relay");
     writeFileSync(path, readFileSync(clean()), { mode: 0o755 });
-    expect(await authority(path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: true });
+    await refused(path);
+  });
+
+  test("the chain is checked once, at construction: a relay made untrusted afterwards is still spawned from the stored path", async () => {
+    const path = clean();
+    const a = authority(path);
+    chmodSync(path, 0o777);
+    expect(await a.settleReceipt("op-1", WORLD)).toMatchObject({ ok: true, peerVerified: true });
+    expect(() => authority(path)).toThrow();
   });
 
   test("R1: a trusted symlinked chain is judged on its resolved path", async () => {
@@ -257,11 +274,11 @@ describe("review round 2", () => {
 
   test("R6: the envelope id is exact: another operation's extension, a wrong suffix or trailing text is invalid_receipt", async () => {
     for (const envelope of ["env-settlement_packet-op-1-extra", "env-settlement_packet-op-1-0123456789a", "env-settlement_packet-op-1-0123456789abc", "env-settlement_packet-op-1-0123456789AB", "env-settlement_packet-op-1-0123456789ab ", "xenv-settlement_packet-op-1-0123456789ab"]) {
-      await refused(echoing(projection("op-1", { envelope_id: envelope })).path, "invalid_receipt");
+      await invalid(echoing(projection("op-1", { envelope_id: envelope })).path);
     }
     expect(await authority(echoing(projection("op-1", { envelope_id: "env-settlement_packet-op-1-obligation" })).path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: true });
     // `op-1` must not accept the packet of `op-1-extra`
-    await refused(echoing(projection("op-1", { envelope_id: "env-settlement_packet-op-1-extra-0123456789ab" })).path, "invalid_receipt");
+    await invalid(echoing(projection("op-1", { envelope_id: "env-settlement_packet-op-1-extra-0123456789ab" })).path);
   });
 
   test("R7: a timeout returns promptly even when a forked sleeper still holds stdout", async () => {

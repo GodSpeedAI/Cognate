@@ -106,7 +106,7 @@ export function parseApprovalStanding(row: unknown): ApprovalStanding | null {
 /** A failed call. Never thrown: `errorClass` is a client class (below) or SEA-Forge's own `error_class`, passed through. */
 export interface AuthorityFailure {
   readonly ok: false;
-  readonly errorClass: "invalid_input" | "not_configured" | "unreachable" | "receipt_peer_unverified" | "receipt_relay_failed" | "receipt_relay_untrusted" | "invalid_receipt" | "response_too_large" | "malformed_response" | (string & {});
+  readonly errorClass: "invalid_input" | "not_configured" | "unreachable" | "receipt_peer_unverified" | "receipt_relay_failed" | "invalid_receipt" | "response_too_large" | "malformed_response" | (string & {});
   readonly error: string;
 }
 export type ApprovalListResult = { readonly ok: true; readonly approvals: ApprovalStanding[]; readonly excluded: number } | AuthorityFailure;
@@ -485,8 +485,10 @@ function interpretReceiptProjection(response: unknown, operationId: string, worl
   return { ok: true, peerVerified: true, status, final: true, ledgerEntry, envelopeId, payloadHash, receipt: { ...receipt } };
 }
 
-/** Thrown before spawning when the relay binary or its directory is not trustworthy. */
-class RelayUntrustedError extends Error {}
+/** Thrown at construction when the relay binary or any directory above it is not trustworthy. */
+class RelayUntrustedError extends Error {
+  override readonly name = "RelayUntrustedError";
+}
 
 /**
  * The relay is a security boundary: resolve symlinks, then require a regular file and a parent directory that are
@@ -507,8 +509,7 @@ function trustedRelayPath(binaryPath: string): string {
   const owned = (uid: number) => uid === 0 || uid === euid;
   const closed = (mode: number) => (mode & 0o022) === 0;
   if (!owned(file.uid) || !closed(file.mode)) throw new RelayUntrustedError("receipt relay must be owned by root or the current user and not group or other writable");
-  // Every ancestor up to `/` (like ssh StrictModes). A sticky ancestor may be writable only if the next component under it is ours.
-  let child = file;
+  // Every ancestor up to `/` (like ssh StrictModes), with no sticky-directory exception. Checked once, at construction.
   let current = resolved;
   for (;;) {
     const up = dirname(current);
@@ -518,10 +519,8 @@ function trustedRelayPath(binaryPath: string): string {
     } catch {
       throw new RelayUntrustedError("receipt relay directory cannot be resolved");
     }
-    const sticky = (dirStat.mode & 0o1000) !== 0;
-    if (!owned(dirStat.uid) || !(closed(dirStat.mode) || (sticky && owned(child.uid)))) throw new RelayUntrustedError("every directory above the receipt relay must be owned by root or the current user and not group or other writable");
+    if (!owned(dirStat.uid) || !closed(dirStat.mode)) throw new RelayUntrustedError("every directory above the receipt relay must be owned by root or the current user and not group or other writable");
     if (up === current || up === "/") break;
-    child = dirStat;
     current = up;
   }
   return resolved;
@@ -532,9 +531,9 @@ function trustedRelayPath(binaryPath: string): string {
  * Rejects on timeout (the process is killed), a failed or short stdin write, nonzero exit, oversize or malformed
  * output. Stdout is read from the first byte, concurrently with the write. Never logs either stream.
  */
+/** `relay.binaryPath` is the realpath resolved and checked once at construction; nothing is resolved or stat'ed per request. */
 async function exchangeViaRelay(relay: { readonly binaryPath: string; readonly serverUid: number }, socketPath: string, request: unknown, timeoutMs: number, maxBytes: number): Promise<unknown> {
-  const binary = trustedRelayPath(relay.binaryPath);
-  const proc = Bun.spawn([binary, "receipt-relay", "--socket", socketPath, "--server-uid", String(relay.serverUid)], { stdin: "pipe", stdout: "pipe", stderr: "ignore", env: {} });
+  const proc = Bun.spawn([relay.binaryPath, "receipt-relay", "--socket", socketPath, "--server-uid", String(relay.serverUid)], { stdin: "pipe", stdout: "pipe", stderr: "ignore", env: {} });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
@@ -608,6 +607,7 @@ export class SeaForgeAuthority implements GovernanceAuthority {
   private readonly explicitActor: { actor_id: string; role: string } | undefined;
   private readonly timeoutMs: number;
   private readonly maxBytes: number;
+  private readonly receiptRelay: { readonly binaryPath: string; readonly serverUid: number } | undefined;
 
   constructor(private readonly options: SeaForgeAuthorityOptions) {
     this.explicitActor = options.actor ? { ...options.actor } : undefined;
@@ -616,6 +616,8 @@ export class SeaForgeAuthority implements GovernanceAuthority {
     const maxBytes = options.maxResponseBytes ?? 256 * 1024;
     if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error("maxResponseBytes must be a finite positive integer");
     this.maxBytes = maxBytes;
+    // The whole chain is checked once, here; the resolved path is what every receipt request spawns.
+    this.receiptRelay = options.receiptRelay ? { binaryPath: trustedRelayPath(options.receiptRelay.binaryPath), serverUid: options.receiptRelay.serverUid } : undefined;
   }
 
   async decide(operation: GovernedOperation, worldRef: string, approval?: ApprovalReference, carry?: CarriedWork, delegation?: SeaForgeDelegation): Promise<GovernanceDecision> {
@@ -718,7 +720,7 @@ export class SeaForgeAuthority implements GovernanceAuthority {
    * relay connected is ambiguous (the settlement may be committed) and must not be retried automatically.
    */
   async settleReceipt(operationId: string, worldRef: string): Promise<ReceiptResult> {
-    const relay = this.options.receiptRelay;
+    const relay = this.receiptRelay;
     if (!relay) return { ok: false, errorClass: "receipt_peer_unverified", error: "no verified receipt relay is configured; receipts are not accepted from an unverified peer" };
     let request: ReturnType<typeof buildSettleReceiptRelayRequest>;
     try {
@@ -730,7 +732,6 @@ export class SeaForgeAuthority implements GovernanceAuthority {
     try {
       response = await exchangeViaRelay(relay, this.options.socketPath, request, this.timeoutMs, this.maxBytes);
     } catch (error) {
-      if (error instanceof RelayUntrustedError) return { ok: false, errorClass: "receipt_relay_untrusted", error: error.message };
       if (error instanceof ResponseTooLargeError) return { ok: false, errorClass: "response_too_large", error: error.message };
       if (error instanceof MalformedResponseError) return { ok: false, errorClass: "malformed_response", error: error.message };
       return { ok: false, errorClass: "receipt_relay_failed", error: error instanceof Error ? error.message : String(error) };
