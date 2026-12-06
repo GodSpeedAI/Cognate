@@ -1,0 +1,309 @@
+{
+  "bundle_version": "authority-decision-proof-v1",
+  "envelope": {
+    "authority": [
+      {
+        "authority_id": "auth_01",
+        "subject_actor_ref": "actor:alice"
+      }
+    ],
+    "boundary_record": {
+      "classification": "internal",
+      "compression_notes": [],
+      "excluded_sections": [],
+      "included_sections": [
+        "authority",
+        "transformations"
+      ],
+      "known_omissions": [
+        "policy evaluation detail is in the committed ledger record"
+      ],
+      "limitations": [],
+      "out_of_scope_entities": [],
+      "redactions": [],
+      "scope": "authority decision for one Cognate operation",
+      "unknowns": []
+    },
+    "cep_version": "1.0.0",
+    "completeness_status": "partial",
+    "created_at": "2026-12-06T03:59:03Z",
+    "created_by": "sea-forge-authority",
+    "envelope_id": "env-authority_decision-op-golden",
+    "envelope_kind": "authority_decision",
+    "envelope_version": "1.0",
+    "extensions": {
+      "cep.profile": {
+        "profile_id": "godspeed.authority_decision",
+        "profile_version": "1.0.0"
+      },
+      "godspeed.authority_decision": {
+        "action_request_hash": "sha256:d8ec209e0a47d9f54fd6fddbfa3fabe4d8b32d18f09df5bbda43987125c1f737",
+        "decision": "allow",
+        "decision_id": "auth_01",
+        "identity_binding_hash": "1e55c7e42292f5b45e25d07fad604cbb0642a5b4b8d7f4dc50b9dc5261edde75",
+        "ledger_entry": "01M94R2P0TGGH5ZP74Z44MTRRF",
+        "operation_id": "op-golden",
+        "policy_bundle_hash": "sha256:76a2d67000fc7d109f441d07028e26ce021095fbfdf29dafe0211c6729f1f94a",
+        "request_ref": "env-authority_request-op-golden"
+      }
+    },
+    "lineage_refs": [
+      "env-authority_request-op-golden"
+    ],
+    "omission_status": "marked",
+    "provenance": [
+      {
+        "created_at": "2026-12-06T03:59:03Z",
+        "producer_refs": [
+          "sea-forge-authority"
+        ],
+        "production_method": "authority_evaluation",
+        "provenance_id": "prov-op-golden",
+        "source_system_refs": [
+          "sea-forge"
+        ]
+      }
+    ],
+    "provenance_refs": [
+      "prov-op-golden"
+    ],
+    "scope": {
+      "evaluation_context": "godspeed-authority_decision",
+      "world_ref": "world:demo@sha256:e4df6ec8b46de82bc35a31110725295c2ef489acafafad6c384866597af2fb63"
+    },
+    "transformations": [
+      {
+        "transformation_id": "tr-1",
+        "transformation_type": "capability_invocation"
+      }
+    ],
+    "validation_status": "valid"
+  },
+  "proof": {
+    "checkpoint": {
+      "checkpoint_hash": "sha256:fee59e6aca81c4d845a1c06a3030934125b02971a662c84fea4e36fa36ec4d9c",
+      "checkpoint_ulid": "01M94R2P1699VMX79H0PDKGZZG",
+      "created_at": "2026-12-06T03:59:03.206988487+00:00",
+      "entry_count": 2,
+      "first_ordinal": 0,
+      "last_ordinal": 1,
+      "ledger_id": "cognate-authority",
+      "mmr_root": "sha256:b70385cb4a7fcf512e18f7d77868115cb1e0d512a0c2d8283b5a92a129d4d003",
+      "previous_checkpoint_hash": null,
+      "signature": "ed25519:EtKucBWiiggyCWpKywnyb9XV9xM1gqk9A4pGC8IMJs3GeUUHEKTbsxAwow5a+jAcrxwIpy8wRUvNkcfA/f9CAw==",
+      "signing_algorithm": "ed25519",
+      "signing_key_id": "golden-key-v1",
+      "version": "0.2"
+    },
+    "entry": {
+      "append_ordinal": 1,
+      "authority_refs": [],
+      "canonicalization": "jcs-nfc-v1",
+      "committed_at": "2026-12-06T03:59:03.203006281+00:00",
+      "entry_hash": "sha256:67a8343295c0b10abed4402b8dbecf96a0c59097950500131c93d02d60025062",
+      "entry_ulid": "01M94R2P12DYX1F28E2TZDS879",
+      "hash_algorithm": "sha256-v1",
+      "idempotency_key": "authority_decision_envelope:01M94R2P0TGGH5ZP74Z44MTRRF",
+      "ledger_id": "cognate-authority",
+      "mmr_leaf_index": 1,
+      "payload": {
+        "authority": [
+          {
+            "authority_id": "auth_01",
+            "subject_actor_ref": "actor:alice"
+          }
+        ],
+        "boundary_record": {
+          "classification": "internal",
+          "compression_notes": [],
+          "excluded_sections": [],
+          "included_sections": [
+            "authority",
+            "transformations"
+          ],
+          "known_omissions": [
+            "policy evaluation detail is in the committed ledger record"
+          ],
+          "limitations": [],
+          "out_of_scope_entities": [],
+          "redactions": [],
+          "scope": "authority decision for one Cognate operation",
+          "unknowns": []
+        },
+        "cep_version": "1.0.0",
+        "completeness_status": "partial",
+        "created_at": "2026-12-06T03:59:03Z",
+        "created_by": "sea-forge-authority",
+        "envelope_id": "env-authority_decision-op-golden",
+        "envelope_kind": "authority_decision",
+        "envelope_version": "1.0",
+        "extensions": {
+          "cep.profile": {
+            "profile_id": "godspeed.authority_decision",
+            "profile_version": "1.0.0"
+          },
+          "godspeed.authority_decision": {
+            "action_request_hash": "sha256:d8ec209e0a47d9f54fd6fddbfa3fabe4d8b32d18f09df5bbda43987125c1f737",
+            "decision": "allow",
+            "decision_id": "auth_01",
+            "identity_binding_hash": "1e55c7e42292f5b45e25d07fad604cbb0642a5b4b8d7f4dc50b9dc5261edde75",
+            "ledger_entry": "01M94R2P0TGGH5ZP74Z44MTRRF",
+            "operation_id": "op-golden",
+            "policy_bundle_hash": "sha256:76a2d67000fc7d109f441d07028e26ce021095fbfdf29dafe0211c6729f1f94a",
+            "request_ref": "env-authority_request-op-golden"
+          }
+        },
+        "lineage_refs": [
+          "env-authority_request-op-golden"
+        ],
+        "omission_status": "marked",
+        "provenance": [
+          {
+            "created_at": "2026-12-06T03:59:03Z",
+            "producer_refs": [
+              "sea-forge-authority"
+            ],
+            "production_method": "authority_evaluation",
+            "provenance_id": "prov-op-golden",
+            "source_system_refs": [
+              "sea-forge"
+            ]
+          }
+        ],
+        "provenance_refs": [
+          "prov-op-golden"
+        ],
+        "scope": {
+          "evaluation_context": "godspeed-authority_decision",
+          "world_ref": "world:demo@sha256:e4df6ec8b46de82bc35a31110725295c2ef489acafafad6c384866597af2fb63"
+        },
+        "transformations": [
+          {
+            "transformation_id": "tr-1",
+            "transformation_type": "capability_invocation"
+          }
+        ],
+        "validation_status": "valid"
+      },
+      "payload_hash": "sha256:d92e008746ad849b256a10d154b9ccf8908dc85a0932c4877e13e8128eb49b9f",
+      "previous_entry_hash": "sha256:50ed8c38fc047ae5dad992b3ad85780c294b5be37134089b2039f390738dae3e",
+      "record_kind": "authority_decision_envelope",
+      "record_ulid": "01M94R2P12DYX1F28E2TZDS879",
+      "subject_refs": [
+        "op-golden",
+        "01M94R2P0TGGH5ZP74Z44MTRRF"
+      ],
+      "version": "0.2",
+      "writer_identity_ref": "sea-forge-cep-authority"
+    },
+    "inclusion": {
+      "leaf_index": 1,
+      "proof_hashes": [
+        "sha256:50ed8c38fc047ae5dad992b3ad85780c294b5be37134089b2039f390738dae3e"
+      ]
+    },
+    "mmr": {
+      "leaf_count": 2,
+      "peaks": [
+        "sha256:e9ef39f2f2e42d8723a542820dc1cfd780363ec8edc1f9d4bc4f90eac6e33aa9"
+      ]
+    }
+  },
+  "request": {
+    "authority": [
+      {
+        "authority_id": "auth-1",
+        "subject_actor_ref": "actor:alice"
+      }
+    ],
+    "boundary_record": {
+      "classification": "internal",
+      "compression_notes": [],
+      "excluded_sections": [],
+      "included_sections": [
+        "authority",
+        "references",
+        "states",
+        "transformations"
+      ],
+      "known_omissions": [
+        "payload content is not carried"
+      ],
+      "limitations": [],
+      "out_of_scope_entities": [],
+      "redactions": [],
+      "scope": "authority request for one Cognate operation",
+      "unknowns": []
+    },
+    "cep_version": "1.0.0",
+    "completeness_status": "partial",
+    "created_at": "2026-10-04T12:00:00Z",
+    "created_by": "cognate",
+    "envelope_id": "env-authority_request-op-golden",
+    "envelope_kind": "authority_request",
+    "envelope_version": "1.0",
+    "extensions": {
+      "cep.profile": {
+        "profile_id": "godspeed.authority_request",
+        "profile_version": "1.0.0"
+      },
+      "godspeed.authority_request": {
+        "correlation_id": "corr-1",
+        "operation_id": "op-golden",
+        "operation_kind": "action",
+        "operation_name": "run.start",
+        "resource_id": "agent.echo"
+      }
+    },
+    "lineage_refs": [],
+    "omission_status": "marked",
+    "provenance": [
+      {
+        "created_at": "2026-10-04T12:00:00Z",
+        "producer_refs": [
+          "cognate"
+        ],
+        "production_method": "governed_operation",
+        "provenance_id": "prov-op-golden",
+        "source_system_refs": [
+          "cognate"
+        ]
+      }
+    ],
+    "provenance_refs": [
+      "prov-op-golden"
+    ],
+    "references": [
+      {
+        "availability_status": "available",
+        "integrity_status": "verifiable",
+        "ref_id": "ref-resource-1",
+        "ref_type": "artifact_id",
+        "target_uri_or_id": "agent.echo"
+      }
+    ],
+    "scope": {
+      "evaluation_context": "cognate-authority_request",
+      "world_ref": "world:demo@sha256:e4df6ec8b46de82bc35a31110725295c2ef489acafafad6c384866597af2fb63"
+    },
+    "states": [
+      {
+        "state_id": "st-1",
+        "state_type": "declared_state",
+        "subject_ref": "run:1"
+      }
+    ],
+    "transformations": [
+      {
+        "transformation_id": "tr-1",
+        "transformation_type": "capability_invocation"
+      }
+    ],
+    "validation_status": "valid"
+  },
+  "trust": {
+    "algorithm": "ed25519",
+    "key_id": "golden-key-v1",
+    "public_key": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+  }
+}
