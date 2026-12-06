@@ -10,25 +10,18 @@ export const ENV_ACTOR = "COGNATE_SEA_FORGE_ACTOR";
 export const ENV_RELAY = "COGNATE_SEA_FORGE_RECEIPT_RELAY";
 export const ENV_SERVER_UID = "COGNATE_SEA_FORGE_SERVER_UID";
 
-/** A decimal uid, or an account name resolved once with `id -u`. Throws if it does not resolve. */
-function resolveServerUid(value: string): number {
-  if (/^[0-9]+$/.test(value)) {
-    const uid = Number(value);
-    if (!Number.isSafeInteger(uid) || uid > 4_294_967_294) throw new Error(`${ENV_SERVER_UID} is not a valid uid: '${value}'`);
-    return uid;
-  }
-  if (!/^[a-z_][a-z0-9_.-]*\$?$/i.test(value)) throw new Error(`${ENV_SERVER_UID} must be a decimal uid or an account name, got '${value}'`);
-  const out = Bun.spawnSync(["id", "-u", "--", value], { stdout: "pipe", stderr: "ignore", env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } });
-  const text = out.stdout.toString().trim();
-  if (out.exitCode !== 0 || !/^[0-9]+$/.test(text)) throw new Error(`${ENV_SERVER_UID} account '${value}' does not resolve to a uid`);
-  return Number(text);
+/** A decimal uid. Account names are not resolved: that would trust `id` on PATH to name the peer. */
+function parseServerUid(value: string): number {
+  const uid = /^[0-9]+$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isSafeInteger(uid) || uid > 4_294_967_294) throw new Error(`${ENV_SERVER_UID} must be a decimal uid, got '${value}'`);
+  return uid;
 }
 
 /**
  * `COGNATE_GOVERNANCE=sea-forge` needs `COGNATE_SEA_FORGE_SOCKET` and `COGNATE_WORLD_REF`
  * (`COGNATE_SEA_FORGE_ACTOR` optionally names the service identity, default `cognate-service`).
  * `COGNATE_SEA_FORGE_RECEIPT_RELAY` (absolute path of the `sea-forge` binary) and `COGNATE_SEA_FORGE_SERVER_UID`
- * (uid or account name of the SEA-Forge server) must be set together or not at all; without them receipts stay refused.
+ * (decimal uid of the SEA-Forge server) must be set together or not at all; without them receipts stay refused.
  * `off` or unset gives `{ mode: "off" }`. Anything else throws.
  */
 export function governanceFromEnv(env: Readonly<Record<string, string | undefined>>): GovernanceOptions {
@@ -46,9 +39,13 @@ export function governanceFromEnv(env: Readonly<Record<string, string | undefine
   const actorId = env[ENV_ACTOR]?.trim();
   const relayPath = env[ENV_RELAY]?.trim();
   const serverUid = env[ENV_SERVER_UID]?.trim();
-  if (Boolean(relayPath) !== Boolean(serverUid)) throw new Error(`${ENV_RELAY} and ${ENV_SERVER_UID} must be set together; refusing to fall back`);
-  if (relayPath && !relayPath.startsWith("/")) throw new Error(`${ENV_RELAY} must be an absolute path`);
-  const receiptRelay = relayPath && serverUid ? { binaryPath: relayPath, serverUid: resolveServerUid(serverUid) } : undefined;
+  // Pairing is by presence: a set but blank value is an error, not "unset".
+  if ((env[ENV_RELAY] !== undefined) !== (env[ENV_SERVER_UID] !== undefined)) throw new Error(`${ENV_RELAY} and ${ENV_SERVER_UID} must be set together; refusing to fall back`);
+  if (relayPath !== undefined && serverUid !== undefined) {
+    if (relayPath === "" || serverUid === "") throw new Error(`${ENV_RELAY} and ${ENV_SERVER_UID} must not be empty when set`);
+    if (!relayPath.startsWith("/")) throw new Error(`${ENV_RELAY} must be an absolute path`);
+  }
+  const receiptRelay = relayPath !== undefined && serverUid !== undefined ? { binaryPath: relayPath, serverUid: parseServerUid(serverUid) } : undefined;
   return {
     mode: "sea-forge",
     worldRef,

@@ -4,6 +4,8 @@
 // NDJSON protocol (`authority_request` verb), and accepts only a response that is demonstrably the decision
 // for *this* request in *this* world. Anything else is `unknown`, which the Governor refuses.
 import { createHash, randomUUID } from "node:crypto";
+import { realpathSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import type { ApprovalReference, ApprovalState, AuthorityClaims, AuthorityReference, GovernanceAuthority, GovernanceConstraint, GovernanceDecision, GovernedOperation } from "./governed-operation.ts";
 
 export interface SeaForgeAuthorityOptions {
@@ -104,7 +106,7 @@ export function parseApprovalStanding(row: unknown): ApprovalStanding | null {
 /** A failed call. Never thrown: `errorClass` is a client class (below) or SEA-Forge's own `error_class`, passed through. */
 export interface AuthorityFailure {
   readonly ok: false;
-  readonly errorClass: "invalid_input" | "not_configured" | "unreachable" | "receipt_peer_unverified" | "receipt_relay_failed" | "invalid_receipt" | "response_too_large" | "malformed_response" | (string & {});
+  readonly errorClass: "invalid_input" | "not_configured" | "unreachable" | "receipt_peer_unverified" | "receipt_relay_failed" | "receipt_relay_untrusted" | "invalid_receipt" | "response_too_large" | "malformed_response" | (string & {});
   readonly error: string;
 }
 export type ApprovalListResult = { readonly ok: true; readonly approvals: ApprovalStanding[]; readonly excluded: number } | AuthorityFailure;
@@ -403,9 +405,13 @@ export type EvidenceReceipt =
   | { readonly ok: true; readonly operationId: string; readonly envelopeId: string; readonly items: number; readonly ledgerEntry: string }
   | { readonly ok: false; readonly errorClass: string; readonly error: string };
 
-/** SEA-Forge's governed acceptance of an operation. Never derived from execution or from RealityTrace's own judgment. */
+/**
+ * SEA-Forge's governed acceptance of an operation over the direct socket, whose peer Bun cannot verify. It is a
+ * governed attempt, never an authentic receipt: `peerVerified` is always `false`. Only `ReceiptResult` from
+ * `settleReceipt` (`peerVerified: true`) is an authentic SEA-Forge receipt.
+ */
 export type SettlementReceipt =
-  | { readonly ok: true; readonly status: "settled" | "unsettled" | "rejected"; readonly final: boolean; readonly replayed: boolean; readonly envelope: Obj; readonly ledgerEntry: string }
+  | { readonly ok: true; readonly peerVerified: false; readonly status: "settled" | "unsettled" | "rejected"; readonly final: boolean; readonly replayed: boolean; readonly envelope: Obj; readonly ledgerEntry: string }
   | { readonly ok: false; readonly errorClass: string; readonly error: string };
 
 /** Accept a settlement response only if it is demonstrably the settlement of this operation in this world. */
@@ -430,12 +436,15 @@ export function interpretSettlement(response: unknown, operationId: string, worl
   if (typeof response.final !== "boolean" || typeof ext.final !== "boolean" || ext.final !== response.final) return refuse("settlement finality disagrees with its packet");
   if (status !== "unsettled" && !response.final) return refuse("settled or rejected settlement must be final");
   if (typeof response.ledger_entry !== "string" || response.ledger_entry.trim().length === 0) return refuse("settlement has no ledger entry");
-  return { ok: true, status, final: response.final, replayed: response.replayed === true, envelope, ledgerEntry: response.ledger_entry };
+  return { ok: true, peerVerified: false, status, final: response.final, replayed: response.replayed === true, envelope, ledgerEntry: response.ledger_entry };
 }
 
-/** A receipt accepted through a verified peer: the SEA-Forge allowlisted projection of one final settlement. */
+/**
+ * A receipt accepted through a peer-verified relay: the SEA-Forge allowlisted projection of one final settlement.
+ * `peerVerified: true` is produced only by `settleReceipt`; it is the sole authentic-receipt signal.
+ */
 export type ReceiptResult =
-  | { readonly ok: true; readonly status: "settled" | "rejected"; readonly final: true; readonly ledgerEntry: string; readonly envelopeId: string; readonly payloadHash: string; readonly receipt: Obj }
+  | { readonly ok: true; readonly peerVerified: true; readonly status: "settled" | "rejected"; readonly final: true; readonly ledgerEntry: string; readonly envelopeId: string; readonly payloadHash: string; readonly receipt: Obj }
   | AuthorityFailure;
 
 const RECEIPT_KEYS = ["representation", "operation_id", "subject_refs", "world_ref", "authority_decision_ref", "issuer", "status", "final", "ledger_id", "ledger_entry", "payload_hash", "envelope_id"] as const;
@@ -472,15 +481,45 @@ export function interpretReceiptProjection(response: unknown, operationId: strin
   const envelopeId = field("envelope_id");
   const prefix = `env-settlement_packet-${operationId}-`;
   if (!envelopeId || !envelopeId.startsWith(prefix) || envelopeId.length === prefix.length) return refuse("receipt envelope does not belong to this operation");
-  return { ok: true, status, final: true, ledgerEntry, envelopeId, payloadHash, receipt: { ...receipt } };
+  return { ok: true, peerVerified: true, status, final: true, ledgerEntry, envelopeId, payloadHash, receipt: { ...receipt } };
+}
+
+/** Thrown before spawning when the relay binary or its directory is not trustworthy. */
+class RelayUntrustedError extends Error {}
+
+/**
+ * The relay is a security boundary: resolve symlinks, then require a regular file and a parent directory that are
+ * each owned by root or the current user and not writable by group or other. Returns the resolved path to spawn.
+ */
+function trustedRelayPath(binaryPath: string): string {
+  if (!binaryPath.startsWith("/")) throw new RelayUntrustedError("receipt relay path must be absolute");
+  let resolved: string;
+  let file: ReturnType<typeof statSync>;
+  let parent: ReturnType<typeof statSync>;
+  try {
+    resolved = realpathSync(binaryPath);
+    file = statSync(resolved);
+    parent = statSync(dirname(resolved));
+  } catch {
+    throw new RelayUntrustedError("receipt relay cannot be resolved");
+  }
+  if (!file.isFile()) throw new RelayUntrustedError("receipt relay is not a regular file");
+  const euid = process.geteuid?.();
+  const owned = (uid: number) => uid === 0 || uid === euid;
+  const closed = (mode: number) => (mode & 0o022) === 0;
+  if (!owned(file.uid) || !closed(file.mode)) throw new RelayUntrustedError("receipt relay must be owned by root or the current user and not group or other writable");
+  if (!owned(parent.uid) || !closed(parent.mode)) throw new RelayUntrustedError("receipt relay directory must be owned by root or the current user and not group or other writable");
+  return resolved;
 }
 
 /**
  * One exchange with the native receipt relay: one NDJSON request on stdin, one JSON line on stdout.
- * Rejects on timeout (the process is killed), nonzero exit, oversize or malformed output. Never logs either stream.
+ * Rejects on timeout (the process is killed), a failed or short stdin write, nonzero exit, oversize or malformed
+ * output. Stdout is read from the first byte, concurrently with the write. Never logs either stream.
  */
 async function exchangeViaRelay(relay: { readonly binaryPath: string; readonly serverUid: number }, socketPath: string, request: unknown, timeoutMs: number, maxBytes: number): Promise<unknown> {
-  const proc = Bun.spawn([relay.binaryPath, "receipt-relay", "--socket", socketPath, "--server-uid", String(relay.serverUid)], { stdin: "pipe", stdout: "pipe", stderr: "ignore", env: {} });
+  const binary = trustedRelayPath(relay.binaryPath);
+  const proc = Bun.spawn([binary, "receipt-relay", "--socket", socketPath, "--server-uid", String(relay.serverUid)], { stdin: "pipe", stdout: "pipe", stderr: "ignore", env: {} });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
@@ -488,13 +527,7 @@ async function exchangeViaRelay(relay: { readonly binaryPath: string; readonly s
       reject(new Error(`receipt relay gave no response within ${timeoutMs} ms`));
     }, timeoutMs);
   });
-  const work = (async () => {
-    try {
-      proc.stdin.write(`${JSON.stringify(request)}\n`);
-      await proc.stdin.end();
-    } catch {
-      // The relay may exit before reading; its exit status decides.
-    }
+  const read = (async () => {
     const chunks: Uint8Array[] = [];
     let total = 0;
     for await (const chunk of proc.stdout as unknown as AsyncIterable<Uint8Array>) {
@@ -505,9 +538,32 @@ async function exchangeViaRelay(relay: { readonly binaryPath: string; readonly s
       }
       chunks.push(chunk);
     }
+    return Buffer.concat(chunks);
+  })();
+  read.catch(() => {});
+  const write = (async () => {
+    const line = Buffer.from(`${JSON.stringify(request)}\n`, "utf8");
+    try {
+      const written = await proc.stdin.write(line);
+      if (written !== line.byteLength) throw new Error("short write");
+      await proc.stdin.end();
+    } catch {
+      proc.kill("SIGKILL");
+      throw new Error("receipt relay stdin write failed");
+    }
+  })();
+  write.catch(() => {});
+  const work = (async () => {
+    await write;
+    const bytes = await read;
     const code = await proc.exited;
     if (code !== 0) throw new Error(`receipt relay exited with status ${code}`);
-    const text = Buffer.concat(chunks).toString("utf8");
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      throw new MalformedResponseError();
+    }
     const newline = text.indexOf("\n");
     if (newline < 0 || newline !== text.length - 1) throw new MalformedResponseError();
     try {
@@ -536,7 +592,9 @@ export class SeaForgeAuthority implements GovernanceAuthority {
     this.explicitActor = options.actor ? { ...options.actor } : undefined;
     this.actor = { ...(options.actor ?? { actor_id: "cognate-service", role: "service" }) };
     this.timeoutMs = options.timeoutMs ?? 5_000;
-    this.maxBytes = options.maxResponseBytes ?? 256 * 1024;
+    const maxBytes = options.maxResponseBytes ?? 256 * 1024;
+    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error("maxResponseBytes must be a finite positive integer");
+    this.maxBytes = maxBytes;
   }
 
   async decide(operation: GovernedOperation, worldRef: string, approval?: ApprovalReference, carry?: CarriedWork, delegation?: SeaForgeDelegation): Promise<GovernanceDecision> {
@@ -651,6 +709,7 @@ export class SeaForgeAuthority implements GovernanceAuthority {
     try {
       response = await exchangeViaRelay(relay, this.options.socketPath, request, this.timeoutMs, this.maxBytes);
     } catch (error) {
+      if (error instanceof RelayUntrustedError) return { ok: false, errorClass: "receipt_relay_untrusted", error: error.message };
       if (error instanceof ResponseTooLargeError) return { ok: false, errorClass: "response_too_large", error: error.message };
       if (error instanceof MalformedResponseError) return { ok: false, errorClass: "malformed_response", error: error.message };
       return { ok: false, errorClass: "receipt_relay_failed", error: error instanceof Error ? error.message : String(error) };

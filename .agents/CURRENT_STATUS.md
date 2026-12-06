@@ -1,16 +1,15 @@
 # Current status
 
-**Status revision:** 102
+**Status revision:** 103
 
-**Stage:** SEA-Forge#117 Cognate half: settlement receipts accepted only through a verified SEA-Forge peer
+**Stage:** SEA-Forge#117 Cognate half: review findings F1-F9 addressed
 
-**Summary:** SeaForgeAuthority.settleReceipt spawns the native `sea-forge receipt-relay --socket --server-uid`, which checks the server peer uid before sending the 4-key authority_settle_receipt request, and accepts only a final, allowlisted receipt projection for the requested operation and world. COGNATE_SEA_FORGE_RECEIPT_RELAY and COGNATE_SEA_FORGE_SERVER_UID (uid or account name) are set together or startup fails; neither set keeps receipts refused (receipt_peer_unverified). Only the receipt exchange uses the relay.
+**Summary:** SeaForgeAuthority.settleReceipt spawns the native `sea-forge receipt-relay --socket --server-uid`, which checks the server peer uid before sending the 4-key authority_settle_receipt request, and accepts only a final, allowlisted receipt projection for the requested operation and world. COGNATE_SEA_FORGE_RECEIPT_RELAY and COGNATE_SEA_FORGE_SERVER_UID (uid or account name) are set together or startup fails; neither set keeps receipts refused (receipt_peer_unverified). Only the receipt exchange uses the relay. Review fixes: peerVerified literal separates authentic receipts (settleReceipt) from governed attempts (settle); relay binary trust check (receipt_relay_untrusted); decimal uid only; stdin write checked and stdout read concurrently; fatal UTF-8 decode; presence-based env pairing; interpretReceiptProjection no longer exported.
 
 **Verified:**
 
 - bun run typecheck: exit 0
-- receipt-relay.test.ts + governance-env.test.ts red first (15 fail), then green with sea-forge-authority and settlement-receipt suites: 84 pass / 0 fail / 3 skip
-- live relay test skipped unless SEA_FORGE_RELAY_LIVE=1 with a real binary, uid and socket
+- receipt-relay, governance-env, sea-forge-authority, settlement-receipt, governance-escalation, governed-operation suites: 123 pass / 0 fail / 3 skip
 
 **Limits:**
 

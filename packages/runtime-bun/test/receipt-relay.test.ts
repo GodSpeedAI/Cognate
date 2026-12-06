@@ -1,9 +1,10 @@
 // Settlement receipts are accepted only through a native relay that verified the SEA-Forge server peer (SEA-Forge#117).
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SeaForgeAuthority } from "../src/index.ts";
+import * as api from "../src/index.ts";
+import { interpretSettlement, SeaForgeAuthority } from "../src/index.ts";
 
 const WORLD = `world:demo@sha256:${"a".repeat(64)}`;
 const dir = mkdtempSync(join(tmpdir(), "cognate-relay-"));
@@ -52,7 +53,7 @@ describe("settleReceipt through a verified peer", () => {
   });
 
   test("a relay binary that does not exist is a refusal", async () => {
-    expect(await authority(join(dir, "missing")).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "receipt_relay_failed" });
+    expect(await authority(join(dir, "missing")).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "receipt_relay_untrusted" });
   });
 
   test("(d) a hanging relay times out, is killed, and is refused", async () => {
@@ -122,6 +123,89 @@ const bin = process.env.COGNATE_SEA_FORGE_RECEIPT_RELAY;
 const sock = process.env.COGNATE_SEA_FORGE_SOCKET ?? "/run/godspeed-sea-forge/sea-forge.sock";
 const uid = Number(process.env.COGNATE_SEA_FORGE_SERVER_UID);
 const liveReady = live && bin !== undefined && existsSync(bin) && existsSync(sock) && Number.isInteger(uid);
+describe("review findings", () => {
+  test("F1: only settleReceipt yields peerVerified true; the direct-socket settlement is a governed attempt", async () => {
+    const accepted = await authority(echoing(projection("op-1")).path).settleReceipt("op-1", WORLD);
+    expect(accepted).toMatchObject({ ok: true, peerVerified: true });
+    const direct = interpretSettlement({
+      ok: true, status: "settled", final: true, replayed: false, ledger_entry: "01ENTRY",
+      envelope: { envelope_kind: "settlement_packet", envelope_id: "env-s", cep_version: "1.0.0", envelope_version: "1.0", created_at: "2026-01-01T00:00:00Z", created_by: "sea-forge-authority", scope: { world_ref: WORLD },
+        extensions: { "cep.profile": { profile_id: "godspeed.settlement_packet", profile_version: "1.0.0" }, "godspeed.settlement_packet": { operation_id: "op-1", overall_status: "settled", final: true } } },
+    }, "op-1", WORLD);
+    expect(direct).toMatchObject({ ok: true, peerVerified: false });
+  });
+
+  test("F8: the projection interpreter is not a public export", () => {
+    expect((api as Record<string, unknown>).interpretReceiptProjection).toBeUndefined();
+  });
+
+  describe("F2: the relay binary must be trusted before it is spawned", () => {
+    const refused = async (path: string) => expect(await authority(path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "receipt_relay_untrusted" });
+    const good = () => echoing(projection("op-1")).path;
+
+    test("a trusted file (owned by us, not group or other writable) is spawned", async () => {
+      expect(await authority(good()).settleReceipt("op-1", WORLD)).toMatchObject({ ok: true });
+    });
+    test("group or other writable file", async () => {
+      for (const mode of [0o775, 0o757, 0o777]) {
+        const path = good();
+        chmodSync(path, mode);
+        await refused(path);
+      }
+    });
+    test("group or other writable parent directory", async () => {
+      for (const mode of [0o770, 0o707]) {
+        const sub = join(dir, `sub-${n++}`);
+        mkdirSync(sub);
+        const path = join(sub, "relay");
+        writeFileSync(path, readFileSync(good()), { mode: 0o755 });
+        chmodSync(sub, mode);
+        await refused(path);
+        chmodSync(sub, 0o700);
+      }
+    });
+    test("a relative path, a missing file, a directory", async () => {
+      await refused("relay");
+      await refused(join(dir, "does-not-exist"));
+      await refused(dir);
+    });
+    test("a symlink is resolved and the target is what gets checked", async () => {
+      const target = good();
+      chmodSync(target, 0o777);
+      const link = join(dir, `link-${n++}`);
+      symlinkSync(target, link);
+      await refused(link);
+    });
+    test("a root-owned, non-writable binary in a root-owned directory is trusted", async () => {
+      const result = await authority("/usr/bin/true").settleReceipt("op-1", WORLD);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.errorClass).not.toBe("receipt_relay_untrusted");
+    });
+  });
+
+  test("F5: a relay that closes stdin and fails is a refusal, never a throw", async () => {
+    const r = fakeRelay("exec 0<&-; exit 1");
+    expect(await authority(r.path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "receipt_relay_failed" });
+  });
+
+  test("F6: maxResponseBytes must be a finite positive integer", () => {
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) expect(() => new SeaForgeAuthority({ socketPath: "/x", maxResponseBytes: bad }), String(bad)).toThrow(/maxResponseBytes/);
+    expect(() => new SeaForgeAuthority({ socketPath: "/x", maxResponseBytes: 1024 })).not.toThrow();
+  });
+
+  test("F6: the byte limit applies from the first byte, even before a newline or exit", async () => {
+    const r = fakeRelay("head -c 300000 /dev/zero | tr '\\0' 'a'; exec sleep 30");
+    const started = Date.now();
+    expect(await authority(r.path, 10_000).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "response_too_large" });
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  test("F7: invalid UTF-8 output is malformed_response", async () => {
+    const r = fakeRelay("printf '\\377\\376\\n'");
+    expect(await authority(r.path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "malformed_response" });
+  });
+});
+
 describe("live receipt relay", () => {
   if (!liveReady) test.skip(`skipped: set SEA_FORGE_RELAY_LIVE=1 with an existing COGNATE_SEA_FORGE_RECEIPT_RELAY binary, COGNATE_SEA_FORGE_SERVER_UID and a live socket (${sock})`, () => {});
   else test("the real relay refuses an operation SEA-Forge has not settled, without accepting anything", async () => {
