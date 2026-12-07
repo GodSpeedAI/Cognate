@@ -12,6 +12,13 @@ export interface ProjectionWrite {
 }
 
 /**
+ * The standing of an event, in the vocabulary SEA-Forge's RealityTrace already uses for its own security
+ * records (SEA-Forge `crates/sea-forge-realitytrace/src/lib.rs:332-356`), so one record read in either place
+ * means the same thing. `claim` establishes nothing; `legacy` cannot be established from what was recorded.
+ */
+export type Standing = "decision" | "enforcement" | "observation" | "claim" | "legacy";
+
+/**
  * A deterministic derivation from events (spec §11). `apply` must depend only on the event and state:
  * nondeterministic inputs (clock, randomness, model output, remote responses) must already be recorded as events.
  */
@@ -19,7 +26,16 @@ export interface Projection {
   readonly name: string;
   /** Code version; a stored checkpoint with another version must be rebuilt, never silently reinterpreted. */
   readonly version: string;
-  apply(event: StoredEvent, state: ProjectionState): readonly ProjectionWrite[] | Promise<readonly ProjectionWrite[]>;
+  /**
+   * `standing` is present only when the host configured a standing resolver on the runner: it is the fold's
+   * own derivation of the event's origin, and a projection that establishes state from an event is expected
+   * to refuse when the standing is `claim` or `legacy`. Absent for a host that has not opted in.
+   */
+  apply(
+    event: StoredEvent,
+    state: ProjectionState,
+    standing?: Standing,
+  ): readonly ProjectionWrite[] | Promise<readonly ProjectionWrite[]>;
 }
 
 export type CatchUpResult =

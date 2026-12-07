@@ -1,0 +1,78 @@
+// SLP slice 1 (decision 13/14): the fold derives each event's standing once, from the resolver the host
+// supplies, and hands it to the projection. A projection that cannot tell a claim from a decision cannot
+// refuse to establish state from it.
+import { afterEach, describe, expect, test } from "bun:test";
+import { event } from "@godspeedai/cognate-events/conformance";
+import type { DurableStore, StoredEvent } from "@godspeedai/cognate-events";
+import { storeCases } from "../../../tests/support/stores.ts";
+import { ProjectionRunner, type Projection, type Standing } from "../src/index.ts";
+
+/** Records the standing each event was folded under, and writes it to a row so the test reads it through the runner. */
+function standingRecorder(): Projection & { seen: (Standing | undefined)[] } {
+  const projection = {
+    name: "standing",
+    version: "1",
+    seen: [] as (Standing | undefined)[],
+    apply(e: StoredEvent, _state: { get(key: string): unknown }, standing?: Standing) {
+      projection.seen.push(standing);
+      return [{ key: `row:${e.eventId}`, value: (standing ?? "none") as string }];
+    },
+  };
+  return projection;
+}
+
+async function append(store: DurableStore, stream: string, ...payloads: Record<string, unknown>[]) {
+  const version = await store.streamVersion(stream);
+  await store.commit({ appends: [{ streamId: stream, expectedVersion: version, events: payloads.map((p) => event("money.moved", p as never)) }] });
+}
+
+for (const storeCase of storeCases) {
+  describe(`standing at the fold on ${storeCase.name}`, () => {
+    const cleanups: (() => Promise<void>)[] = [];
+    afterEach(async () => {
+      for (const cleanup of cleanups.splice(0)) await cleanup();
+    });
+    const open = async () => {
+      const handle = await storeCase.open();
+      cleanups.push(handle.dispose);
+      return handle;
+    };
+
+    test("a projection receives the standing the resolver derived for each event", async () => {
+      const { store } = await open();
+      const projection = standingRecorder();
+      const runner = new ProjectionRunner(store, projection, { standing: () => "claim" });
+      await append(store, "s1", { amount: 1 }, { amount: 2 });
+
+      const result = await runner.catchUp();
+      expect(result.status).toBe("ok");
+      expect(projection.seen).toEqual(["claim", "claim"]);
+
+      const rows = await store.listProjection("standing");
+      expect(rows.map((row) => row.value)).toEqual(["claim", "claim"]);
+    });
+
+    test("a rebuild derives standing again for every replayed event", async () => {
+      const { store } = await open();
+      const projection = standingRecorder();
+      const runner = new ProjectionRunner(store, projection, { standing: () => "claim" });
+      await append(store, "s1", { amount: 1 }, { amount: 2 });
+      await runner.catchUp();
+
+      projection.seen.length = 0;
+      expect((await runner.rebuild()).status).toBe("ok");
+      // Replay is judged by the event's origin, never by the age of the record: the resolver runs again.
+      expect(projection.seen).toEqual(["claim", "claim"]);
+    });
+
+    test("without a resolver the projection receives no standing, so an existing consumer is unchanged", async () => {
+      const { store } = await open();
+      const projection = standingRecorder();
+      const runner = new ProjectionRunner(store, projection);
+      await append(store, "s1", { amount: 1 });
+
+      expect((await runner.catchUp()).status).toBe("ok");
+      expect(projection.seen).toEqual([undefined]);
+    });
+  });
+}
