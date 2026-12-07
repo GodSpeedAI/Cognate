@@ -30,7 +30,9 @@ export interface SeaForgeAuthorityOptions {
   readonly receiptRelay?: { readonly binaryPath: string; readonly serverUid: number };
   /**
    * Verify every granting decision against the gateway's signed ledger proof (SEA-Forge#190). `publishedPath` is the
-   * gateway's `ledger-trust.json`; `pinPath` is Cognate's own copy, written on first use (0600) and trusted after.
+   * gateway's trust file, `<socket file name>.ledger-trust.json` beside the socket (for example
+   * `sea-forge.sock.ledger-trust.json`; the whole file name is used so sockets sharing a stem cannot collide);
+   * `pinPath` is Cognate's own copy, written on first use (0600) and trusted after.
    * An allow whose proof is missing, unavailable or invalid becomes `unknown`. Without this option decisions are
    * accepted as before and `decisionVerified` is `false`.
    */
