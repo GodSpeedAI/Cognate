@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-local-v0.12.0...cognate-provider-local-v0.13.0) (2026-12-06)
+
+
+### Miscellaneous Chores
+
+* **cognate-provider-local:** Synchronize cognate SDK packages versions
+
 ## [0.12.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-local-v0.11.0...cognate-provider-local-v0.12.0) (2026-12-06)
 
 
