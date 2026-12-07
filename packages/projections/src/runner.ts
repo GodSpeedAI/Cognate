@@ -1,9 +1,15 @@
 import { CheckpointConflictError, type DurableStore, type Json, type StoredEvent } from "@godspeedai/cognate-events";
-import type { CatchUpResult, Projection, ProjectionState } from "./types.ts";
+import type { CatchUpResult, Projection, ProjectionState, Standing } from "./types.ts";
 
 export interface ProjectionRunnerOptions {
   /** Events read and committed per batch (default 256). */
   readonly batchSize?: number;
+  /**
+   * Derive each event's standing from what the runtime recorded about its origin. Configured by a host that
+   * enforces producer authority; without it the fold behaves exactly as before and passes no standing.
+   * Called once per event, so every path (catch-up, retry, rebuild, live) derives it the same way.
+   */
+  readonly standing?: (event: StoredEvent) => Standing;
 }
 
 interface Failure {
@@ -28,6 +34,7 @@ export class ProjectionRunner {
   private readonly store: DurableStore;
   private readonly projection: Projection;
   private readonly batchSize: number;
+  private readonly standing?: (event: StoredEvent) => Standing;
 
   /** Serializes every run (manual catchUp/retry/rebuild and live-triggered runs) so they never overlap. */
   private queue: Promise<unknown> = Promise.resolve();
@@ -39,6 +46,7 @@ export class ProjectionRunner {
     this.store = store;
     this.projection = projection;
     this.batchSize = options.batchSize ?? 256;
+    this.standing = options.standing;
   }
 
   /** Apply every event after the checkpoint; stop at the first failure without advancing past it. */
@@ -161,7 +169,11 @@ export class ProjectionRunner {
 
     for (const event of events) {
       try {
-        const eventWrites = await this.projection.apply(event, stateReader);
+        // Two arguments when no resolver is configured, so an existing consumer's `apply` is called exactly as
+        // before: the enforcement option must not change the shape of an ungoverned call.
+        const eventWrites = this.standing
+          ? await this.projection.apply(event, stateReader, this.standing(event))
+          : await this.projection.apply(event, stateReader);
         for (const write of eventWrites) {
           if (write.value === null) localState.delete(write.key);
           else localState.set(write.key, write.value);
