@@ -65,6 +65,32 @@ for (const storeCase of storeCases) {
       expect(projection.seen).toEqual(["claim", "claim"]);
     });
 
+    test("an ungoverned consumer's apply is called with two arguments, and a governed one with three", async () => {
+      const { store } = await open();
+      const arities: number[] = [];
+      const projection: Projection = {
+        name: "arity",
+        version: "1",
+        apply(e: StoredEvent, _state: { get(key: string): unknown }, ...rest: unknown[]) {
+          arities.push(rest.length);
+          return [{ key: `row:${e.eventId}`, value: 1 }];
+        },
+      };
+      await append(store, "s1", { amount: 1 });
+
+      await new ProjectionRunner(store, {
+        ...projection,
+        name: "arity-plain",
+        version: "1",
+      }).catchUp();
+      expect(arities).toEqual([0]);
+
+      arities.length = 0;
+      await new ProjectionRunner(store, { ...projection, name: "arity-governed", version: "1" }, { standing: () => "claim" }).catchUp();
+      expect(arities).toEqual([1]);
+    });
+
+
     test("without a resolver the projection receives no standing, so an existing consumer is unchanged", async () => {
       const { store } = await open();
       const projection = standingRecorder();

@@ -169,7 +169,11 @@ export class ProjectionRunner {
 
     for (const event of events) {
       try {
-        const eventWrites = await this.projection.apply(event, stateReader, this.standing?.(event));
+        // Two arguments when no resolver is configured, so an existing consumer's `apply` is called exactly as
+        // before: the enforcement option must not change the shape of an ungoverned call.
+        const eventWrites = this.standing
+          ? await this.projection.apply(event, stateReader, this.standing(event))
+          : await this.projection.apply(event, stateReader);
         for (const write of eventWrites) {
           if (write.value === null) localState.delete(write.key);
           else localState.set(write.key, write.value);
