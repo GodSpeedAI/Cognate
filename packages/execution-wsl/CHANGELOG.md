@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-wsl-v0.14.0...cognate-execution-wsl-v0.15.0) (2026-12-08)
+
+
+### Miscellaneous Chores
+
+* **cognate-execution-wsl:** Synchronize cognate SDK packages versions
+
 ## [0.14.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-wsl-v0.13.0...cognate-execution-wsl-v0.14.0) (2026-12-08)
 
 
