@@ -11,7 +11,61 @@ const response = (metadata, status = 200) => new Response(JSON.stringify(metadat
   status,
   headers: { "content-type": "application/json" },
 });
+// What a real registry returns for a published tarball; the gate now requires it.
+// Encode a scoped name the way the registry URL does: one "@scope%2fname", not a blanket replace.
+const encodedName = (name) => (name.startsWith("@") ? `${name.slice(0, name.indexOf("/"))}%2f${name.slice(name.indexOf("/") + 1)}` : name);
+const integrity = `sha512-${"A".repeat(86)}==`;
+const meta = (fields) => ({ ...fields, dist: { integrity } });
 const entries = (count = 45) => Array.from({ length: count }, (_, index) => ({ name: `@godspeedai/release-test-${index}` }));
+
+// Partial publication: one package of the closure never appears, or appears without usable integrity metadata, or at
+// the wrong source revision. A release must never be reported complete in any of those states — this is the exact
+// failure that left 0.13.0 on the registry with an unreleased-looking closure.
+test("an incomplete dependency closure fails the gate and names the missing package", async () => {
+  const packages = entries(3);
+  const absent = packages[1].name;
+  // A clock that advances past the retry window after the first pass, so the gate settles instead of retrying forever.
+  let clock = 0;
+  const error = await verifySdkPublication({
+    packages, version, head, now: () => (clock += 10), sleep: async () => {}, retryWindowMs: 1, initialRetryDelayMs: 1,
+    async fetchImpl(url) {
+      if (url.includes(encodedName(absent))) return response({}, 404);
+      const target = packages.find((item) => url.endsWith(`${encodedName(item.name)}/${version}`));
+      return response(meta({ name: target?.name, version, gitHead: head }));
+    },
+  }).catch((failure) => failure);
+  expect(error).toBeInstanceOf(Error);
+  expect(error.message).toContain(absent);
+});
+
+test("a package published without tarball integrity metadata is not a complete release", async () => {
+  const packages = entries(2);
+  const error = await verifySdkPublication({
+    packages, version, head,
+    async fetchImpl(url) {
+      const target = packages.find((item) => url.endsWith(`${encodedName(item.name)}/${version}`));
+      const bare = { name: target?.name, version, gitHead: head };
+      // The version endpoint answers, so "the package exists" is true — but it cannot be installed reproducibly.
+      return response(target?.name === packages[1].name ? bare : meta(bare));
+    },
+  }).catch((failure) => failure);
+  expect(error).toBeInstanceOf(Error);
+  expect(error.message).toContain("integrity");
+});
+
+test("a package published from a different source revision is not a complete release", async () => {
+  const packages = entries(2);
+  const otherHead = "b".repeat(40);
+  const error = await verifySdkPublication({
+    packages, version, head,
+    async fetchImpl(url) {
+      const target = packages.find((item) => url.endsWith(`${encodedName(item.name)}/${version}`));
+      return response(meta({ name: target?.name, version, gitHead: target?.name === packages[0].name ? otherHead : head }));
+    },
+  }).catch((failure) => failure);
+  expect(error).toBeInstanceOf(Error);
+  expect(error.message).toContain("gitHead");
+});
 
 test("public npm receipts verify all 45 packages with no more than five in flight", async () => {
   let active = 0;
@@ -25,8 +79,8 @@ test("public npm receipts verify all 45 packages with no more than five in fligh
       seen.push(url);
       await new Promise((resolve) => setTimeout(resolve, 1));
       active--;
-      const expected = entries().find((item) => url.endsWith(`${item.name.replace("/", "%2f")}/${version}`));
-      return response({ name: expected?.name, version, gitHead: head });
+      const expected = entries().find((item) => url.endsWith(`${encodedName(item.name)}/${version}`));
+      return response(meta({ name: expected?.name, version, gitHead: head }));
     },
   });
   expect(receipt).toMatchObject({ registry: PUBLIC_NPM_REGISTRY, version, gitHead: head, verifiedCount: 45 });
@@ -48,11 +102,11 @@ test("temporary registry 404 retries and accepts the exact version once visible"
     maxRetryDelayMs: 20,
     async fetchImpl() {
       attempts++;
-      return attempts === 1 ? response({}, 404) : response({ name: "@godspeedai/late-visible", version, gitHead: head });
+      return attempts === 1 ? response({}, 404) : response(meta({ name: "@godspeedai/late-visible", version, gitHead: head }));
     },
   });
   expect(attempts).toBe(2);
-  expect(receipt.packages[0]).toEqual({ name: "@godspeedai/late-visible", version, gitHead: head });
+  expect(receipt.packages[0]).toEqual({ name: "@godspeedai/late-visible", version, gitHead: head, integrity });
 });
 
 test("temporary registry request timeout retries before accepting the exact receipt", async () => {
@@ -63,11 +117,11 @@ test("temporary registry request timeout retries before accepting the exact rece
     sleep: async () => {},
     async fetchImpl() {
       attempts++;
-      return attempts === 1 ? response({}, 408) : response({ name: "@godspeedai/retry-after-timeout", version, gitHead: head });
+      return attempts === 1 ? response({}, 408) : response(meta({ name: "@godspeedai/retry-after-timeout", version, gitHead: head }));
     },
   });
   expect(attempts).toBe(2);
-  expect(receipt.packages[0]).toEqual({ name: "@godspeedai/retry-after-timeout", version, gitHead: head });
+  expect(receipt.packages[0]).toEqual({ name: "@godspeedai/retry-after-timeout", version, gitHead: head, integrity });
 });
 
 test("public receipt requests omit credentials and reject registry redirects", async () => {
@@ -76,7 +130,7 @@ test("public receipt requests omit credentials and reject registry redirects", a
     packages: [{ name: "@godspeedai/no-redirect" }], version, head,
     async fetchImpl(_url, options) {
       requestOptions = options;
-      return response({ name: "@godspeedai/no-redirect", version, gitHead: head });
+      return response(meta({ name: "@godspeedai/no-redirect", version, gitHead: head }));
     },
   });
   expect(receipt.verifiedCount).toBe(1);
@@ -112,10 +166,10 @@ test("permanently missing first-wave packages do not starve later registry check
     initialRetryDelayMs: 10,
     maxRetryDelayMs: 10,
     async fetchImpl(url) {
-      const target = entries().find((item) => url.endsWith(`${item.name.replace("/", "%2f")}/${version}`));
+      const target = entries().find((item) => url.endsWith(`${encodedName(item.name)}/${version}`));
       checked.add(target?.name);
       if (Number(target?.name?.split("-").at(-1)) < 5) return response({}, 404);
-      return response({ name: target?.name, version, gitHead: head });
+      return response(meta({ name: target?.name, version, gitHead: head }));
     },
   })).rejects.toThrow("Public npm verification failed for 5/45 package(s)");
   expect(checked.size).toBe(45);
@@ -126,7 +180,7 @@ test("wrong version, wrong gitHead and malformed registry metadata fail closed",
   const packageName = "@godspeedai/wrong-receipt";
   await expect(verifySdkPublication({
     packages: [{ name: packageName }], version, head,
-    async fetchImpl() { return response({ name: packageName, version: "0.4.0", gitHead: head }); },
+    async fetchImpl() { return response(meta({ name: packageName, version: "0.4.0", gitHead: head })); },
   })).rejects.toThrow("different package name or version");
   await expect(verifySdkPublication({
     packages: [{ name: packageName }], version, head,
@@ -141,15 +195,13 @@ test("wrong version, wrong gitHead and malformed registry metadata fail closed",
 test("release target loading derives the complete linked package set and exact version", async () => {
   const root = fileURLToPath(new URL("../", import.meta.url));
   const targets = await loadReleaseTargets(root);
+  // The expected size comes from the config, not a literal: a hard-coded count is a hand-kept inventory that goes
+  // stale the moment a package is added, which is the defect this gate exists to prevent.
+  const config = JSON.parse(await readFile(new URL("../release-please-config.json", import.meta.url), "utf8"));
+  const expected = Object.keys(config.packages).length;
   expect(targets.version).toMatch(/^\d+\.\d+\.\d+/);
-  // The release set is the declared one: every package the release config lists, and nothing else.
-  const declared = Object.keys(
-    JSON.parse(await readFile(new URL("../release-please-config.json", import.meta.url), "utf8")).packages,
-  );
-  expect(targets.packages).toHaveLength(declared.length);
-  expect(targets.packages).toHaveLength(46);
-  expect(new Set(targets.packages.map((item) => item.name)).size).toBe(46);
-  expect(new Set(declared).size).toBe(46);
+  expect(targets.packages).toHaveLength(expected);
+  expect(new Set(targets.packages.map((item) => item.name)).size).toBe(expected);
 });
 
 test("release-created workflow runs the publication gate and fails when publishing was disabled", async () => {
@@ -170,4 +222,32 @@ test("release-created workflow runs the publication gate and fails when publishi
   expect(invokeGate("false", "skipped").status).not.toBe(0);
   expect(invokeGate("true", "failure").status).not.toBe(0);
   expect(invokeGate("true", "success").status).toBe(0);
+});
+
+// The release is consumable only if a clean install resolves the whole closure at the released version. These model
+// resolution without a network: the installer returns what a registry would have produced.
+import { closureMismatches, verifyClosureInstall } from "../scripts/verify-closure-install.mjs";
+
+test("a clean install that resolves the whole closure passes", async () => {
+  const packages = entries(3);
+  const result = await verifyClosureInstall({
+    packages, version,
+    installer: async () => Object.fromEntries(packages.map((target) => [target.name, version])),
+  });
+  expect(result).toEqual({ version, installedCount: 3 });
+});
+
+test("a clean install missing one package of the closure is not a consumable release", async () => {
+  const packages = entries(3);
+  const installed = Object.fromEntries(packages.slice(1).map((target) => [target.name, version]));
+  const error = await verifyClosureInstall({ packages, version, installer: async () => installed }).catch((failure) => failure);
+  expect(error).toBeInstanceOf(Error);
+  expect(error.message).toContain(packages[0].name);
+  expect(error.message).toContain("not installed");
+});
+
+test("a clean install that resolves a different version is not a consumable release", async () => {
+  const packages = entries(2);
+  const installed = { [packages[0].name]: version, [packages[1].name]: "0.4.9" };
+  expect(closureMismatches(packages, version, installed)).toEqual([`${packages[1].name}: installed 0.4.9 (expected ${version})`]);
 });

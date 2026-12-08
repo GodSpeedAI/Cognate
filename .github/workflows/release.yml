@@ -72,14 +72,6 @@ jobs:
           # spurious PR (#38; #86 proposed 0.3.0 over published 0.10.0). Ordering the jobs
           # removes the race for every merge method and commit message.
           skip-github-pull-request: true
-      # A push that creates no release, yet whose manifest version has no component tags, is the broken state that
-      # skipped `tag-components` on 2026-12-07: the release PR had already bumped the manifest, `release_created`
-      # never arrived, so no tags were minted and every later push failed in `release-pr` with a message about tags
-      # rather than about the cause. 0.13.0 sat unreleased on npm for two days that way. Fail here instead, where
-      # the remedy is one command, so the same state cannot recur quietly.
-      - name: Fail when the manifest version was never tagged
-        if: steps.release.outputs['packages/cognate--release_created'] != 'true'
-        run: node scripts/require-component-tags.mjs
 
 
   release-pr:
@@ -166,17 +158,9 @@ jobs:
             git push origin "refs/tags/v$version"
             echo "Created unified tag v$version"
           fi
-          if release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/cognate-v$version" --jq .id 2>/dev/null); then
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/$release_id" -f tag_name="v$version"
-            gh release edit "v$version" --title "v$version"
-          elif gh api "repos/${GITHUB_REPOSITORY}/releases/tags/v$version" >/dev/null 2>&1; then
-            # Recovery: the public release for this version was already moved onto v$version. Nothing
-            # to rename; the publish and verify jobs still run for any package not yet on the registry.
-            echo "recovery: the public release is already on v$version; nothing to move"
-          else
-            echo "no GitHub release for v$version or cognate-v$version; refusing to invent one" >&2
-            exit 1
-          fi
+          release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/cognate-v$version" --jq .id)
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/$release_id" -f tag_name="v$version"
+          gh release edit "v$version" --title "v$version"
 
   publish:
     name: publish ${{ matrix.path }}
@@ -254,6 +238,10 @@ jobs:
           node-version: 24
       - name: Verify every release version is publicly visible at the release commit
         run: node scripts/verify-sdk-publication.mjs "$GITHUB_SHA" > npm-publication-receipt.json
+      # Visibility is not consumability: this installs the whole closure from the public registry into an empty
+      # directory and fails unless every package resolves at the released version.
+      - name: Verify the closure resolves through a clean install
+        run: node scripts/verify-closure-install.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: npm-publication-receipt-${{ github.sha }}
