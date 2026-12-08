@@ -1,5 +1,5 @@
-// SLP slice 1 (decision 13/14): the fold derives each event's standing once, from the resolver the host
-// supplies, and hands it to the projection. A projection that cannot tell a claim from a decision cannot
+// SLP (decision 13/14/19): the fold derives each event's standing once, from what the runtime recorded about the
+// event's origin, and hands it to the projection. A projection that cannot tell a claim from a decision cannot
 // refuse to establish state from it.
 import { afterEach, describe, expect, test } from "bun:test";
 import { event } from "@godspeedai/cognate-events/conformance";
@@ -110,7 +110,7 @@ for (const storeCase of storeCases) {
       expect(projection.seen).toEqual(["claim", "decision", undefined]);
     });
 
-    test("without a resolver the projection receives no standing, so an existing consumer is unchanged", async () => {
+    test("a record written before the runtime recorded standing gets none, so it is applied as before", async () => {
       const { store } = await open();
       const projection = standingRecorder();
       const runner = new ProjectionRunner(store, projection);

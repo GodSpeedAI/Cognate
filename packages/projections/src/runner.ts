@@ -1,5 +1,5 @@
 import { CheckpointConflictError, type DurableStore, type Json, type StoredEvent } from "@godspeedai/cognate-events";
-import type { CatchUpResult, Projection, ProjectionState, Standing } from "./types.ts";
+import { STANDINGS, type CatchUpResult, type Projection, type ProjectionState, type Standing } from "./types.ts";
 
 export interface ProjectionRunnerOptions {
   /** Events read and committed per batch (default 256). */
@@ -12,14 +12,12 @@ export interface ProjectionRunnerOptions {
   readonly standing?: (event: StoredEvent) => Standing;
 }
 
-const STANDINGS: readonly Standing[] = ["decision", "enforcement", "observation", "claim", "legacy"];
-
 /**
  * The standing the runtime recorded for this event, or undefined when the event predates the field. Read from
  * metadata rather than the payload: the runtime writes it after spreading anything the caller supplied, so it is
  * the one value an emitter cannot choose.
  */
-export const recordedStanding = (event: StoredEvent): Standing | undefined => {
+const recordedStanding = (event: StoredEvent): Standing | undefined => {
   const value = (event.metadata as { standing?: unknown } | undefined)?.standing;
   return typeof value === "string" && (STANDINGS as readonly string[]).includes(value) ? (value as Standing) : undefined;
 };
