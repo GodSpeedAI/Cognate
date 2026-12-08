@@ -140,7 +140,11 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
 
   // Appends are serialized so concurrent RunContext calls cannot race on the stream version.
   let writes: Promise<unknown> = Promise.resolve();
-  const append = (event: { eventType: string; payload: Json; metadata: { [key: string]: Json }; semanticRef?: SemanticRef | null; componentId?: string | null; fiberId?: string | null }, lifecycle?: { readonly expectedVersion: number; readonly eventType: string; readonly payload: Json; readonly metadata: { [key: string]: Json } }): Promise<StoredEvent> => {
+  // `origin` separates what the agent asked the runtime to record from what the runtime records about the run.
+  // A decision applies only to agent-origin events; the default is agent, so a new internal path fails closed
+  // (it is decided) unless it opts out explicitly. Runtime-owned writes — the terminal, whose refusal would
+  // strand a run as active forever — are the only sites that pass "runtime".
+  const append = (event: { eventType: string; payload: Json; metadata: { [key: string]: Json }; semanticRef?: SemanticRef | null; componentId?: string | null; fiberId?: string | null }, lifecycle?: { readonly expectedVersion: number; readonly eventType: string; readonly payload: Json; readonly metadata: { [key: string]: Json } }, origin: "agent" | "runtime" = "agent"): Promise<StoredEvent> => {
     const run = writes.then(async () => {
       // A progress commit is fenced on the lifecycle revision it guarded at: a control that lands in between moves it, the
       // commit conflicts and the guard is taken again.
@@ -166,10 +170,12 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
           ...(event.fiberId ? { fiberId: event.fiberId } : {}),
         };
         try {
-          // Producer authority (SLP): every run append is decided before the write, by the governor's local
-          // emission rule, against the principal the runtime recorded. A refusal throws here, so nothing is
-          // committed and there is no stored event for a later replay to promote into authority.
-          if (core.eventAuthority === "enforce") {
+          // Producer authority (SLP): an event the agent asked for is decided before the write, by the governor's
+          // local emission rule, against the principal the runtime recorded. A refusal throws here, so nothing is
+          // committed and there is no stored event for a later replay to promote into authority. The runtime's own
+          // terminal is exempt because a refused terminal would leave the run active forever; the run's outcome is
+          // a fact the runtime establishes, not something the agent may withhold.
+          if (core.eventAuthority === "enforce" && origin === "agent") {
             const emission = core.governor.decideEmission({
               caller: { actor: recordedActor, tenant: view.tenant },
               eventType: envelope.eventType,
@@ -627,7 +633,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
         terminal = { expectedVersion: lifecycle.control.length, eventType: `assignment.${finish.name}`, payload: payload as unknown as Json, metadata: assignmentMetadata(finish.name) };
       }
       try {
-        await append(runTerminal, terminal);
+        await append(runTerminal, terminal, "runtime");
         return "done";
       } catch (error) {
         if (error instanceof LifecycleConflict) continue;

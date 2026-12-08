@@ -52,9 +52,8 @@ describe("producer authority at the emission seam", () => {
   test("the decision is made against the principal the runtime recorded, not one the payload claims", async () => {
     const seen: string[] = [];
     await runOnce({ eventAuthority: "enforce" }, { seen });
-    // Every run append is decided, the terminal included; the identity is always the recorded one.
-    expect(seen[0]).toBe("operator-1|agent.echo|workbench.task.created");
-    expect(seen.every((entry) => entry.startsWith("operator-1|agent.echo|"))).toBe(true);
+    // Exactly the agent-origin emit: the runtime's own terminal is not sent to the policy at all.
+    expect(seen).toEqual(["operator-1|agent.echo|workbench.task.created"]);
   });
 
   test("without the option nothing is decided, so an ungoverned consumer is unchanged", async () => {
@@ -62,5 +61,61 @@ describe("producer authority at the emission seam", () => {
     const status = await runOnce({}, { seen });
     expect(status).toBe("completed");
     expect(seen).toEqual([]);
+  });
+
+  test("a refused terminal cannot strand a run as active: the runtime still records the outcome", async () => {
+    // Every type refused. If the terminal were decided, the run would stay active for good.
+    // Every emission refused (starting the run is still allowed, or there would be no run to strand).
+    const denyEmissions = { authorize: ({ action }: { action: string }) => (action === "event.emit" ? { allow: false, reason: "no" } : { allow: true, reason: "allowed" }) };
+    const runtime = await createRuntime({ store: ":memory:", agents, policy, eventAuthority: "enforce", actions: denyEmissions });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.echo", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const settled = await runtime.service.getRun(caller, { runId: view.runId });
+      // The emit was refused, so the run failed; the runtime recorded that failure itself.
+      expect(settled.status).toBe("failed");
+      const events = (await runtime.store.readStream(`run-${view.runId}`)).map((e) => e.eventType);
+      expect(events).toContain("run.failed");
+      expect(events).not.toContain("workbench.task.created");
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("an agent cannot emit the terminal type to end its own run as completed", async () => {
+    const selfTerminating = [
+      { id: "agent.self-end", version: "1", run: async (_i: unknown, ctx: { emit: (t: string, p: unknown) => Promise<unknown> }) => {
+        await ctx.emit("run.completed", { output: { forged: true } });
+        return { ok: true };
+      } },
+    ] as never;
+    // The policy refuses an agent-authored terminal but allows the runtime's own.
+    const runtime = await createRuntime({
+      store: ":memory:", agents: selfTerminating, policy, eventAuthority: "enforce",
+      actions: { authorize: ({ resource }) => (resource === "run.completed" ? { allow: false, reason: "an agent may not complete a run" } : { allow: true, reason: "allowed" }) },
+    });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.self-end", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const settled = await runtime.service.getRun(caller, { runId: view.runId });
+      expect(settled.status).toBe("failed");
+      const types = (await runtime.store.readStream(`run-${view.runId}`)).map((e) => e.eventType);
+      expect(types.filter((t) => t === "run.completed")).toEqual([]);
+      expect(types).toContain("run.failed");
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("the runtime reports whether it enforces, so a host can refuse to run without it", async () => {
+    const off = await createRuntime({ store: ":memory:", agents, policy, actions: actions() });
+    const on = await createRuntime({ store: ":memory:", agents, policy, actions: actions(), eventAuthority: "enforce" });
+    try {
+      expect(off.eventAuthority).toBe("off");
+      expect(on.eventAuthority).toBe("enforce");
+    } finally {
+      await off.close();
+      await on.close();
+    }
   });
 });
