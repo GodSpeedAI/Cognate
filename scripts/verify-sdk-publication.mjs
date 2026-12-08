@@ -87,7 +87,13 @@ async function fetchReceiptOnce(target, { version, head, fetchImpl, deadline, no
     if (metadata.gitHead !== head) {
       throw new PermanentVerificationError(`Published gitHead did not match release ${head}`);
     }
-    return { receipt: { name: target.name, version, gitHead: metadata.gitHead } };
+    // A published version whose tarball has no integrity metadata cannot be installed reproducibly, so a release is
+    // not complete without it. This is the check that a package "exists" does not satisfy.
+    const integrity = metadata.dist?.integrity;
+    if (typeof integrity !== "string" || !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(integrity)) {
+      throw new PermanentVerificationError("Registry published no valid sha512 tarball integrity");
+    }
+    return { receipt: { name: target.name, version, gitHead: metadata.gitHead, integrity } };
   } catch (error) {
     if (error instanceof PermanentVerificationError) throw error;
     const reason = error?.name === "TimeoutError" || error?.name === "AbortError" ? "request timed out" : "registry request failed";
