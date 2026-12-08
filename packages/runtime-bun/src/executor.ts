@@ -153,6 +153,23 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
         // A terminal commit decides against the lifecycle revision it carries; every other write checks the durable state.
         const lifecycleLength = lifecycle ? lifecycle.expectedVersion : await durableGuard();
         guard();
+        // Standing is a fact the runtime establishes, never one the caller supplies: a caller-authored value inside
+        // the event's own metadata would let an agent claim authority for itself. Refused rather than overwritten, so
+        // a path that tries is a defect that fails loudly.
+        if (event.metadata.standing !== undefined) throw new Error("event metadata may not carry `standing`: the runtime establishes it");
+        // Producer authority (SLP), decided before anything is written. Two separate questions: may this producer
+        // emit at all (a refusal throws, so nothing is committed and no replay can promote it), and may what it
+        // emits establish authoritative state (a refusal still records the event, as a claim). The runtime's own
+        // terminal is exempt from the first because a refused terminal would leave the run active forever.
+        let established = origin === "runtime";
+        if (core.eventAuthority === "enforce" && origin === "agent") {
+          const caller = { actor: recordedActor, tenant: view.tenant };
+          const emission = core.governor.decideEmission({ caller, eventType: event.eventType, agent: view.agent });
+          if (!emission.allow) throw new EventEmissionRefused(event.eventType, emission.reason);
+          established = core.governor.decideEstablishment({ caller, eventType: event.eventType, agent: view.agent }).allow;
+        }
+        // `legacy` is an event recorded while nothing was enforced: readable, never authoritative.
+        const standing = origin === "runtime" ? "enforcement" : core.eventAuthority !== "enforce" ? "legacy" : established ? "decision" : "claim";
         const envelope: NewEvent = {
           eventType: event.eventType,
           schemaVersion: 1,
@@ -163,26 +180,14 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
           runId,
           scopeId: started.scopeId,
           payload: event.payload,
-          // A case run's context (frozen on run.started) rides every event so its observation can be built from the event alone.
-          metadata: caseContext ? { ...event.metadata, caseContext } : event.metadata,
+          // `standing` is spread last so the runtime's value always wins over anything the caller put in metadata.
+          // A case run's context (frozen on run.started) rides every event so its observation can be built from it.
+          metadata: { ...(caseContext ? { ...event.metadata, caseContext } : event.metadata), standing },
           ...(event.semanticRef ? { semanticRef: event.semanticRef } : {}),
           ...(event.componentId ? { componentId: event.componentId } : {}),
           ...(event.fiberId ? { fiberId: event.fiberId } : {}),
         };
         try {
-          // Producer authority (SLP): an event the agent asked for is decided before the write, by the governor's
-          // local emission rule, against the principal the runtime recorded. A refusal throws here, so nothing is
-          // committed and there is no stored event for a later replay to promote into authority. The runtime's own
-          // terminal is exempt because a refused terminal would leave the run active forever; the run's outcome is
-          // a fact the runtime establishes, not something the agent may withhold.
-          if (core.eventAuthority === "enforce" && origin === "agent") {
-            const emission = core.governor.decideEmission({
-              caller: { actor: recordedActor, tenant: view.tenant },
-              eventType: envelope.eventType,
-              agent: view.agent,
-            });
-            if (!emission.allow) throw new EventEmissionRefused(envelope.eventType, emission.reason);
-          }
           // Pre-assign the id so hooks can derive intents that commit atomically with the event (spec §13.1).
           // streamSequence is the run-wide ordering coordinate (both streams' events so far), never restarting.
           const lifecycleEnvelope: NewEvent | undefined = lifecycle && { ...envelope, eventType: lifecycle.eventType, payload: lifecycle.payload, metadata: caseContext ? { ...lifecycle.metadata, caseContext } : lifecycle.metadata };

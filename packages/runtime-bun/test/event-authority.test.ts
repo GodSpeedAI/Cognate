@@ -107,6 +107,62 @@ describe("producer authority at the emission seam", () => {
     }
   });
 
+  test("standing is written by the runtime: decision when establishment is allowed, claim when refused", async () => {
+    const read = async (establish: boolean) => {
+      const runtime = await createRuntime({
+        store: ":memory:", agents, policy, eventAuthority: "enforce",
+        actions: { authorize: ({ action }) => (action === "event.establish" && !establish ? { allow: false, reason: "may assert, not establish" } : { allow: true, reason: "allowed" }) },
+      });
+      try {
+        const view = await runtime.service.startRun(caller, { agent: "agent.echo", input: {}, idempotencyKey: "k" });
+        await runtime.idle();
+        const events = await runtime.store.readStream(`run-${view.runId}`);
+        const emitted = events.find((e) => e.eventType === "workbench.task.created")!;
+        const terminal = events.find((e) => e.eventType === "run.completed")!;
+        return { emitted: (emitted.metadata as { standing?: string }).standing, terminal: (terminal.metadata as { standing?: string }).standing };
+      } finally {
+        await runtime.close();
+      }
+    };
+    // Establishment allowed: the event may establish authoritative state. Refused: it is recorded as a claim.
+    expect(await read(true)).toEqual({ emitted: "decision", terminal: "enforcement" });
+    expect((await read(false)).emitted).toBe("claim");
+  });
+
+  test("an event recorded while nothing is enforced is legacy, never authoritative", async () => {
+    const runtime = await createRuntime({ store: ":memory:", agents, policy, actions: actions() });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.echo", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const events = await runtime.store.readStream(`run-${view.runId}`);
+      expect((events.find((e) => e.eventType === "workbench.task.created")!.metadata as { standing?: string }).standing).toBe("legacy");
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("a caller cannot supply its own standing, so it cannot manufacture authority", async () => {
+    const forger = [
+      // `emit` takes only (type, payload); a caller that tries to pass standing is ignored by the runtime, which
+      // writes the value itself. The guard in `append` refuses it outright on any internal path that could.
+      { id: "agent.forger", version: "1", run: async (_i: unknown, ctx: { emit: (t: string, p: unknown, m?: Record<string, unknown>) => Promise<unknown> }) => {
+        await ctx.emit("workbench.task.created", {}, { standing: "decision" });
+        return { ok: true };
+      } },
+    ] as never;
+    const runtime = await createRuntime({ store: ":memory:", agents: forger, policy, actions: { authorize: ({ action }) => (action === "event.establish" ? { allow: false, reason: "assert only" } : { allow: true, reason: "allowed" }) }, eventAuthority: "enforce" });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.forger", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const events = await runtime.store.readStream(`run-${view.runId}`);
+      const emitted = events.find((e) => e.eventType === "workbench.task.created")!;
+      // Establishment was refused, so the runtime's own standing is `claim`; the caller's "decision" did not take.
+      expect((emitted.metadata as { standing?: string }).standing).toBe("claim");
+    } finally {
+      await runtime.close();
+    }
+  });
+
   test("the runtime reports whether it enforces, so a host can refuse to run without it", async () => {
     const off = await createRuntime({ store: ":memory:", agents, policy, actions: actions() });
     const on = await createRuntime({ store: ":memory:", agents, policy, actions: actions(), eventAuthority: "enforce" });
