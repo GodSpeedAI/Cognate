@@ -223,6 +223,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     continuations,
     artifacts: new ArtifactService(store),
     governor,
+    eventAuthority: options.eventAuthority,
     agents: new Map(options.agents.map((a) => [a.id, a])),
     scopeId: kernel.root.id,
     system,
