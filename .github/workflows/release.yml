@@ -72,6 +72,14 @@ jobs:
           # spurious PR (#38; #86 proposed 0.3.0 over published 0.10.0). Ordering the jobs
           # removes the race for every merge method and commit message.
           skip-github-pull-request: true
+      # A push that creates no release, yet whose manifest version has no component tags, is the broken state that
+      # skipped `tag-components` on 2026-12-07: the release PR had already bumped the manifest, `release_created`
+      # never arrived, so no tags were minted and every later push failed in `release-pr` with a message about tags
+      # rather than about the cause. 0.13.0 sat unreleased on npm for two days that way. Fail here instead, where
+      # the remedy is one command, so the same state cannot recur quietly.
+      - name: Fail when the manifest version was never tagged
+        if: steps.release.outputs['packages/cognate--release_created'] != 'true'
+        run: node scripts/require-component-tags.mjs
 
 
   release-pr:
