@@ -45,6 +45,10 @@ async function installedVersions(directory, packages) {
 export async function verifyClosureInstall({
   packages,
   version,
+  /** Propagation window: a just-published tarball can answer 404 for minutes. Retried at the call site below. */
+  attempts = 6,
+  waitMs = 60_000,
+  sleeper = (ms) => new Promise((done) => setTimeout(done, ms)),
   installer = async (directory) => {
     await run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel", "error"], { cwd: directory, timeout: 10 * 60_000 });
     return installedVersions(directory, packages);
@@ -60,12 +64,24 @@ export async function verifyClosureInstall({
       // rather than whatever the umbrella happens to re-export.
       dependencies: Object.fromEntries(packages.map((target) => [target.name, version])),
     }, null, 2)}\n`);
-    const installed = await installer(directory);
-    const failures = closureMismatches(packages, version, installed);
-    if (failures.length > 0) {
-      throw new Error(`A clean install did not resolve the complete ${version} closure: ${failures.join("; ")}`);
+    // A package that was published seconds ago can still answer 404 while npm propagates it, so a first-attempt
+    // mismatch is not yet evidence of an incomplete release. Retry inside a bounded window; a genuinely missing
+    // artifact still fails, just once the window has closed. Without this the gate is noisy enough to be ignored, which
+    // is worse than not having it.
+    let failures = [];
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      if (attempt > 1) {
+        await rm(join(directory, "node_modules"), { recursive: true, force: true });
+        await rm(join(directory, "package-lock.json"), { force: true });
+        process.stderr.write(`closure incomplete (attempt ${attempt - 1}/${attempts}): ${failures.join("; ")} — retrying in ${waitMs / 1000}s
+`);
+        await sleeper(waitMs);
+      }
+      const installed = await installer(directory);
+      failures = closureMismatches(packages, version, installed);
+      if (failures.length === 0) return { version, installedCount: packages.length, attempts: attempt };
     }
-    return { version, installedCount: packages.length };
+    throw new Error(`A clean install did not resolve the complete ${version} closure after ${attempts} attempts: ${failures.join("; ")}`);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
