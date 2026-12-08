@@ -163,6 +163,38 @@ describe("producer authority at the emission seam", () => {
     }
   });
 
+  test("no agent-origin event reaches the store when every emission is refused", async () => {
+    // The sweep: several distinct agent-origin write paths, all refused. If a future write path were added that
+    // skipped the seam, this fails because its event type would appear in the stream.
+    const busy = [
+      {
+        id: "agent.busy", version: "1",
+        run: async (_i: unknown, ctx: { step: (n: string, f: () => unknown) => Promise<unknown>; emit: (t: string, p: unknown) => Promise<unknown>; artifact: (n: string, c: unknown) => Promise<unknown> }) => {
+          await ctx.step("one", () => 1);
+          await ctx.emit("workbench.task.created", {});
+          await ctx.artifact("out", { value: 1 });
+          await ctx.step("two", () => 2);
+          return { ok: true };
+        },
+      },
+    ] as never;
+    const runtime = await createRuntime({
+      store: ":memory:", agents: busy, policy, eventAuthority: "enforce",
+      actions: { authorize: ({ action }) => (action === "event.emit" ? { allow: false, reason: "no emissions" } : { allow: true, reason: "allowed" }) },
+    });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.busy", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const types = (await runtime.store.readStream(`run-${view.runId}`)).map((e) => e.eventType);
+      // Everything the agent asked to record is absent; only the runtime's own facts remain.
+      expect(types.filter((t) => t.startsWith("workbench."))).toEqual([]);
+      expect(types.filter((t) => t === "run.step.completed" || t === "run.artifact")).toEqual([]);
+      expect(types).toContain("run.failed");
+    } finally {
+      await runtime.close();
+    }
+  });
+
   test("the runtime reports whether it enforces, so a host can refuse to run without it", async () => {
     const off = await createRuntime({ store: ":memory:", agents, policy, actions: actions() });
     const on = await createRuntime({ store: ":memory:", agents, policy, actions: actions(), eventAuthority: "enforce" });
