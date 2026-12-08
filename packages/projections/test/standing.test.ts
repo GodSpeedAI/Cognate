@@ -91,6 +91,25 @@ for (const storeCase of storeCases) {
     });
 
 
+    test("without a resolver the runtime's own record is the source: metadata.standing is the standing", async () => {
+      const { store } = await open();
+      const projection = standingRecorder();
+      const runner = new ProjectionRunner(store, projection);
+      // What the runtime writes when it decides the append; a caller cannot choose it (append refuses it).
+      const version = await store.streamVersion("s2");
+      await store.commit({
+        appends: [{ streamId: "s2", expectedVersion: version, events: [
+          { ...event("money.moved", { amount: 1 } as never), metadata: { standing: "claim" } },
+          { ...event("money.moved", { amount: 2 } as never), metadata: { standing: "decision" } },
+          // Pre-existing record: no field, so it must be applied exactly as before, with no standing.
+          event("money.moved", { amount: 3 } as never),
+        ] }],
+      });
+
+      expect((await runner.catchUp()).status).toBe("ok");
+      expect(projection.seen).toEqual(["claim", "decision", undefined]);
+    });
+
     test("without a resolver the projection receives no standing, so an existing consumer is unchanged", async () => {
       const { store } = await open();
       const projection = standingRecorder();

@@ -5,12 +5,24 @@ export interface ProjectionRunnerOptions {
   /** Events read and committed per batch (default 256). */
   readonly batchSize?: number;
   /**
-   * Derive each event's standing from what the runtime recorded about its origin. Configured by a host that
-   * enforces producer authority; without it the fold behaves exactly as before and passes no standing.
-   * Called once per event, so every path (catch-up, retry, rebuild, live) derives it the same way.
+   * Override how each event's standing is derived. The default already reads the canonical source: the `standing`
+   * the runtime wrote into the event's metadata when it decided the append, so a host needs no callback at all.
+   * Provide this only to interpret events recorded before that field existed.
    */
   readonly standing?: (event: StoredEvent) => Standing;
 }
+
+const STANDINGS: readonly Standing[] = ["decision", "enforcement", "observation", "claim", "legacy"];
+
+/**
+ * The standing the runtime recorded for this event, or undefined when the event predates the field. Read from
+ * metadata rather than the payload: the runtime writes it after spreading anything the caller supplied, so it is
+ * the one value an emitter cannot choose.
+ */
+export const recordedStanding = (event: StoredEvent): Standing | undefined => {
+  const value = (event.metadata as { standing?: unknown } | undefined)?.standing;
+  return typeof value === "string" && (STANDINGS as readonly string[]).includes(value) ? (value as Standing) : undefined;
+};
 
 interface Failure {
   readonly position: number;
@@ -169,10 +181,12 @@ export class ProjectionRunner {
 
     for (const event of events) {
       try {
-        // Two arguments when no resolver is configured, so an existing consumer's `apply` is called exactly as
-        // before: the enforcement option must not change the shape of an ungoverned call.
-        const eventWrites = this.standing
-          ? await this.projection.apply(event, stateReader, this.standing(event))
+        // The override wins when configured; otherwise the runtime's own record is the source. Two arguments when
+        // neither yields a standing, so an event recorded before the field existed is applied exactly as before and
+        // the enforcement option never changes the shape of that call.
+        const standing = this.standing ? this.standing(event) : recordedStanding(event);
+        const eventWrites = standing
+          ? await this.projection.apply(event, stateReader, standing)
           : await this.projection.apply(event, stateReader);
         for (const write of eventWrites) {
           if (write.value === null) localState.delete(write.key);
