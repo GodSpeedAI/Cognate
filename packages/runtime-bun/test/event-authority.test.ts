@@ -1,7 +1,9 @@
 // SLP slice 2: producer authority at the emission seam. An append is decided before it is committed, against
 // the principal the runtime recorded — never against anything the agent puts in a payload.
 import { describe, expect, test } from "bun:test";
-import type { AgentDefinition, Caller } from "@godspeedai/cognate-runtime-api";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { type AgentDefinition, type Assignment, type Caller, formatAssignmentId } from "@godspeedai/cognate-runtime-api";
 import { type ActionPolicy, createRuntime } from "../src/index.ts";
 
 const caller: Caller = { actor: { id: "operator-1", kind: "user" }, tenant: "t" };
@@ -190,6 +192,24 @@ describe("producer authority at the emission seam", () => {
       expect(types.filter((t) => t.startsWith("workbench."))).toEqual([]);
       expect(types.filter((t) => t === "run.step.completed" || t === "run.artifact")).toEqual([]);
       expect(types).toContain("run.failed");
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("the paired assignment event carries the same standing as the run event it commits with", async () => {
+    // Regression: the lifecycle envelope used to rebuild metadata from the lifecycle fields alone, dropping the
+    // standing, so an assignment terminal folded with no authority context at all.
+    const base = JSON.parse(readFileSync(join(import.meta.dir, "..", "..", "runtime-api", "test", "fixtures", "assignment", "valid", "assignment-first-delegation.json"), "utf8")) as Assignment;
+    const assignment: Assignment = { ...base, k: 1, assignment_id: formatAssignmentId({ caseId: base.case_id, stepId: base.step_id, n: base.n, k: 1 }) };
+    const caseContext = { worldRef: `world:fde-sop@sha256:${"a".repeat(64)}`, semanticRef: "fde-sop.work::Task", caseId: assignment.case_id, planItemId: assignment.step_id, role: "executor", kind: "evaluated" } as const;
+    const runtime = await createRuntime({ store: ":memory:", agents, policy, actions: actions(), eventAuthority: "enforce" });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.echo", input: {}, idempotencyKey: "k", caseContext, assignment });
+      await runtime.idle();
+      const lifecycle = (await runtime.store.readStream(`run-assignment-${view.runId}`)).map((e) => ({ type: e.eventType, standing: (e.metadata as { standing?: string }).standing }));
+      const terminal = lifecycle.find((e) => e.type.startsWith("assignment.") && e.standing !== undefined);
+      expect(terminal?.standing).toBe("enforcement");
     } finally {
       await runtime.close();
     }
