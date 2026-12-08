@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.13.0...cognate-runtime-bun-v0.14.0) (2026-12-08)
+
+
+### Bug Fixes
+
+* **runtime:** carry standing into the paired assignment event ([#109](https://github.com/GodSpeedAI/Cognate/issues/109)) ([fb20f6d](https://github.com/GodSpeedAI/Cognate/commit/fb20f6dbaee47e8698fbdb8b4bb16291b6fd21bc))
+
 ## [0.13.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.12.0...cognate-runtime-bun-v0.13.0) (2026-12-06)
 
 
