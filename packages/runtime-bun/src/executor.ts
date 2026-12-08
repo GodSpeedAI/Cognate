@@ -6,7 +6,7 @@ import type { Principal, SemanticRef } from "@godspeedai/cognate-kernel-api";
 import { applyStateUpdate, type ArtifactInput, ContinuationClosedError, FrontendCapabilityError, foldState, InvocationFailedError, type RemoteCapabilityOffer, type RunContext, StatePatchError, type WaitSpec } from "@godspeedai/cognate-runtime-api";
 import { acceptLifecycleEvent, assignmentMetadata, assignmentOf, finalizeStoppedRun, foldAssignment, settleTerminalRun, lifecycleEvent, readLifecycle } from "./assignment.ts";
 import type { Core, RecallResultJson } from "./core.ts";
-import { assertAuthorityClaims } from "./governed-operation.ts";
+import { assertAuthorityClaims, EventEmissionRefused } from "./governed-operation.ts";
 import { assignmentControlStream, field, foldRun, isTerminal, messageOf, meta, RESUME_HANDLER, runStateStream, runStream, threadStateStream, toJson } from "./fold.ts";
 
 /** Internal control flow: the execution stops here (suspended, cancelled, or lost a write race). */
@@ -57,6 +57,13 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
   }
   const agent = core.agents.get(view.agent);
   const started = events[0]!;
+  // The principal the runtime recorded for this run, folded from its first committed event. This is the one
+  // identity the agent cannot supply: `append` seals every event with it, and producer authority is decided
+  // against it rather than against anything a payload or a caller claims.
+  const recordedActor: Principal = {
+    id: view.startedBy,
+    kind: (field<string>(meta(started), "startedByKind") ?? "user") as Principal["kind"],
+  };
   // An interrupted assignment is paused: nothing runs until `resumeAssignment` records the resume (WP-23).
   const bound = assignmentOf(started) !== undefined;
   if (bound) {
@@ -159,6 +166,17 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
           ...(event.fiberId ? { fiberId: event.fiberId } : {}),
         };
         try {
+          // Producer authority (SLP): every run append is decided before the write, by the governor's local
+          // emission rule, against the principal the runtime recorded. A refusal throws here, so nothing is
+          // committed and there is no stored event for a later replay to promote into authority.
+          if (core.eventAuthority === "enforce") {
+            const emission = core.governor.decideEmission({
+              caller: { actor: recordedActor, tenant: view.tenant },
+              eventType: envelope.eventType,
+              agent: view.agent,
+            });
+            if (!emission.allow) throw new EventEmissionRefused(envelope.eventType, emission.reason);
+          }
           // Pre-assign the id so hooks can derive intents that commit atomically with the event (spec §13.1).
           // streamSequence is the run-wide ordering coordinate (both streams' events so far), never restarting.
           const lifecycleEnvelope: NewEvent | undefined = lifecycle && { ...envelope, eventType: lifecycle.eventType, payload: lifecycle.payload, metadata: caseContext ? { ...lifecycle.metadata, caseContext } : lifecycle.metadata };
@@ -209,7 +227,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
     tenant: view.tenant,
     scopeId: started.scopeId,
     correlationId: view.correlationId,
-    actor: { id: view.startedBy, kind: (field<string>(meta(started), "startedByKind") ?? "user") as Principal["kind"] },
+    actor: recordedActor,
     signal: controller.signal,
 
     // D1: fn may itself call emit/invoke/artifact. Those calls draw ids from the shared `counters`

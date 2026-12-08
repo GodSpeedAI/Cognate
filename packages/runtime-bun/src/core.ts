@@ -21,6 +21,8 @@ export interface Core {
   readonly continuations: ContinuationService;
   readonly artifacts: ArtifactService;
   readonly governor: Governor;
+  /** When `enforce`, every run append is decided by the governor's emission rule before it is committed. */
+  readonly eventAuthority?: "enforce";
   readonly agents: ReadonlyMap<string, AgentDefinition>;
   readonly scopeId: string;
   /** The runtime's own principal (RuntimeOptions.system): attributed for work the runtime does on its own account. */

@@ -190,6 +190,17 @@ export interface CapabilityHooks {
   readonly escalated?: (escalation: GovernanceEscalation) => void;
 }
 
+/** A run tried to append an event type its recorded producer may not emit. Nothing was committed. */
+export class EventEmissionRefused extends Error {
+  override readonly name = "EventEmissionRefused";
+  constructor(
+    readonly eventType: string,
+    reason: string,
+  ) {
+    super(`event ${eventType} may not be emitted by this run's recorded producer: ${reason}`);
+  }
+}
+
 export class Governor {
   constructor(
     private readonly local: ActionPolicy,
@@ -201,6 +212,25 @@ export class Governor {
 
   get mode(): GovernanceMode {
     return this.options.mode;
+  }
+
+  /**
+   * Decide one event emission. Decided by the local policy only, never sent to the external authority: an
+   * emission happens inside a run, and a rebuild over a whole log must never depend on a remote answer. The
+   * caller is the principal the runtime recorded for the run and the resource is the event type; `agent` is the
+   * one fact the caller cannot hold for itself.
+   */
+  decideEmission(request: {
+    readonly caller: Caller;
+    readonly eventType: string;
+    readonly agent: string;
+  }): { readonly allow: boolean; readonly reason: string } {
+    return this.local.authorize({
+      caller: request.caller,
+      action: "event.emit",
+      resource: request.eventType,
+      agent: request.agent,
+    });
   }
 
   /** Decide one operation. Never throws for a refusal; throws only on programmer error. */

@@ -11,12 +11,15 @@ export { LIST_RESPONSE_LIMIT, SeaForgeAuthority, buildAuthorityRequest, buildSet
 export { ENV_ACTOR, ENV_MODE, ENV_SOCKET, ENV_WORLD, governanceFromEnv } from "./governance-env.ts";
 export { createRlmAgent, createRlmComponent, createRlmRegistry, revokeRlmGrant, RlmRefusedError } from "./rlm.ts";
 export type { RlmComponentOptions, RlmProviderAvailability, RlmProviderRegistration, RlmRegistry } from "./rlm.ts";
-export { Governor, MAX_AUTHORITY_CLAIMS, MAX_AUTHORITY_CLAIM_LENGTH, assertAuthorityClaims, isSystemRead, isWorldRef, parseTimeoutSeconds, timeoutSecsEnforcer, validateGovernance } from "./governed-operation.ts";
+export { EventEmissionRefused, Governor, MAX_AUTHORITY_CLAIMS, MAX_AUTHORITY_CLAIM_LENGTH, assertAuthorityClaims, isSystemRead, isWorldRef, parseTimeoutSeconds, timeoutSecsEnforcer, validateGovernance } from "./governed-operation.ts";
 export type { ApprovalReference, AuthorityClaims, AuthorityReference, ApprovalState, CapabilityHooks, ConstraintEnforcer, GovernanceEscalation, Disposition, GovernanceAuthority, GovernanceConstraint, GovernanceDecision, GovernanceMode, GovernanceOptions, GovernedOperation, GovernedResult } from "./governed-operation.ts";
 
 export interface ActionPolicy {
   /** Authorize run and continuation actions (start, cancel, resume, read artifacts). Default: deny (spec §32). */
-  authorize(request: { readonly caller: Caller; readonly action: "run.start" | "run.cancel" | "continuation.resume" | "continuation.cancel" | "run.state.update" | "thread.state.read" | "thread.state.update" | "observation.record" | "remote.offer.publish" | "remote.offer.list" | "remote.offer.revoke" | "remote.offer.invoke" | "assignment.interrupt" | "assignment.resume" | "assignment.spend"; readonly resource: string }): { readonly allow: boolean; readonly reason: string };
+  authorize(request: { readonly caller: Caller; readonly action: "run.start" | "run.cancel" | "continuation.resume" | "continuation.cancel" | "run.state.update" | "thread.state.read" | "thread.state.update" | "observation.record" | "remote.offer.publish" | "remote.offer.list" | "remote.offer.revoke" | "remote.offer.invoke" | "assignment.interrupt" | "assignment.resume" | "assignment.spend" | "event.emit" | "event.establish"; readonly resource: string;
+    /** The agent that appended, for an emission decision: a fact the caller cannot hold about itself. */
+    readonly agent?: string;
+  }): { readonly allow: boolean; readonly reason: string };
 }
 
 export interface CognitionOptions {
@@ -54,6 +57,12 @@ export interface RuntimeOptions {
   /** Kernel invocation policy for capabilities (default-deny if omitted). */
   readonly policy: Policy;
   readonly actions: ActionPolicy;
+  /**
+   * Producer authority over events (SLP). Absent: no decision is made and an existing consumer is unchanged.
+   * `enforce`: every run append is decided by the action policy before it is committed, and a refusal leaves
+   * nothing in the store. A host that requires the authoritative mode sets this and refuses to run without it.
+   */
+  readonly eventAuthority?: "enforce";
   /** Governance of every consequential operation. Default `{ mode: "off" }` (local policy only) until Stage 6 wires SEA-Forge. */
   readonly governance?: GovernanceOptions;
   readonly agents: readonly AgentDefinition[];
