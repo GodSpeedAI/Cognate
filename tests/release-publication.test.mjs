@@ -234,13 +234,18 @@ test("a clean install that resolves the whole closure passes", async () => {
     packages, version,
     installer: async () => Object.fromEntries(packages.map((target) => [target.name, version])),
   });
-  expect(result).toEqual({ version, installedCount: 3 });
+  expect(result).toMatchObject({ version, installedCount: 3 });
 });
 
 test("a clean install missing one package of the closure is not a consumable release", async () => {
   const packages = entries(3);
   const installed = Object.fromEntries(packages.slice(1).map((target) => [target.name, version]));
-  const error = await verifyClosureInstall({ packages, version, installer: async () => installed }).catch((failure) => failure);
+  // A single attempt models the window closing: a genuinely absent artifact must fail, and the retry must not make the
+  // gate hang or pass.
+  const error = await verifyClosureInstall({
+    packages, version, attempts: 1, waitMs: 0,
+    installer: async () => installed,
+  }).catch((failure) => failure);
   expect(error).toBeInstanceOf(Error);
   expect(error.message).toContain(packages[0].name);
   expect(error.message).toContain("not installed");
@@ -250,4 +255,20 @@ test("a clean install that resolves a different version is not a consumable rele
   const packages = entries(2);
   const installed = { [packages[0].name]: version, [packages[1].name]: "0.4.9" };
   expect(closureMismatches(packages, version, installed)).toEqual([`${packages[1].name}: installed 0.4.9 (expected ${version})`]);
+});
+
+test("a package that propagates after the first attempt does not fail the release", async () => {
+  // npm answers 404 for a just-published tarball for a while. The gate must wait that out rather than report an
+  // incomplete release, or it becomes noise nobody reads.
+  const packages = entries(2);
+  let attempt = 0;
+  const result = await verifyClosureInstall({
+    packages, version, attempts: 3, waitMs: 0, sleeper: async () => {},
+    installer: async () => {
+      attempt += 1;
+      const visible = attempt === 1 ? packages.slice(1) : packages;
+      return Object.fromEntries(visible.map((target) => [target.name, version]));
+    },
+  });
+  expect(result).toMatchObject({ version, attempts: 2 });
 });
