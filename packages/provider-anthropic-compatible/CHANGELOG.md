@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-anthropic-compatible-v0.13.0...cognate-provider-anthropic-compatible-v0.14.0) (2026-12-08)
+
+
+### Miscellaneous Chores
+
+* **cognate-provider-anthropic-compatible:** Synchronize cognate SDK packages versions
+
 ## [0.13.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-anthropic-compatible-v0.12.0...cognate-provider-anthropic-compatible-v0.13.0) (2026-12-06)
 
 

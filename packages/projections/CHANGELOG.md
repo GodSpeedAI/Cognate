@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.14.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-projections-v0.13.0...cognate-projections-v0.14.0) (2026-12-08)
+
+
+### Features
+
+* **projections:** derive each event standing at the fold (SLP slice 1) ([#105](https://github.com/GodSpeedAI/Cognate/issues/105)) ([7eeac55](https://github.com/GodSpeedAI/Cognate/commit/7eeac555faa9b13a88f7f44008c3af26c1858416))
+* **projections:** read the standing the runtime recorded, with no host callback ([#108](https://github.com/GodSpeedAI/Cognate/issues/108)) ([71cf61e](https://github.com/GodSpeedAI/Cognate/commit/71cf61edcd1b0fa83ed8b84d9ad4e19d6338c19d))
+
 ## [0.13.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-projections-v0.12.0...cognate-projections-v0.13.0) (2026-12-06)
 
 
