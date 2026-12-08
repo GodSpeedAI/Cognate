@@ -193,9 +193,13 @@ test("wrong version, wrong gitHead and malformed registry metadata fail closed",
 test("release target loading derives the complete linked package set and exact version", async () => {
   const root = fileURLToPath(new URL("../", import.meta.url));
   const targets = await loadReleaseTargets(root);
+  // The expected size comes from the config, not a literal: a hard-coded count is a hand-kept inventory that goes
+  // stale the moment a package is added, which is the defect this gate exists to prevent.
+  const config = JSON.parse(await readFile(new URL("../release-please-config.json", import.meta.url), "utf8"));
+  const expected = Object.keys(config.packages).length;
   expect(targets.version).toMatch(/^\d+\.\d+\.\d+/);
-  expect(targets.packages).toHaveLength(45);
-  expect(new Set(targets.packages.map((item) => item.name)).size).toBe(45);
+  expect(targets.packages).toHaveLength(expected);
+  expect(new Set(targets.packages.map((item) => item.name)).size).toBe(expected);
 });
 
 test("release-created workflow runs the publication gate and fails when publishing was disabled", async () => {
