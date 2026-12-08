@@ -156,7 +156,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
         // Standing is a fact the runtime establishes, never one the caller supplies: a caller-authored value inside
         // the event's own metadata would let an agent claim authority for itself. Refused rather than overwritten, so
         // a path that tries is a defect that fails loudly.
-        if (event.metadata.standing !== undefined) throw new Error("event metadata may not carry `standing`: the runtime establishes it");
+        if (event.metadata.standing !== undefined || lifecycle?.metadata.standing !== undefined) throw new Error("event metadata may not carry `standing`: the runtime establishes it");
         // Producer authority (SLP), decided before anything is written. Two separate questions: may this producer
         // emit at all (a refusal throws, so nothing is committed and no replay can promote it), and may what it
         // emits establish authoritative state (a refusal still records the event, as a claim). The runtime's own
@@ -190,7 +190,9 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
         try {
           // Pre-assign the id so hooks can derive intents that commit atomically with the event (spec §13.1).
           // streamSequence is the run-wide ordering coordinate (both streams' events so far), never restarting.
-          const lifecycleEnvelope: NewEvent | undefined = lifecycle && { ...envelope, eventType: lifecycle.eventType, payload: lifecycle.payload, metadata: caseContext ? { ...lifecycle.metadata, caseContext } : lifecycle.metadata };
+          // The paired lifecycle event is written by the same runtime decision, so it carries the same standing;
+          // dropping it would leave the assignment terminal with no standing at all.
+          const lifecycleEnvelope: NewEvent | undefined = lifecycle && { ...envelope, eventType: lifecycle.eventType, payload: lifecycle.payload, metadata: { ...(caseContext ? { ...lifecycle.metadata, caseContext } : lifecycle.metadata), standing } };
           const lcEvent = lifecycleEnvelope && { ...lifecycleEnvelope, eventId: crypto.randomUUID() };
           const pending = { ...envelope, eventId: crypto.randomUUID(), streamId, recordedAt: envelope.occurredAt, streamSequence: version + lifecycleLength + (lcEvent ? 2 : 1) };
           const outcome = await core.store.commit({
