@@ -140,7 +140,11 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
 
   // Appends are serialized so concurrent RunContext calls cannot race on the stream version.
   let writes: Promise<unknown> = Promise.resolve();
-  const append = (event: { eventType: string; payload: Json; metadata: { [key: string]: Json }; semanticRef?: SemanticRef | null; componentId?: string | null; fiberId?: string | null }, lifecycle?: { readonly expectedVersion: number; readonly eventType: string; readonly payload: Json; readonly metadata: { [key: string]: Json } }): Promise<StoredEvent> => {
+  // `origin` separates what the agent asked the runtime to record from what the runtime records about the run.
+  // A decision applies only to agent-origin events; the default is agent, so a new internal path fails closed
+  // (it is decided) unless it opts out explicitly. Runtime-owned writes — the terminal, whose refusal would
+  // strand a run as active forever — are the only sites that pass "runtime".
+  const append = (event: { eventType: string; payload: Json; metadata: { [key: string]: Json }; semanticRef?: SemanticRef | null; componentId?: string | null; fiberId?: string | null }, lifecycle?: { readonly expectedVersion: number; readonly eventType: string; readonly payload: Json; readonly metadata: { [key: string]: Json } }, origin: "agent" | "runtime" = "agent"): Promise<StoredEvent> => {
     const run = writes.then(async () => {
       // A progress commit is fenced on the lifecycle revision it guarded at: a control that lands in between moves it, the
       // commit conflicts and the guard is taken again.
@@ -149,6 +153,23 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
         // A terminal commit decides against the lifecycle revision it carries; every other write checks the durable state.
         const lifecycleLength = lifecycle ? lifecycle.expectedVersion : await durableGuard();
         guard();
+        // Standing is a fact the runtime establishes, never one the caller supplies: a caller-authored value inside
+        // the event's own metadata would let an agent claim authority for itself. Refused rather than overwritten, so
+        // a path that tries is a defect that fails loudly.
+        if (event.metadata.standing !== undefined) throw new Error("event metadata may not carry `standing`: the runtime establishes it");
+        // Producer authority (SLP), decided before anything is written. Two separate questions: may this producer
+        // emit at all (a refusal throws, so nothing is committed and no replay can promote it), and may what it
+        // emits establish authoritative state (a refusal still records the event, as a claim). The runtime's own
+        // terminal is exempt from the first because a refused terminal would leave the run active forever.
+        let established = origin === "runtime";
+        if (core.eventAuthority === "enforce" && origin === "agent") {
+          const caller = { actor: recordedActor, tenant: view.tenant };
+          const emission = core.governor.decideEmission({ caller, eventType: event.eventType, agent: view.agent });
+          if (!emission.allow) throw new EventEmissionRefused(event.eventType, emission.reason);
+          established = core.governor.decideEstablishment({ caller, eventType: event.eventType, agent: view.agent }).allow;
+        }
+        // `legacy` is an event recorded while nothing was enforced: readable, never authoritative.
+        const standing = origin === "runtime" ? "enforcement" : core.eventAuthority !== "enforce" ? "legacy" : established ? "decision" : "claim";
         const envelope: NewEvent = {
           eventType: event.eventType,
           schemaVersion: 1,
@@ -159,24 +180,14 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
           runId,
           scopeId: started.scopeId,
           payload: event.payload,
-          // A case run's context (frozen on run.started) rides every event so its observation can be built from the event alone.
-          metadata: caseContext ? { ...event.metadata, caseContext } : event.metadata,
+          // `standing` is spread last so the runtime's value always wins over anything the caller put in metadata.
+          // A case run's context (frozen on run.started) rides every event so its observation can be built from it.
+          metadata: { ...(caseContext ? { ...event.metadata, caseContext } : event.metadata), standing },
           ...(event.semanticRef ? { semanticRef: event.semanticRef } : {}),
           ...(event.componentId ? { componentId: event.componentId } : {}),
           ...(event.fiberId ? { fiberId: event.fiberId } : {}),
         };
         try {
-          // Producer authority (SLP): every run append is decided before the write, by the governor's local
-          // emission rule, against the principal the runtime recorded. A refusal throws here, so nothing is
-          // committed and there is no stored event for a later replay to promote into authority.
-          if (core.eventAuthority === "enforce") {
-            const emission = core.governor.decideEmission({
-              caller: { actor: recordedActor, tenant: view.tenant },
-              eventType: envelope.eventType,
-              agent: view.agent,
-            });
-            if (!emission.allow) throw new EventEmissionRefused(envelope.eventType, emission.reason);
-          }
           // Pre-assign the id so hooks can derive intents that commit atomically with the event (spec §13.1).
           // streamSequence is the run-wide ordering coordinate (both streams' events so far), never restarting.
           const lifecycleEnvelope: NewEvent | undefined = lifecycle && { ...envelope, eventType: lifecycle.eventType, payload: lifecycle.payload, metadata: caseContext ? { ...lifecycle.metadata, caseContext } : lifecycle.metadata };
@@ -627,7 +638,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
         terminal = { expectedVersion: lifecycle.control.length, eventType: `assignment.${finish.name}`, payload: payload as unknown as Json, metadata: assignmentMetadata(finish.name) };
       }
       try {
-        await append(runTerminal, terminal);
+        await append(runTerminal, terminal, "runtime");
         return "done";
       } catch (error) {
         if (error instanceof LifecycleConflict) continue;

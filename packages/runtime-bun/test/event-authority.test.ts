@@ -52,9 +52,8 @@ describe("producer authority at the emission seam", () => {
   test("the decision is made against the principal the runtime recorded, not one the payload claims", async () => {
     const seen: string[] = [];
     await runOnce({ eventAuthority: "enforce" }, { seen });
-    // Every run append is decided, the terminal included; the identity is always the recorded one.
-    expect(seen[0]).toBe("operator-1|agent.echo|workbench.task.created");
-    expect(seen.every((entry) => entry.startsWith("operator-1|agent.echo|"))).toBe(true);
+    // Exactly the agent-origin emit: the runtime's own terminal is not sent to the policy at all.
+    expect(seen).toEqual(["operator-1|agent.echo|workbench.task.created"]);
   });
 
   test("without the option nothing is decided, so an ungoverned consumer is unchanged", async () => {
@@ -62,5 +61,149 @@ describe("producer authority at the emission seam", () => {
     const status = await runOnce({}, { seen });
     expect(status).toBe("completed");
     expect(seen).toEqual([]);
+  });
+
+  test("a refused terminal cannot strand a run as active: the runtime still records the outcome", async () => {
+    // Every type refused. If the terminal were decided, the run would stay active for good.
+    // Every emission refused (starting the run is still allowed, or there would be no run to strand).
+    const denyEmissions = { authorize: ({ action }: { action: string }) => (action === "event.emit" ? { allow: false, reason: "no" } : { allow: true, reason: "allowed" }) };
+    const runtime = await createRuntime({ store: ":memory:", agents, policy, eventAuthority: "enforce", actions: denyEmissions });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.echo", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const settled = await runtime.service.getRun(caller, { runId: view.runId });
+      // The emit was refused, so the run failed; the runtime recorded that failure itself.
+      expect(settled.status).toBe("failed");
+      const events = (await runtime.store.readStream(`run-${view.runId}`)).map((e) => e.eventType);
+      expect(events).toContain("run.failed");
+      expect(events).not.toContain("workbench.task.created");
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("an agent cannot emit the terminal type to end its own run as completed", async () => {
+    const selfTerminating = [
+      { id: "agent.self-end", version: "1", run: async (_i: unknown, ctx: { emit: (t: string, p: unknown) => Promise<unknown> }) => {
+        await ctx.emit("run.completed", { output: { forged: true } });
+        return { ok: true };
+      } },
+    ] as never;
+    // The policy refuses an agent-authored terminal but allows the runtime's own.
+    const runtime = await createRuntime({
+      store: ":memory:", agents: selfTerminating, policy, eventAuthority: "enforce",
+      actions: { authorize: ({ resource }) => (resource === "run.completed" ? { allow: false, reason: "an agent may not complete a run" } : { allow: true, reason: "allowed" }) },
+    });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.self-end", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const settled = await runtime.service.getRun(caller, { runId: view.runId });
+      expect(settled.status).toBe("failed");
+      const types = (await runtime.store.readStream(`run-${view.runId}`)).map((e) => e.eventType);
+      expect(types.filter((t) => t === "run.completed")).toEqual([]);
+      expect(types).toContain("run.failed");
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("standing is written by the runtime: decision when establishment is allowed, claim when refused", async () => {
+    const read = async (establish: boolean) => {
+      const runtime = await createRuntime({
+        store: ":memory:", agents, policy, eventAuthority: "enforce",
+        actions: { authorize: ({ action }) => (action === "event.establish" && !establish ? { allow: false, reason: "may assert, not establish" } : { allow: true, reason: "allowed" }) },
+      });
+      try {
+        const view = await runtime.service.startRun(caller, { agent: "agent.echo", input: {}, idempotencyKey: "k" });
+        await runtime.idle();
+        const events = await runtime.store.readStream(`run-${view.runId}`);
+        const emitted = events.find((e) => e.eventType === "workbench.task.created")!;
+        const terminal = events.find((e) => e.eventType === "run.completed")!;
+        return { emitted: (emitted.metadata as { standing?: string }).standing, terminal: (terminal.metadata as { standing?: string }).standing };
+      } finally {
+        await runtime.close();
+      }
+    };
+    // Establishment allowed: the event may establish authoritative state. Refused: it is recorded as a claim.
+    expect(await read(true)).toEqual({ emitted: "decision", terminal: "enforcement" });
+    expect((await read(false)).emitted).toBe("claim");
+  });
+
+  test("an event recorded while nothing is enforced is legacy, never authoritative", async () => {
+    const runtime = await createRuntime({ store: ":memory:", agents, policy, actions: actions() });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.echo", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const events = await runtime.store.readStream(`run-${view.runId}`);
+      expect((events.find((e) => e.eventType === "workbench.task.created")!.metadata as { standing?: string }).standing).toBe("legacy");
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("a caller cannot supply its own standing, so it cannot manufacture authority", async () => {
+    const forger = [
+      // `emit` takes only (type, payload); a caller that tries to pass standing is ignored by the runtime, which
+      // writes the value itself. The guard in `append` refuses it outright on any internal path that could.
+      { id: "agent.forger", version: "1", run: async (_i: unknown, ctx: { emit: (t: string, p: unknown, m?: Record<string, unknown>) => Promise<unknown> }) => {
+        await ctx.emit("workbench.task.created", {}, { standing: "decision" });
+        return { ok: true };
+      } },
+    ] as never;
+    const runtime = await createRuntime({ store: ":memory:", agents: forger, policy, actions: { authorize: ({ action }) => (action === "event.establish" ? { allow: false, reason: "assert only" } : { allow: true, reason: "allowed" }) }, eventAuthority: "enforce" });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.forger", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const events = await runtime.store.readStream(`run-${view.runId}`);
+      const emitted = events.find((e) => e.eventType === "workbench.task.created")!;
+      // Establishment was refused, so the runtime's own standing is `claim`; the caller's "decision" did not take.
+      expect((emitted.metadata as { standing?: string }).standing).toBe("claim");
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("no agent-origin event reaches the store when every emission is refused", async () => {
+    // The sweep: several distinct agent-origin write paths, all refused. If a future write path were added that
+    // skipped the seam, this fails because its event type would appear in the stream.
+    const busy = [
+      {
+        id: "agent.busy", version: "1",
+        run: async (_i: unknown, ctx: { step: (n: string, f: () => unknown) => Promise<unknown>; emit: (t: string, p: unknown) => Promise<unknown>; artifact: (n: string, c: unknown) => Promise<unknown> }) => {
+          await ctx.step("one", () => 1);
+          await ctx.emit("workbench.task.created", {});
+          await ctx.artifact("out", { value: 1 });
+          await ctx.step("two", () => 2);
+          return { ok: true };
+        },
+      },
+    ] as never;
+    const runtime = await createRuntime({
+      store: ":memory:", agents: busy, policy, eventAuthority: "enforce",
+      actions: { authorize: ({ action }) => (action === "event.emit" ? { allow: false, reason: "no emissions" } : { allow: true, reason: "allowed" }) },
+    });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.busy", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const types = (await runtime.store.readStream(`run-${view.runId}`)).map((e) => e.eventType);
+      // Everything the agent asked to record is absent; only the runtime's own facts remain.
+      expect(types.filter((t) => t.startsWith("workbench."))).toEqual([]);
+      expect(types.filter((t) => t === "run.step.completed" || t === "run.artifact")).toEqual([]);
+      expect(types).toContain("run.failed");
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("the runtime reports whether it enforces, so a host can refuse to run without it", async () => {
+    const off = await createRuntime({ store: ":memory:", agents, policy, actions: actions() });
+    const on = await createRuntime({ store: ":memory:", agents, policy, actions: actions(), eventAuthority: "enforce" });
+    try {
+      expect(off.eventAuthority).toBe("off");
+      expect(on.eventAuthority).toBe("enforce");
+    } finally {
+      await off.close();
+      await on.close();
+    }
   });
 });

@@ -608,6 +608,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   return {
     assignments: createAssignmentService(core, options.assignmentPacing),
     service: built.service,
+    eventAuthority: options.eventAuthority === "enforce" ? "enforce" : "off",
     startRlmChild: built.startRlmChild,
     admitAndStartRlmChild: built.admitAndStartRlmChild,
     kernel,

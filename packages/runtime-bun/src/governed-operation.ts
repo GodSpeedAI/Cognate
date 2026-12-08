@@ -215,6 +215,24 @@ export class Governor {
   }
 
   /**
+   * Decide whether an event may establish authoritative state, as distinct from merely being emitted. Emitting
+   * records that something was asserted; establishing lets a projection derive authoritative state from it. Both
+   * are asked of the local policy only, and both are asked before the write.
+   */
+  decideEstablishment(request: {
+    readonly caller: Caller;
+    readonly eventType: string;
+    readonly agent: string;
+  }): { readonly allow: boolean; readonly reason: string } {
+    return this.local.authorize({
+      caller: request.caller,
+      action: "event.establish",
+      resource: request.eventType,
+      agent: request.agent,
+    });
+  }
+
+  /**
    * Decide one event emission. Decided by the local policy only, never sent to the external authority: an
    * emission happens inside a run, and a rebuild over a whole log must never depend on a remote answer. The
    * caller is the principal the runtime recorded for the run and the resource is the event type; `agent` is the

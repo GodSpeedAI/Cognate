@@ -123,6 +123,12 @@ export interface CausalChain {
 
 export interface Runtime {
   readonly service: RuntimeService;
+  /**
+   * Producer authority over events, as this runtime actually enforces it. `enforce` means every agent-origin
+   * append was decided by the action policy before it was committed. A host that requires the authoritative mode
+   * reads this and refuses to run unless it is `enforce`: the option being available is not the guarantee.
+   */
+  readonly eventAuthority: "enforce" | "off";
   /** Lifecycle of the assignment a run was opened from (WP-23): interrupt, resume, spend. */
   readonly assignments: AssignmentService;
   readonly kernel: Kernel;
