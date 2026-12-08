@@ -12,6 +12,8 @@ const response = (metadata, status = 200) => new Response(JSON.stringify(metadat
   headers: { "content-type": "application/json" },
 });
 // What a real registry returns for a published tarball; the gate now requires it.
+// Encode a scoped name the way the registry URL does: one "@scope%2fname", not a blanket replace.
+const encodedName = (name) => (name.startsWith("@") ? `${name.slice(0, name.indexOf("/"))}%2f${name.slice(name.indexOf("/") + 1)}` : name);
 const integrity = `sha512-${"A".repeat(86)}==`;
 const meta = (fields) => ({ ...fields, dist: { integrity } });
 const entries = (count = 45) => Array.from({ length: count }, (_, index) => ({ name: `@godspeedai/release-test-${index}` }));
@@ -27,8 +29,8 @@ test("an incomplete dependency closure fails the gate and names the missing pack
   const error = await verifySdkPublication({
     packages, version, head, now: () => (clock += 10), sleep: async () => {}, retryWindowMs: 1, initialRetryDelayMs: 1,
     async fetchImpl(url) {
-      if (url.includes(absent.replace("/", "%2f"))) return response({}, 404);
-      const target = packages.find((item) => url.endsWith(`${item.name.replace("/", "%2f")}/${version}`));
+      if (url.includes(encodedName(absent))) return response({}, 404);
+      const target = packages.find((item) => url.endsWith(`${encodedName(item.name)}/${version}`));
       return response(meta({ name: target?.name, version, gitHead: head }));
     },
   }).catch((failure) => failure);
@@ -41,7 +43,7 @@ test("a package published without tarball integrity metadata is not a complete r
   const error = await verifySdkPublication({
     packages, version, head,
     async fetchImpl(url) {
-      const target = packages.find((item) => url.endsWith(`${item.name.replace("/", "%2f")}/${version}`));
+      const target = packages.find((item) => url.endsWith(`${encodedName(item.name)}/${version}`));
       const bare = { name: target?.name, version, gitHead: head };
       // The version endpoint answers, so "the package exists" is true — but it cannot be installed reproducibly.
       return response(target?.name === packages[1].name ? bare : meta(bare));
@@ -57,7 +59,7 @@ test("a package published from a different source revision is not a complete rel
   const error = await verifySdkPublication({
     packages, version, head,
     async fetchImpl(url) {
-      const target = packages.find((item) => url.endsWith(`${item.name.replace("/", "%2f")}/${version}`));
+      const target = packages.find((item) => url.endsWith(`${encodedName(item.name)}/${version}`));
       return response(meta({ name: target?.name, version, gitHead: target?.name === packages[0].name ? otherHead : head }));
     },
   }).catch((failure) => failure);
@@ -77,7 +79,7 @@ test("public npm receipts verify all 45 packages with no more than five in fligh
       seen.push(url);
       await new Promise((resolve) => setTimeout(resolve, 1));
       active--;
-      const expected = entries().find((item) => url.endsWith(`${item.name.replace("/", "%2f")}/${version}`));
+      const expected = entries().find((item) => url.endsWith(`${encodedName(item.name)}/${version}`));
       return response(meta({ name: expected?.name, version, gitHead: head }));
     },
   });
@@ -164,7 +166,7 @@ test("permanently missing first-wave packages do not starve later registry check
     initialRetryDelayMs: 10,
     maxRetryDelayMs: 10,
     async fetchImpl(url) {
-      const target = entries().find((item) => url.endsWith(`${item.name.replace("/", "%2f")}/${version}`));
+      const target = entries().find((item) => url.endsWith(`${encodedName(item.name)}/${version}`));
       checked.add(target?.name);
       if (Number(target?.name?.split("-").at(-1)) < 5) return response({}, 404);
       return response(meta({ name: target?.name, version, gitHead: head }));
