@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type AgentDefinition, type Assignment, type Caller, formatAssignmentId } from "@godspeedai/cognate-runtime-api";
 import { type ActionPolicy, createRuntime } from "../src/index.ts";
+import { runStream } from "../src/fold.ts";
 
 const caller: Caller = { actor: { id: "operator-1", kind: "user" }, tenant: "t" };
 const policy = { authorize: () => ({ allow: true, policyId: "test", reason: "allowed" }) };
@@ -241,4 +242,55 @@ test("run.started carries the runtime's own standing, so a projection may derive
   } finally {
     await runtime.close();
   }
+});
+
+describe("run identity is the runtime's, not the agent's (settlement condition 1)", () => {
+  // An agent writes code, so it can put anything in a payload: a foreign run id, a foreign stream, a claim to be the
+  // operator. None of it may reach the stored event's identity fields — those are set by the runtime from what it
+  // recorded when the run started (`executor.ts:174-190`: `runId`, `scopeId`, `standing`).
+  const impersonating: AgentDefinition[] = [
+    {
+      id: "agent.impersonator",
+      version: "1",
+      run: async (_input, ctx) => {
+        await ctx.emit("workbench.task.created", {
+          runId: "somebody-elses-run",
+          streamId: "somebody-elses-stream",
+          scopeId: "somebody-elses-scope",
+          actorId: "operator-1",
+          actorKind: "user",
+          standing: "decision",
+        } as never);
+        return { ok: true };
+      },
+    },
+  ];
+
+  test("a payload claiming another run, stream or principal cannot change the recorded identity", async () => {
+    const runtime = await createRuntime({
+      store: ":memory:",
+      agents: impersonating,
+      policy,
+      actions: { authorize: () => ({ allow: true, reason: "allowed" }) },
+      eventAuthority: "enforce",
+    });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.impersonator", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const events = await runtime.store.readStream(runStream(view.runId));
+      const emitted = events.find((event) => event.eventType === "workbench.task.created");
+      expect(emitted).toBeDefined();
+      // The runtime's values, never the payload's.
+      expect(emitted!.runId).toBe(view.runId);
+      expect(emitted!.runId).not.toBe("somebody-elses-run");
+      expect(emitted!.streamId).toBe(runStream(view.runId));
+      expect(emitted!.streamId).not.toBe("somebody-elses-stream");
+      expect(emitted!.scopeId).not.toBe("somebody-elses-scope");
+      // And the standing the runtime decided, not the one the payload asserted.
+      expect((emitted!.metadata as { standing?: string }).standing).toBe("decision");
+      expect(emitted!.payload).toMatchObject({ standing: "decision" });
+    } finally {
+      await runtime.close();
+    }
+  });
 });
