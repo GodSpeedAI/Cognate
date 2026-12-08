@@ -96,6 +96,10 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       const occurredAt = new Date().toISOString();
       const startedMetadata = {
         agent: agent.id, agentVersion: agent.version, startedBy: caller.actor.id, startedByKind: caller.actor.kind,
+        // The runtime's own record that the run exists, composed here from the authenticated caller — the same class the
+        // executor stamps on a runtime-origin append. Without it a projection that derives state from `run.started` (a
+        // session's assignment binding) has no authority context and must refuse it, which is what the Workbench hit.
+        standing: "enforcement",
         rlmParentHistory: 1,
         ...(rlmAdmission ? { rlmProtocol: RLM_PROTOCOL, rlmParentRunId: rlmAdmission.parentRunId, rlmInvocationId: rlmAdmission.invocationId } : {}),
         ...(caseContext ? { caseContext: { ...caseContext, principal: caller.actor.id } as unknown as Json } : {}),

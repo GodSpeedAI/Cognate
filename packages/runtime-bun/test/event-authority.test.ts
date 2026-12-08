@@ -227,3 +227,18 @@ describe("producer authority at the emission seam", () => {
     }
   });
 });
+
+test("run.started carries the runtime's own standing, so a projection may derive state from it", async () => {
+  // A projection that folds `run.started` (a session's assignment binding) needs an authority context. The event is
+  // composed by the runtime inside `run.start` from the authenticated caller, so it is stamped the same way the executor
+  // stamps a runtime-origin append — otherwise the projection must refuse it, and a legitimate binding disappears.
+  const runtime = await createRuntime({ store: ":memory:", agents, policy, actions: actions({}) });
+  try {
+    const view = await runtime.service.startRun(caller, { agent: "agent.echo", input: {}, idempotencyKey: "k" });
+    await runtime.idle();
+    const started = (await runtime.store.readStream(`run-${view.runId}`)).find((e) => e.eventType === "run.started");
+    expect(started?.metadata).toMatchObject({ standing: "enforcement", startedBy: caller.actor.id });
+  } finally {
+    await runtime.close();
+  }
+});
