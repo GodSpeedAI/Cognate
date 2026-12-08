@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-profile-v0.14.0...cognate-profile-v0.15.0) (2026-12-08)
+
+
+### Miscellaneous Chores
+
+* **cognate-profile:** Synchronize cognate SDK packages versions
+
 ## [0.14.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-profile-v0.13.0...cognate-profile-v0.14.0) (2026-12-08)
 
 

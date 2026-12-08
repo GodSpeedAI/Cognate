@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.14.0...cognate-runtime-bun-v0.15.0) (2026-12-08)
+
+
+### Features
+
+* **runtime:** stamp run.started with the runtime own standing ([#113](https://github.com/GodSpeedAI/Cognate/issues/113)) ([480d951](https://github.com/GodSpeedAI/Cognate/commit/480d951b6284c87f548647e5666d051ffe20b3a0))
+
 ## [0.14.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.13.0...cognate-runtime-bun-v0.14.0) (2026-12-08)
 
 
