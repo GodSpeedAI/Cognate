@@ -261,7 +261,13 @@ export interface RuntimeService {
    * with (case, step, episode, id), and it fills the context's `episodeRef` and `assignmentId`. `linkExpiresAt` is the
    * `expires_at` of the delegation link; a later resume is refused after it. Refusals carry an `ASSIGNMENT_*` code.
    */
-  startRun(caller: Caller, request: { readonly agent: string; readonly input: Json; readonly idempotencyKey: string; readonly correlationId?: string; readonly state?: Json; readonly caseContext?: CaseContext; readonly assignment?: Assignment; readonly linkExpiresAt?: string }): Promise<RunView>;
+  /**
+   * Start a run. `scopeId` is the run's scope: the identifier its events, memory and artifacts are scoped to. Omitted,
+   * it is the runtime's own scope, which is what every caller got before this field existed. A session-scoped caller
+   * passes its session id, and the runtime records it at start — the run cannot change it afterwards, and nothing an
+   * agent emits can either.
+   */
+  startRun(caller: Caller, request: { readonly agent: string; readonly input: Json; readonly idempotencyKey: string; readonly correlationId?: string; readonly state?: Json; readonly caseContext?: CaseContext; readonly assignment?: Assignment; readonly linkExpiresAt?: string; readonly scopeId?: string }): Promise<RunView>;
   getRun(caller: Caller, request: { readonly runId: string }): Promise<RunView>;
   cancelRun(caller: Caller, request: { readonly runId: string; readonly reason: string; readonly idempotencyKey: string }): Promise<RunView>;
   /**

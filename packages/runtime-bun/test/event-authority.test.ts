@@ -294,3 +294,57 @@ describe("run identity is the runtime's, not the agent's (settlement condition 1
     }
   });
 });
+
+describe("the run's scope is declared at start and cannot be moved afterwards (SLP-CW-1)", () => {
+  const echo: AgentDefinition[] = [
+    {
+      id: "agent.scoped",
+      version: "1",
+      run: async (_input, ctx) => {
+        // The context reports the scope the runtime established, and the event carries it.
+        await ctx.emit("workbench.task.created", { claimedScope: "another-session" } as never);
+        return { scopeSeen: ctx.scopeId };
+      },
+    },
+  ];
+
+  async function scopeOf(request: { scopeId?: string }) {
+    const runtime = await createRuntime({
+      store: ":memory:", agents: echo, policy,
+      actions: { authorize: () => ({ allow: true, reason: "allowed" }) },
+      eventAuthority: "enforce",
+    });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.scoped", input: {}, idempotencyKey: "k", ...request });
+      await runtime.idle();
+      const events = await runtime.store.readStream(runStream(view.runId));
+      return { view, events };
+    } finally {
+      await runtime.close();
+    }
+  }
+
+  test("a declared scope is what the run's events carry, and what the agent sees", async () => {
+    const { events } = await scopeOf({ scopeId: "session-42" });
+    const started = events.find((event) => event.eventType === "run.started");
+    const emitted = events.find((event) => event.eventType === "workbench.task.created");
+    expect(started!.scopeId).toBe("session-42");
+    expect(emitted!.scopeId).toBe("session-42");
+    // The agent is told the real scope, so it cannot be confused about which one it is acting in.
+    expect(emitted!.payload).toMatchObject({ claimedScope: "another-session" });
+    expect(emitted!.scopeId).not.toBe("another-session");
+  });
+
+  test("an omitted scope keeps the runtime's own, so no existing caller changes behaviour", async () => {
+    // Two undeclared starts agree with each other and disagree with a declared one: the default is the runtime's own
+    // scope, whatever it is, and nothing about an ordinary start moved.
+    const first = await scopeOf({});
+    const second = await scopeOf({});
+    const declared = await scopeOf({ scopeId: "session-42" });
+    const scopeOfRun = (r: { events: readonly { eventType: string; scopeId: string }[] }) =>
+      r.events.find((event) => event.eventType === "run.started")!.scopeId;
+    expect(scopeOfRun(first)).toBe(scopeOfRun(second));
+    expect(scopeOfRun(first)).not.toBe("session-42");
+    expect(scopeOfRun(declared)).toBe("session-42");
+  });
+});
