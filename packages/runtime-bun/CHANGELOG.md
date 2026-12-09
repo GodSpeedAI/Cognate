@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.15.0...cognate-runtime-bun-v0.16.0) (2026-12-09)
+
+
+### Features
+
+* **runtime:** let a caller declare the run scope, established at start ([#118](https://github.com/GodSpeedAI/Cognate/issues/118)) ([7a4151f](https://github.com/GodSpeedAI/Cognate/commit/7a4151f4ec0b85d594da8ce4a0791e0b0b95d883))
+
 ## [0.15.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.14.0...cognate-runtime-bun-v0.15.0) (2026-12-08)
 
 
