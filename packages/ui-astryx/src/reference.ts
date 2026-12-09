@@ -1,6 +1,8 @@
-// Owner-qualified reference helpers (convergent governed execution, Q9). The reference shape lives
-// in ./types.ts; these are the pure derivations every surface and reader shares. No engine types.
-import type { RefSelector, SemanticRef } from "./types.ts";
+// Owner-qualified reference helpers (convergent governed execution, Q9). The reference SHAPE lives
+// in `@godspeedai/cognate-kernel-api` (types only). These pure derivations are the surface/reader's
+// own machinery, so they live here rather than enlarging the kernel-api runtime surface, which the
+// profile invariant ("the kernel-api runtime surface is fixed") pins. No engine types.
+import type { RefSelector, SemanticRef } from "@godspeedai/cognate-kernel-api";
 
 /** The owner namespace of a reference, defaulting to `namespace` for references predating the owner-qualified shape. */
 export function referenceOwner(ref: SemanticRef): string {

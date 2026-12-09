@@ -10,9 +10,9 @@
 //  * Validated vs raw. readSurface validates bounded blocks strictly; unknown or malformed input
 //    becomes visible "unavailable" material carrying its raw payload as a safe historical read.
 import type { Json, RefSelector, SemanticRef } from "@godspeedai/cognate-kernel-api";
-import { referenceIdentity, referenceKey, referenceSelector } from "@godspeedai/cognate-kernel-api";
+import { referenceIdentity, referenceKey, referenceSelector } from "./reference.ts";
 
-export { referenceIdentity, referenceKey } from "@godspeedai/cognate-kernel-api";
+export { referenceIdentity, referenceKey } from "./reference.ts";
 
 /** The live contract version this package writes. */
 export const SURFACE_SCHEMA_VERSION = "cognate.surface/2";
