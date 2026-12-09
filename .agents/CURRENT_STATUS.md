@@ -1,27 +1,26 @@
 # Current status
 
-**Status revision:** 107
+**Status revision:** 108
 
-**Stage:** SEA-Forge#206 Cognate: owner-qualified reference selector and shared surface contract
+**Stage:** SEA-Forge#209 Cognate: execution-bound containment showing at the bubblewrap launch boundary
 
-**Summary:** Extended kernel-api `SemanticRef` (additive) with owner namespace, material kind, stable material identity and anchor and a `RefSelector` (live | pinned revision/digest), plus `referenceOwner`/`referenceSelector`/`referenceIdentity`/`referenceKey`/`isPinnedReference`. Added `@godspeedai/cognate-ui-astryx` `semantic-surface.ts` (versioned envelope: schema version, surface id, owner, bounded validated blocks, references, declared operation bindings; `readSurface`; `resolveReference`; immutable `surfaceRevision`; separate `SurfacePlacement`/`AttentionState`; migration for adjacent/historical versions) and `surface-renderers.tsx` (`SurfaceView` renders only through a module-private closed dispatch keyed by validated block kind). Source labels/badges read only from the governed record projection; unknown version or malformed payload renders as visible unavailable material carrying its raw payload as a safe historical read. Fixtures for current (/2), adjacent (/1) and historical (/0).
+**Summary:** Added an execution-bound `ContainmentShowing` produced at the linux-bubblewrap launch boundary. `process.exec` now returns `ExecResult.showing` and calls a runtime-registered `onShowing` listener. The showing carries a provider-assigned execution id, the caller's invocation and attempt when supplied, the world, the provider and a stable launch-profile id, with SEA-Forge-terms outcome (`ExecutionStatus`) and lifecycle (`LifecycleContainment`, `no_process` included). Containment facts for isolation, filesystem, network and lifecycle are read from `/proc/<pid>` for the exact execution (bubblewrap's init once it has forked the workload); each states its scope and named unverified cases and is `shown` / `unsupported` / `refuted`, never enforced. A launch that produced no process is recorded as `no_process` and is not evidence-eligible. New `containment.ts` module with an injectable `KernelReader`; `types.ts` additions are additive.
 
 **Verified:**
 
 - bun run typecheck: exit 0
-- bun test packages/ui-astryx/test/semantic-surface.test.tsx: 18 pass / 0 fail
-- bun test packages/ui-astryx packages/kernel-api: 21 pass / 0 fail
-- bun run check: Substrate check passed
-- bun scripts/check-readmes.mjs: OK (46 packages)
-- bun test tests/proof-routing.test.ts: 5 pass / 0 fail; tests/release-publication.test.mjs: 18 pass / 0 fail
-- gates CG-KRN-001..009 and CG-UI-001..003: PASS
+- bun run check: Substrate check passed (81 requirements, 0 blocked)
+- bun test packages/execution: 119 pass / 0 fail (10 OS-gated skips)
+- bun test packages/execution-ssh packages/execution-wsl: 45 pass / 0 fail
+- COGNATE_BWRAP_TESTS=1 with the reviewed upstream 0.12.0 attestation: bun test packages/execution/test/bubblewrap.test.ts: 15 pass / 0 fail (real contained execution; showing bound, facts shown, callback delivered)
 
 **Limits:**
 
-- npm publication not performed: the release-please linked-version bump and publish need release authority. This change readies the packages (public exports, README, manifest, lock) for the next release.
-- `just verify` exits non-zero in this environment only because CG-EVT-009 (Postgres multiprocess integration) cannot run: pg0 is not installed (`just db-setup`). Unrelated to this change.
-- Consumer cutover (Workbench first, Horizon second switching writers) is out of scope; the contract and reader are delivered reader-first per Q41.
+- The real-execution gate is explicit and ran on this WSL2 host only, against the reviewed upstream 0.12.0 binary (sha256 `44f8437bfc9a54233d765590038b497fb7a3726e797b611da29e2bc8f4d6cee1`). CI parity and other hosts were not exercised.
+- Kernel reads run for measured `process.exec` launches only; the namespace preflight and the filesystem helper launches are provider plumbing and carry no showing.
+- `bun run test` (whole workspace) does not terminate in this environment: an unrelated docs-viewer test starts a server and hangs; `packages/runtime-bun` also hangs; `packages/realitytrace` has one environment failure (SXR binary not installed, `just setup-realitytrace`). None is caused by this change.
+- Consumer wiring (Workbench correlating the showing to the measurement and attempt, #215) and the SLP runtime admission gate (#214) are out of scope.
 
-**Next:** Release `@godspeedai/cognate-ui-astryx` and `@godspeedai/cognate-kernel-api` carrying the contract and compatible reader, then adopt in Workbench first and Horizon second.
+**Next:** Workbench (#215) consumes the showing: launch the verifier through the provider boundary, register `onShowing`, and bind the showing's execution id, invocation and attempt to the measurement; keep the outcome unsettled when it is absent.
 
-**Evidence:** `packages/kernel-api/src/types.ts`, `packages/kernel-api/src/reference.ts`, `packages/ui-astryx/src/semantic-surface.ts`, `packages/ui-astryx/src/surface-renderers.tsx`, `packages/ui-astryx/test/semantic-surface.test.tsx`
+**Evidence:** `packages/execution/src/containment.ts`, `packages/execution/src/types.ts`, `packages/execution/src/bubblewrap.ts`, `packages/execution/src/index.ts`, `packages/execution/test/containment.test.ts`, `packages/execution/test/bubblewrap.test.ts`, `docs/contracts/linux-bubblewrap-world.md`

@@ -1,11 +1,12 @@
 // Linux child-process containment behind the native execution-world ports. The host application
 // remains trusted. This provider is opt-in and never falls back to local execution.
-import { createHash } from "node:crypto";
+import { createHash,randomUUID } from "node:crypto";
 import { realpathSync,statSync } from "node:fs";
-import { readFile,realpath } from "node:fs/promises";
+import { readFile,readlink,realpath } from "node:fs/promises";
 import { basename,dirname,isAbsolute,relative,resolve,sep } from "node:path";
 import { commandFileSystem } from "./command.ts";
-import { PathEscapeError,WorldUnavailableError,type ExecResult,type ExecSpec,type ExecutionWorldProvider,type FileSystemPort } from "./types.ts";
+import { assembleShowing,launchProfileId,noProcessShowing,observeContainment,type KernelReader,type ShowingBinding } from "./containment.ts";
+import { PathEscapeError,WorldUnavailableError,type ContainmentFact,type ContainmentShowing,type ExecResult,type ExecSpec,type ExecutionStatus,type ExecutionWorldProvider,type FileSystemPort } from "./types.ts";
 
 export interface BubblewrapExecutionWorldOptions {
   readonly worldId?:string;
@@ -19,6 +20,12 @@ export interface BubblewrapExecutionWorldOptions {
   readonly bunExecutable?:string;
   readonly timeoutMs?:number;
   readonly maxOutputBytes?:number;
+  /**
+   * A runtime-registered listener called with each measured execution's showing. It is a property
+   * of the provider the runtime builds, not a field of an execution request the agent fills. A
+   * listener that throws does not change the execution, whose result still carries the showing.
+   */
+  readonly onShowing?:(showing:ContainmentShowing)=>void;
 }
 const PUBLIC_ROOTS=new Set(["/usr/bin","/usr/lib","/usr/lib64","/bin","/lib","/lib64"]);
 const ENVIRONMENT=new Set(["LANG","LC_ALL","TZ","TERM"]);
@@ -70,7 +77,44 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
     }
     return virtual;
   };
-  const launch=async(spec:ExecSpec,signal?:AbortSignal):Promise<ExecResult>=>{
+  const kernelReader:KernelReader={
+    read:async path=>{try{return await readFile(path,"utf8");}catch{return undefined;}},
+    readLink:async path=>{try{return await readlink(path);}catch{return undefined;}},
+  };
+  // The measured execution is bubblewrap's enclosed process: the direct child of the monitor Bun
+  // spawned (the monitor itself stays outside the namespaces). Reading the monitor would describe a
+  // different execution, so a child that cannot be located reads as unsupported, never as refuted.
+  const childrenOf=async(pid:number):Promise<readonly number[]|undefined>=>{
+    const raw=await kernelReader.read(`/proc/${pid}/task/${pid}/children`);
+    return raw===undefined ? undefined : raw.trim().split(/\s+/).filter(Boolean).map(Number);
+  };
+  // bubblewrap's init is PID 1 in the new namespace; it forks the workload and only then drops its
+  // capabilities. Read the settled sandbox: a known init that has handed off to the workload.
+  const locateSandbox=async(monitorPid:number):Promise<number|undefined>=>{
+    let seen:number|undefined;
+    for(let attempt=0;attempt<250;attempt+=1){
+      const sandbox=await childrenOf(monitorPid);
+      if(sandbox===undefined)return seen;
+      const init=sandbox[0];
+      if(init!==undefined){
+        seen=init;
+        const workload=await childrenOf(init);
+        if(workload===undefined)return seen;
+        if(workload.length>0){
+          const status=await kernelReader.read(`/proc/${init}/status`);
+          const capEff=status?.split("\n").find(line=>line.startsWith("CapEff:"))?.slice("CapEff:".length).trim();
+          if(capEff!==undefined && /^0+$/.test(capEff))return init;
+        }
+      }
+      await Bun.sleep(2);
+    }
+    return seen;
+  };
+  const profileId=launchProfileId({executable,binarySha256:proof.binarySha256,workspace,runtimeRoots:[...new Set(options.runtimeRoots)],bunExecutable,timeoutMs,maxOutputBytes:outputLimit});
+  const deliver=(showing:ContainmentShowing)=>{try{options.onShowing?.(showing);}catch{}};
+  // `measure` marks an execution the caller is measuring (process.exec), which carries a showing.
+  // The preflight and the filesystem helper launches are provider plumbing, not measured executions.
+  const launch=async(spec:ExecSpec,signal?:AbortSignal,measure=false):Promise<ExecResult>=>{
     if(disposed)unavailable("Execution world is disposed");
     if(signal?.aborted)throw new DOMException("Execution cancelled","AbortError");
     if(!spec.argv.length || spec.argv.some(arg=>typeof arg!=="string" || arg.includes("\0")))throw new Error("Invalid process argv");
@@ -82,8 +126,19 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
       ...(bunExecutable ? ["--ro-bind",bunExecutable,"/opt/cognate/bin/bun"]:[]),
       "--bind",workspace,"/workspace","--chdir",cwd,"--setenv","PATH","/opt/cognate/bin:/usr/bin:/bin","--setenv","HOME","/nonexistent",
       ...Object.entries(spec.env ?? {}).flatMap(([key,value])=>["--setenv",key,value]),"--",...spec.argv];
-    const proc=Bun.spawn(args,{env:{},stdin:"ignore",stdout:"pipe",stderr:"pipe"});
+    const binding:ShowingBinding={executionId:randomUUID(),invocation:spec.invocation,world:{id:worldId,kind:"linux-bubblewrap"},providerName:"linux-bubblewrap",binarySha256:proof.binarySha256,profileId};
+    let proc:ReturnType<typeof Bun.spawn>;
+    try{proc=Bun.spawn(args,{env:{},stdin:"ignore",stdout:"pipe",stderr:"pipe"});}
+    catch(error){if(measure)deliver(noProcessShowing(binding,"spawn_failed"));throw error;}
     live.add(proc);
+    // Read the kernel's record for this execution as soon as its process exists, while it is alive.
+    const facts:readonly ContainmentFact[]=measure ? await observeContainment(await locateSandbox(proc.pid),kernelReader) : [];
+    const finish=(status:ExecutionStatus):ContainmentShowing|undefined=>{
+      if(!measure)return undefined;
+      const showing=assembleShowing(binding,status,"pid_namespace",facts);
+      deliver(showing);
+      return showing;
+    };
     let timedOut=false,overflow=false;
     const stop=()=>{try{proc.kill("SIGKILL");}catch{}};
     const limit=spec.timeoutMs===undefined ? timeoutMs:Math.min(timeoutMs,spec.timeoutMs);
@@ -102,7 +157,13 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
       const exitCode=await proc.exited;
       if(signal?.aborted)throw new DOMException("Execution cancelled","AbortError");
       if(overflow)throw new Error("Execution output limit exceeded; sandbox terminated");
-      return {stdout,stderr,exitCode,timedOut};
+      const showing=finish(timedOut ? "timed_out" : "completed");
+      return {...(showing ? {showing} : {}),stdout,stderr,exitCode,timedOut};
+    }catch(error){
+      // An interrupted execution still carries its showing: cancelled and terminated are not silently lost.
+      if(error instanceof DOMException && error.name==="AbortError")finish("cancelled");
+      else if(error instanceof Error && error.message.includes("output limit"))finish("terminated");
+      throw error;
     }finally{clearTimeout(timer);signal?.removeEventListener("abort",stop);live.delete(proc);}
   };
   // All filesystem effects also execute in the namespace. Host path checks improve errors;
@@ -118,5 +179,5 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
   const probe=await launch({argv:["/usr/bin/true"],cwd:workspace,timeoutMs:5000});
   if(probe.exitCode!==0 || probe.timedOut)unavailable("bubblewrap namespace preflight failed: "+probe.stderr.slice(0,500));
   return {worldId,kind:"linux-bubblewrap",metadata:{containment:"linux-child-process-namespaces",network:"denied",workspace:basename(workspace),binarySha256:proof.binarySha256,resourceLimits:"wall-time-and-output-only"},fileSystem,
-    process:{exec:(spec,execOptions)=>launch(spec,execOptions?.signal)},async dispose(){if(disposed)return;disposed=true;for(const proc of live){try{proc.kill("SIGKILL");}catch{}}await Promise.all([...live].map(proc=>proc.exited));}};
+    process:{exec:(spec,execOptions)=>launch(spec,execOptions?.signal,true)},async dispose(){if(disposed)return;disposed=true;for(const proc of live){try{proc.kill("SIGKILL");}catch{}}await Promise.all([...live].map(proc=>proc.exited));}};
 }

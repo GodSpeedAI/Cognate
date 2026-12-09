@@ -18,6 +18,15 @@ export interface DirEntry {
 }
 
 /**
+ * The admitted operation a launch realises, so a containment showing binds to the exact invocation
+ * and attempt under measurement rather than to the execution request the agent fills.
+ */
+export interface ExecutionInvocation {
+  readonly id: string;
+  readonly attempt: number;
+}
+
+/**
  * One process launch. `argv[0]` is the program; `cwd` is a provider-owned root (an OS path for the
  * local provider, a POSIX path for the SSH provider) and is only meaningful to the provider that
  * minted it.
@@ -27,6 +36,8 @@ export interface ExecSpec {
   readonly cwd: string;
   readonly env?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
+  /** The caller-known invocation/attempt this execution realises. Bound into the showing when present. */
+  readonly invocation?: ExecutionInvocation;
 }
 
 export interface ExecResult {
@@ -34,6 +45,78 @@ export interface ExecResult {
   readonly stderr: string;
   readonly exitCode: number;
   readonly timedOut: boolean;
+  /** The execution-bound containment showing, when the provider produced one. Absent is not eligible. */
+  readonly showing?: ContainmentShowing;
+}
+
+/**
+ * How a measured execution ended, in SEA-Forge's `ExecutionStatus` terms. A spawn that never
+ * produced a process is kept apart from one that ran.
+ */
+export type ExecutionStatus = "completed" | "timed_out" | "cancelled" | "terminated" | "spawn_failed";
+
+/**
+ * The lifecycle mechanism that actually held, in SEA-Forge's `LifecycleContainment` terms.
+ * `no_process` states a spawn that never succeeded and is never read as shown.
+ */
+export type LifecycleContainment = "pid_namespace" | "no_process";
+
+/** The containment properties a showing must account for (requirement 8). */
+export type ContainmentProperty = "isolation" | "filesystem" | "network" | "lifecycle";
+
+/**
+ * The outcome of reading one property for the exact execution. `unsupported` is a fact that could
+ * not be read; `refuted` is a fact that was read and did not hold. Neither is ever read as shown.
+ */
+export type ContainmentResult = "shown" | "unsupported" | "refuted";
+
+/** One kernel-backed reading of the exact execution. `value` is undefined when the kernel refused the read. */
+export interface ContainmentReading {
+  readonly source: string;
+  readonly value: string | undefined;
+}
+
+/**
+ * One required property, shown from kernel-backed reads of the exact execution. Launch
+ * configuration, the provider's name and any process-tree report are separate inputs and never
+ * appear here: `observed` holds only `/proc/<pid>/…` readings for the measured process.
+ */
+export interface ContainmentFact {
+  readonly property: ContainmentProperty;
+  readonly result: ContainmentResult;
+  /** What the reading covers for this execution — the actual scope, not the requested posture. */
+  readonly scope: string;
+  readonly observed: readonly ContainmentReading[];
+  /** Cases this reading does not verify, named rather than implied. */
+  readonly unverified: readonly string[];
+}
+
+/** The identity of the exact execution a showing describes. */
+export interface ExecutionIdentity {
+  readonly id: string;
+  readonly invocation: string | undefined;
+  readonly attempt: number | undefined;
+}
+
+/**
+ * An execution-bound containment showing, produced at the trusted launch boundary and bound to one
+ * execution. It is authored by the runtime from kernel reads of that execution; it cannot be moved
+ * to another execution, and a launch that produced none is not evidence-eligible.
+ */
+export interface ContainmentShowing {
+  readonly id: string;
+  readonly producer: { readonly kind: "trusted-launch-boundary"; readonly id: string };
+  readonly world: { readonly id: string; readonly kind: WorldKind };
+  readonly provider: { readonly name: string; readonly binarySha256: string };
+  readonly profile: { readonly id: string };
+  readonly execution: ExecutionIdentity;
+  readonly status: ExecutionStatus;
+  readonly lifecycle: LifecycleContainment;
+  readonly facts: readonly ContainmentFact[];
+  /** The scope this showing covers, aggregated from the facts' own scopes. */
+  readonly scope: string;
+  /** True only when the showing is bound and every required fact is shown. */
+  readonly evidenceEligible: boolean;
 }
 
 export interface ExecOptions {
