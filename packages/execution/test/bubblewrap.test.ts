@@ -4,6 +4,7 @@ import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PathEscapeError } from "../src/types.ts";
+import type { ContainmentShowing } from "../src/types.ts";
 import { bubblewrapExecutionWorld } from "../src/bubblewrap.ts";
 
 const runtimeRoots = ["/usr/bin", "/usr/lib", "/lib", "/lib64"];
@@ -260,6 +261,76 @@ describe("bubblewrap OS containment (explicit privileged integration gate)", () 
       await expect(provider.process.exec({argv:["/usr/bin/yes"],cwd:root})).rejects.toThrow("output limit");
       await provider.dispose();
       await expect(bubblewrapExecutionWorld({...osWorldOptions(root),provenance:{...osAttestation!.provenance,binarySha256:"0".repeat(64)}})).rejects.toThrow("changed");
+    }finally{await rm(root,{recursive:true,force:true});}
+  });
+
+  // Real-execution acceptance (ticket #209). These run only under the explicit OS gate above; the
+  // unit results in containment.test.ts are labelled separately and do not stand in for these.
+  test.skipIf(!runOsTests)("a contained launch returns an execution-bound showing, and a second launch is equally bound to a different execution",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"cognate-bwrap-showing-"));
+    const seen:ContainmentShowing[]=[];
+    try{
+      const provider=await bubblewrapExecutionWorld({...osWorldOptions(root),onShowing:showing=>{seen.push(showing);}});
+      const spec={argv:["/usr/bin/bash","-c","sleep 0.2"],cwd:root,invocation:{id:"verify-1",attempt:1}};
+      const first=await provider.process.exec(spec);
+      const second=await provider.process.exec({...spec,invocation:{id:"verify-1",attempt:2}});
+      expect(first.showing).toBeDefined();
+      expect(second.showing).toBeDefined();
+      const a=first.showing!,b=second.showing!;
+      expect(a.execution.id).not.toBe(b.execution.id);
+      expect(a.execution.invocation).toBe("verify-1");
+      expect(a.execution.attempt).toBe(1);
+      expect(b.execution.attempt).toBe(2);
+      expect(a.profile.id).toBe(b.profile.id);
+      expect(a.world).toEqual({id:"bwrap-os-test",kind:"linux-bubblewrap"});
+      expect(a.provider.name).toBe("linux-bubblewrap");
+      expect(a.provider.binarySha256).toBe(osAttestation!.provenance.binarySha256);
+      expect(a.evidenceEligible).toBe(true);
+      expect(b.evidenceEligible).toBe(true);
+      expect(seen.map(s=>s.execution.id)).toContain(a.execution.id);
+      expect(seen.map(s=>s.execution.id)).toContain(b.execution.id);
+      await provider.dispose();
+    }finally{await rm(root,{recursive:true,force:true});}
+  });
+
+  test.skipIf(!runOsTests)("the showing's facts are kernel reads of the exact execution with scope and named unverified cases",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"cognate-bwrap-facts-"));
+    try{
+      const provider=await bubblewrapExecutionWorld(osWorldOptions(root));
+      const result=await provider.process.exec({argv:["/usr/bin/bash","-c","sleep 0.2; echo hi"],cwd:root});
+      const showing=result.showing!;
+      expect(showing.facts.map(fact=>fact.property)).toEqual(["isolation","filesystem","network","lifecycle"]);
+      for(const fact of showing.facts){
+        expect(fact.result).toBe("shown");
+        expect(fact.observed.length).toBeGreaterThan(0);
+        for(const entry of fact.observed)expect(entry.source).toMatch(/^\/proc\/\d+\//);
+        expect(fact.scope.length).toBeGreaterThan(0);
+        expect(fact.unverified.length).toBeGreaterThan(0);
+      }
+      expect(showing.scope.length).toBeGreaterThan(0);
+      // Launch configuration and any process-tree report are separate inputs, never the showing.
+      const text=JSON.stringify(showing);
+      for(const flag of ["--unshare-all","--bind","--ro-bind","--cap-drop","--die-with-parent"])expect(text).not.toContain(flag);
+      await provider.dispose();
+    }finally{await rm(root,{recursive:true,force:true});}
+  });
+
+  test.skipIf(!runOsTests)("an interrupted execution still carries its showing, never silently lost",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"cognate-bwrap-abort-"));
+    const seen:ContainmentShowing[]=[];
+    try{
+      const provider=await bubblewrapExecutionWorld({...osWorldOptions(root),onShowing:showing=>{seen.push(showing);}});
+      const abort=new AbortController();
+      const pending=provider.process.exec({argv:["/usr/bin/bash","-c","touch /workspace/started; sleep 5"],cwd:root},{signal:abort.signal});
+      for(let i=0;i<100 && !await Bun.file(join(root,"started")).exists();i++)await Bun.sleep(5);
+      abort.abort();
+      await expect(pending).rejects.toThrow("cancelled");
+      expect(seen.length).toBe(1);
+      expect(seen[0]!.status).toBe("cancelled");
+      expect(seen[0]!.lifecycle).toBe("pid_namespace");
+      expect(seen[0]!.facts.every(fact=>fact.result==="shown")).toBe(true);
+      expect(seen[0]!.evidenceEligible).toBe(true);
+      await provider.dispose();
     }finally{await rm(root,{recursive:true,force:true});}
   });
 });

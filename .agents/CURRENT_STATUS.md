@@ -1,23 +1,26 @@
 # Current status
 
-**Status revision:** 106
+**Status revision:** 108
 
-**Stage:** SEA-Forge#117 Cognate half: CodeRabbit review threads addressed
+**Stage:** SEA-Forge#209 Cognate: execution-bound containment showing at the bubblewrap launch boundary
 
-**Summary:** SeaForgeAuthority.settleReceipt spawns the native `sea-forge receipt-relay --socket --server-uid`, which checks the server peer uid before sending the 4-key authority_settle_receipt request, and accepts only a final, allowlisted receipt projection for the requested operation and world. COGNATE_SEA_FORGE_RECEIPT_RELAY and COGNATE_SEA_FORGE_SERVER_UID (decimal uid only; account names are not resolved) are set together or startup fails; neither set keeps receipts refused (receipt_peer_unverified). Only the receipt exchange uses the relay. Review fixes: peerVerified literal separates authentic receipts (settleReceipt) from governed attempts (settle); relay binary trust check (receipt_relay_untrusted); decimal uid only; stdin write checked and stdout read concurrently; fatal UTF-8 decode; presence-based env pairing; interpretReceiptProjection no longer exported. Round 2: whole-chain path trust (StrictModes), interpreter module-private, exact envelope-id pattern, reader cancel on timeout, mode-independent env pairing, threat-model README. Round 3: no sticky exception; the relay chain is checked once in the SeaForgeAuthority constructor (RelayUntrustedError) and the resolved path is spawned with no per-request realpath or stat. README example now sets COGNATE_WORLD_REF; fake-relay test scripts shell-quote every interpolated path.
+**Summary:** Added an execution-bound ContainmentShowing produced at the linux-bubblewrap launch boundary. process.exec now returns ExecResult.showing and calls a runtime-registered onShowing listener. The showing carries a provider-assigned execution id, the caller's invocation and attempt, the world, the provider and a stable launch-profile id, with SEA-Forge-terms outcome (ExecutionStatus) and lifecycle (LifecycleContainment, no_process included). Containment facts for isolation, filesystem, network and lifecycle are read from /proc/<pid> for the exact execution (bubblewrap's init once it has forked the workload); each states its scope and named unverified cases and is shown/unsupported/refuted, never enforced. A launch that produced no process is recorded as no_process and is not evidence-eligible. New containment.ts module with an injectable KernelReader; types.ts additions are additive.
 
 **Verified:**
 
 - bun run typecheck: exit 0
-- receipt-relay.test.ts: 31 pass / 0 fail (six-suite run at eafb9476: 131 pass / 0 fail / 3 skip)
+- bun run check: Substrate check passed (81 requirements, 0 blocked)
+- bun test packages/execution: 119 pass / 0 fail (10 OS-gated skips)
+- bun test packages/execution-ssh packages/execution-wsl: 45 pass / 0 fail
+- COGNATE_BWRAP_TESTS=1 with the reviewed upstream 0.12.0 attestation: bun test packages/execution/test/bubblewrap.test.ts: 15 pass / 0 fail (real contained execution; showing bound, facts shown, callback delivered)
 
 **Limits:**
 
-- Scoped to Cognate: the reported false-failure signal was packages/runtime-bun/test/rlm-recovery.test.ts. Cognate-Workbench's default store is SQLite (T3) and its PostgreSQL path is an explicit COGNATE_POSTGRES_URL opt-in, so it does not produce the per-test timeouts and was not changed.
-- The probe is TCP-only by design; a reachable port with unusable credentials still fails in the suite's own store open.
-- No joined proof against the live godspeed-sea-forge gateway yet (guarded live test not run); an independent hardening review precedes merge.
-- The relay is Linux only; a failure after the relay connected is ambiguous and must not be retried automatically.
+- The real-execution gate is explicit and ran on this WSL2 host only, against the reviewed upstream 0.12.0 binary (sha256 44f8437bfc9a54233d765590038b497fb7a3726e797b611da29e2bc8f4d6cee1). CI parity and other hosts were not exercised.
+- Kernel reads run for measured process.exec launches only; the namespace preflight and the filesystem helper launches are provider plumbing and carry no showing.
+- bun run test (whole workspace) does not terminate in this environment: an unrelated docs-viewer test starts a server and hangs; packages/runtime-bun also hangs; packages/realitytrace has one environment failure (SXR binary not installed, just setup-realitytrace). None is caused by this change.
+- Consumer wiring (Workbench correlating the showing to the measurement and attempt, #215) and the SLP runtime admission gate (#214) are out of scope.
 
-**Next:** Independent hardening review of the #117 Cognate PR, then the joined proof against the live gateway once it starts.
+**Next:** Workbench (#215) consumes the showing: launch the verifier through the provider boundary, register onShowing, and bind the showing's execution id, invocation and attempt to the measurement; keep the outcome unsettled when it is absent.
 
-**Evidence:** `packages/runtime-bun/src/sea-forge-authority.ts`, `packages/runtime-bun/src/governance-env.ts`, `packages/runtime-bun/test/receipt-relay.test.ts`, `packages/runtime-bun/README.md`
+**Evidence:** `packages/execution/src/containment.ts`, `packages/execution/src/types.ts`, `packages/execution/src/bubblewrap.ts`, `packages/execution/src/index.ts`, `packages/execution/test/containment.test.ts`, `packages/execution/test/bubblewrap.test.ts`, `docs/contracts/linux-bubblewrap-world.md`

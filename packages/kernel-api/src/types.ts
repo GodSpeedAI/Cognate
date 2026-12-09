@@ -7,6 +7,17 @@
  */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
+/**
+ * How an owner-qualified reference resolves (convergent governed execution, Q9). A `live` selector
+ * resolves the value current at the time of an authorised read; a `pinned` selector names an
+ * immutable revision or digest and resolves exactly that value. Evidence-bearing representations
+ * hold only pinned references.
+ */
+export type RefSelector =
+  | { readonly mode: "live" }
+  | { readonly mode: "pinned"; readonly revision: string }
+  | { readonly mode: "pinned"; readonly digest: string };
+
 /** Opaque reference to an existing semantic object (spec §7.1). Produced by semantic adapters. */
 export interface SemanticRef {
   readonly namespace: string;
@@ -17,6 +28,16 @@ export interface SemanticRef {
   readonly source: { readonly uri: string; readonly digest: string };
   /** Cognate-owned adapter projection schema version. */
   readonly projectionVersion: string;
+  /** Owner namespace of the material (convergent governed execution, Q9). Defaults to `namespace`. */
+  readonly owner?: string;
+  /** Kind of material the reference names (e.g. `observation`, `document`). */
+  readonly materialKind?: string;
+  /** Stable identity of the material within its owner and kind. */
+  readonly materialId?: string;
+  /** Anchor within the material (e.g. a region, block or passage). */
+  readonly anchor?: string;
+  /** Live or pinned resolution selector. Absent means `live`. */
+  readonly selector?: RefSelector;
 }
 
 export interface Principal {

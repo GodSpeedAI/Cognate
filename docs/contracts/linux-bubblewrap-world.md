@@ -23,6 +23,32 @@ sensitive host data is already data inside the workspace. The provider does not 
 application, authenticate callers, make arbitrary external effects exactly once, or establish a
 production deployment. Independent security review remains required.
 
+## Execution-bound containment showing
+
+Every measured execution (`process.exec`; the namespace preflight and the filesystem helper launches
+are provider plumbing, not measured executions) carries a `ContainmentShowing` on its `ExecResult`
+and through the runtime-registered `onShowing` listener. It is bound to that one execution: a
+provider-assigned execution id, the caller's invocation and attempt when supplied, the world and the
+provider, and a stable launch-profile id. A second launch on the same profile is bound to a different
+execution with the same profile id.
+
+The showing's containment facts are read from the kernel for the exact execution, never from the
+launch configuration, the provider's name or a process-tree report. The provider is the parent of
+the bubblewrap monitor it spawns; it reads bubblewrap's init process (PID 1 in the new namespace)
+once that init has forked the workload, and it cites only `/proc/<pid>/…` reads:
+
+- **isolation** — the execution's own mount and user namespaces and empty effective capabilities.
+- **filesystem** — the root is a private tmpfs; the workspace is the only writable host bind; the
+  runtime roots are read-only.
+- **network** — an unshared network namespace holding only a private loopback interface.
+- **lifecycle** — the execution is PID 1 in a private pid namespace and ends with the provider parent.
+
+Each fact states its actual scope and the cases it does not verify. A fact whose reads cannot be
+taken is `unsupported`; a fact that was read and does not hold is `refuted`; neither is ever read as
+shown. A launch that produced no process is recorded through `LifecycleContainment`'s `no_process`
+term and is not evidence-eligible. A showing is evidence-eligible only when it is bound and every
+required fact is shown.
+
 Binding a home or credential directory as the workspace explicitly exposes its contents at
 `/workspace`; the provider does not classify secrets. Workspace selection needs its own authority
 policy. The host-home paths are absent from the namespace, which is a narrower guarantee than

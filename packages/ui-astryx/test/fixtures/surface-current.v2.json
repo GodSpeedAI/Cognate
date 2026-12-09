@@ -1,0 +1,29 @@
+{
+  "schemaVersion": "cognate.surface/2",
+  "surfaceId": "surface.settlement.acme",
+  "owner": "acme",
+  "references": [
+    {
+      "namespace": "acme",
+      "id": "acme::Observation/refl-1",
+      "kind": "observation",
+      "source": { "uri": "realitytrace://acme/obs/refl-1", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+      "projectionVersion": "1",
+      "owner": "acme",
+      "materialKind": "observation",
+      "materialId": "refl-1",
+      "anchor": "line-12",
+      "selector": { "mode": "pinned", "revision": "rev-7" }
+    }
+  ],
+  "blocks": [
+    { "kind": "text", "text": "Settlement accepted for criterion C-1." },
+    { "kind": "callout", "tone": "success", "text": "Qualified observation verified." },
+    { "kind": "keyValues", "entries": [{ "key": "producer", "value": "realitytrace" }] },
+    { "kind": "reference", "refId": "acme:observation:refl-1#line-12", "label": "Observation rev-7" }
+  ],
+  "operations": [
+    { "id": "evidence.why", "label": "Why?", "referentKind": "observation" },
+    { "id": "evidence.open", "label": "Open provenance", "referentKind": "observation" }
+  ]
+}
