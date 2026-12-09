@@ -534,6 +534,7 @@
         "@astryxdesign/theme-neutral": "0.6.3",
         "@godspeedai/cognate-client": "workspace:*",
         "@godspeedai/cognate-events": "workspace:*",
+        "@godspeedai/cognate-kernel-api": "workspace:*",
         "@godspeedai/cognate-react": "workspace:*",
         "@godspeedai/cognate-runtime-api": "workspace:*",
       },

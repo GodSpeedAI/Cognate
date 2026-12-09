@@ -1,0 +1,23 @@
+{
+  "schemaVersion": "cognate.surface/1",
+  "surfaceId": "surface.settlement.acme",
+  "owner": "acme",
+  "references": [
+    {
+      "namespace": "acme",
+      "id": "acme::Observation/refl-1",
+      "kind": "observation",
+      "source": { "uri": "realitytrace://acme/obs/refl-1", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+      "projectionVersion": "1",
+      "owner": "acme",
+      "materialKind": "observation",
+      "materialId": "refl-1",
+      "anchor": "line-12",
+      "selector": { "mode": "pinned", "revision": "rev-7" }
+    }
+  ],
+  "blocks": [
+    { "kind": "text", "text": "Adjacent envelope body." },
+    { "kind": "callout", "tone": "info", "text": "Read through the adjacent-version reader." }
+  ]
+}

@@ -1,23 +1,27 @@
 # Current status
 
-**Status revision:** 106
+**Status revision:** 107
 
-**Stage:** SEA-Forge#117 Cognate half: CodeRabbit review threads addressed
+**Stage:** SEA-Forge#206 Cognate: owner-qualified reference selector and shared surface contract
 
-**Summary:** SeaForgeAuthority.settleReceipt spawns the native `sea-forge receipt-relay --socket --server-uid`, which checks the server peer uid before sending the 4-key authority_settle_receipt request, and accepts only a final, allowlisted receipt projection for the requested operation and world. COGNATE_SEA_FORGE_RECEIPT_RELAY and COGNATE_SEA_FORGE_SERVER_UID (decimal uid only; account names are not resolved) are set together or startup fails; neither set keeps receipts refused (receipt_peer_unverified). Only the receipt exchange uses the relay. Review fixes: peerVerified literal separates authentic receipts (settleReceipt) from governed attempts (settle); relay binary trust check (receipt_relay_untrusted); decimal uid only; stdin write checked and stdout read concurrently; fatal UTF-8 decode; presence-based env pairing; interpretReceiptProjection no longer exported. Round 2: whole-chain path trust (StrictModes), interpreter module-private, exact envelope-id pattern, reader cancel on timeout, mode-independent env pairing, threat-model README. Round 3: no sticky exception; the relay chain is checked once in the SeaForgeAuthority constructor (RelayUntrustedError) and the resolved path is spawned with no per-request realpath or stat. README example now sets COGNATE_WORLD_REF; fake-relay test scripts shell-quote every interpolated path.
+**Summary:** Extended kernel-api `SemanticRef` (additive) with owner namespace, material kind, stable material identity and anchor and a `RefSelector` (live | pinned revision/digest), plus `referenceOwner`/`referenceSelector`/`referenceIdentity`/`referenceKey`/`isPinnedReference`. Added `@godspeedai/cognate-ui-astryx` `semantic-surface.ts` (versioned envelope: schema version, surface id, owner, bounded validated blocks, references, declared operation bindings; `readSurface`; `resolveReference`; immutable `surfaceRevision`; separate `SurfacePlacement`/`AttentionState`; migration for adjacent/historical versions) and `surface-renderers.tsx` (`SurfaceView` renders only through a module-private closed dispatch keyed by validated block kind). Source labels/badges read only from the governed record projection; unknown version or malformed payload renders as visible unavailable material carrying its raw payload as a safe historical read. Fixtures for current (/2), adjacent (/1) and historical (/0).
 
 **Verified:**
 
 - bun run typecheck: exit 0
-- receipt-relay.test.ts: 31 pass / 0 fail (six-suite run at eafb9476: 131 pass / 0 fail / 3 skip)
+- bun test packages/ui-astryx/test/semantic-surface.test.tsx: 18 pass / 0 fail
+- bun test packages/ui-astryx packages/kernel-api: 21 pass / 0 fail
+- bun run check: Substrate check passed
+- bun scripts/check-readmes.mjs: OK (46 packages)
+- bun test tests/proof-routing.test.ts: 5 pass / 0 fail; tests/release-publication.test.mjs: 18 pass / 0 fail
+- gates CG-KRN-001..009 and CG-UI-001..003: PASS
 
 **Limits:**
 
-- Scoped to Cognate: the reported false-failure signal was packages/runtime-bun/test/rlm-recovery.test.ts. Cognate-Workbench's default store is SQLite (T3) and its PostgreSQL path is an explicit COGNATE_POSTGRES_URL opt-in, so it does not produce the per-test timeouts and was not changed.
-- The probe is TCP-only by design; a reachable port with unusable credentials still fails in the suite's own store open.
-- No joined proof against the live godspeed-sea-forge gateway yet (guarded live test not run); an independent hardening review precedes merge.
-- The relay is Linux only; a failure after the relay connected is ambiguous and must not be retried automatically.
+- npm publication not performed: the release-please linked-version bump and publish need release authority. This change readies the packages (public exports, README, manifest, lock) for the next release.
+- `just verify` exits non-zero in this environment only because CG-EVT-009 (Postgres multiprocess integration) cannot run: pg0 is not installed (`just db-setup`). Unrelated to this change.
+- Consumer cutover (Workbench first, Horizon second switching writers) is out of scope; the contract and reader are delivered reader-first per Q41.
 
-**Next:** Independent hardening review of the #117 Cognate PR, then the joined proof against the live gateway once it starts.
+**Next:** Release `@godspeedai/cognate-ui-astryx` and `@godspeedai/cognate-kernel-api` carrying the contract and compatible reader, then adopt in Workbench first and Horizon second.
 
-**Evidence:** `packages/runtime-bun/src/sea-forge-authority.ts`, `packages/runtime-bun/src/governance-env.ts`, `packages/runtime-bun/test/receipt-relay.test.ts`, `packages/runtime-bun/README.md`
+**Evidence:** `packages/kernel-api/src/types.ts`, `packages/kernel-api/src/reference.ts`, `packages/ui-astryx/src/semantic-surface.ts`, `packages/ui-astryx/src/surface-renderers.tsx`, `packages/ui-astryx/test/semantic-surface.test.tsx`

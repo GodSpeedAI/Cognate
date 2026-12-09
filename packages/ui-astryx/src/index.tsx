@@ -174,3 +174,8 @@ export function StateInspector({ runId }: { readonly runId: string | undefined }
   const state = useRun(runId);
   return <CodeBlock code={JSON.stringify(state?.state ?? null, null, 2)} language="json" />;
 }
+
+// The shared reference shape and the versioned surface contract, re-exported through this package's
+// public surface so Workbench and Horizon read one contract.
+export * from "./semantic-surface.ts";
+export { SurfaceView } from "./surface-renderers.tsx";

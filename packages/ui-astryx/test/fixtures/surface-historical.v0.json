@@ -1,0 +1,10 @@
+{
+  "schemaVersion": "cognate.surface/0",
+  "surfaceId": "surface.settlement.legacy",
+  "owner": "acme",
+  "references": [],
+  "blocks": [
+    { "type": "text", "text": "Legacy surface body." },
+    { "type": "callout", "tone": "info", "text": "Preserved history." }
+  ]
+}

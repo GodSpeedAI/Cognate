@@ -1,4 +1,5 @@
 export type * from "./types.ts";
+export { isPinnedReference, referenceIdentity, referenceKey, referenceOwner, referenceSelector } from "./reference.ts";
 export { isCompatible } from "./compat.ts";
 export { denyAll, rulePolicy, allowCapabilities, type Rule } from "./policy.ts";
 export { CleanupError, PermanentActivationError, ActivationTimeoutError, UndeclaredCapabilityError, ScopeClosedError } from "./errors.ts";

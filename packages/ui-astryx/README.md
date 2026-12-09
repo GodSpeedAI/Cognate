@@ -50,6 +50,26 @@ Type a message and the panel starts a run of the agent; streamed assistant text 
 | `RunInspector({ runId })` | status, error, open-continuation and artifact counts |
 | `StateInspector({ runId })` | the run's derived shared state as formatted JSON |
 
+## Shared surface contract
+
+Beyond the fixed chat/artifact surfaces above, this package carries the one versioned surface contract that Cognate's products share, and the trusted renderer dispatch for it. Placing it here keeps *what* to render (data) separate from *where* (placement) and from *who says so* (the governed record projection).
+
+```tsx
+import { readSurface, SurfaceView } from "@godspeedai/cognate-ui-astryx";
+
+// A surface envelope is data: a schema version, stable surface identity, owner, bounded blocks,
+// references and declared operations. The projection carries governed source labels/badges.
+const outcome = readSurface(envelope, { surface: { label: "SEA-Forge settlement", badge: "settled" } });
+outcome.status; // "ok" | "unavailable"
+
+<SurfaceView envelope={envelope} projection={projection} />;
+```
+
+- **`readSurface(envelope, projection?)`** validates an envelope into a view model or into visible unavailable material. It never throws and never renders blank.
+- **`SurfaceView({ envelope, projection? })`** renders through a closed, module-private dispatch keyed by the validated block kind. Capability content cannot name a renderer, and source labels/badges come only from the governed projection — a smuggled `renderer` or `badge` field is rejected as malformed.
+- **Versioning** — `SURFACE_SCHEMA_VERSION` is the written version; `LIVE_SCHEMA_VERSIONS` is the current plus adjacent version the live reader accepts; `HISTORICAL_SCHEMA_VERSIONS` are superseded versions whose readers are retained, so a historical envelope still renders after the contract advances. An unknown version or malformed payload renders as visible unavailable material with its raw payload kept for a safe historical read.
+- **References** — an envelope carries owner-qualified `SemanticRef` values. `resolveReference(ref, reader)` resolves a `live` reference as of the authorised read and a `pinned` reference to exactly its revision or digest. Placement (`SurfacePlacement`) and attention (`AttentionState`) are separate from the immutable revision (`surfaceRevision`), so moving a surface never changes what it is.
+
 ## Serving the stylesheets
 
 Astryx ships pre-compiled CSS (no style build step). `stylesheetPaths()` from the `./styles` subpath resolves the absolute paths of the two stylesheets a host page must link or serve:

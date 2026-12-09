@@ -16,6 +16,7 @@ Requires [Bun](https://bun.sh) >= 1.4.0.
 ## What's in the box
 
 - **Types** — `Kernel`, `Scope`, `Component`, `FiberContext`, `CapabilityLease`, `Effects`, `Policy`, `InvocationResult`, and the rest of the kernel vocabulary.
+- **Owner-qualified references** — `SemanticRef` names an owner namespace, a material kind, a stable material id and anchor, plus a `RefSelector` that is either `live` (resolved at read time) or `pinned` (an immutable revision or digest). `referenceOwner`, `referenceSelector`, `referenceIdentity`, `referenceKey`, and `isPinnedReference` derive that identity without an engine.
 - **`isCompatible(requirement, contract)`** — deterministic capability eligibility: same capability id, same major version with minor/patch >= required, and every required attribute equal. No engine required.
 - **Policies** — `denyAll` (nothing is authorized unless you say so), `rulePolicy(policyId, rules)` (first matching rule decides, no match denies), and `allowCapabilities(policyId, ids)` for explicit allow-lists.
 - **`isUnavailable(value)`** — type guard distinguishing a failed resolution from a lease.
