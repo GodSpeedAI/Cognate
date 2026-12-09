@@ -272,3 +272,45 @@ test("a package that propagates after the first attempt does not fail the releas
   });
   expect(result).toMatchObject({ version, attempts: 2 });
 });
+
+// The gate must survive the propagation window in the ONE case that actually bit a release: `npm install` failing
+// outright with ETARGET while a just-published tarball is still propagating. A throw used to escape the retry loop and
+// end the run on attempt one, which is the fail-on-propagation behaviour the retry exists to prevent.
+test("an install that fails during propagation is retried, not treated as an incomplete release", async () => {
+  const packages = [{ name: "@godspeedai/one", version: "1.0.0" }];
+  let calls = 0;
+  const result = await verifyClosureInstall({
+    packages,
+    version: "1.0.0",
+    attempts: 3,
+    waitMs: 0,
+    sleeper: async () => {},
+    installer: async () => {
+      calls += 1;
+      if (calls === 1) {
+        const error = new Error("Command failed: npm install");
+        error.stderr = "npm error notarget No matching version found for @godspeedai/one@1.0.0";
+        throw error;
+      }
+      return { "@godspeedai/one": "1.0.0" };
+    },
+  });
+  expect(result.attempts).toBe(2);
+  expect(calls).toBe(2);
+});
+
+test("an install that keeps failing still fails, and says why", async () => {
+  const packages = [{ name: "@godspeedai/one", version: "1.0.0" }];
+  await expect(verifyClosureInstall({
+    packages,
+    version: "1.0.0",
+    attempts: 2,
+    waitMs: 0,
+    sleeper: async () => {},
+    installer: async () => {
+      const error = new Error("Command failed: npm install");
+      error.stderr = "npm error notarget No matching version found for @godspeedai/one@1.0.0";
+      throw error;
+    },
+  })).rejects.toThrow(/notarget/);
+});

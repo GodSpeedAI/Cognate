@@ -77,8 +77,18 @@ export async function verifyClosureInstall({
 `);
         await sleeper(waitMs);
       }
-      const installed = await installer(directory);
-      failures = closureMismatches(packages, version, installed);
+      // A propagation window can make `npm install` itself fail with ETARGET rather than resolving a wrong version, so
+      // the install has to be inside the retry too — otherwise the first attempt during that window ends the run, which
+      // is the fail-on-propagation behaviour this gate exists to avoid. npm's own message is carried into `failures` so
+      // a genuine gap still reads as one.
+      let installed;
+      try {
+        installed = await installer(directory);
+        failures = closureMismatches(packages, version, installed);
+      } catch (error) {
+        const detail = (error && typeof error === "object" && "stderr" in error && error.stderr) ? String(error.stderr).trim() : "";
+        failures = [detail || (error instanceof Error ? error.message : String(error))];
+      }
       if (failures.length === 0) return { version, installedCount: packages.length, attempts: attempt };
     }
     throw new Error(`A clean install did not resolve the complete ${version} closure after ${attempts} attempts: ${failures.join("; ")}`);
