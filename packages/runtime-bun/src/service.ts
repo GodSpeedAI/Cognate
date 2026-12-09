@@ -93,6 +93,11 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       const rlmAdmissionEvents = rlmDecision?.events ?? [];
       const runId = rlmAdmission?.childRunId ?? randomUUID();
       const correlationId = request.correlationId ?? (rlmAdmission ? `rlm:${rlmAdmission.parentRunId}:${rlmAdmission.invocationId}` : randomUUID());
+      // The run's scope: the identifier its events, memory and artifacts are scoped to, established here from the
+      // caller's declaration and recorded with the run. Omitted, it is the runtime's own scope, which is exactly
+      // what every caller got before this field existed — so no existing behaviour moves. An agent cannot reach
+      // this: it is decided at start from the authenticated caller, and the executor stamps it on every event.
+      const scopeId = request.scopeId ?? core.scopeId;
       const occurredAt = new Date().toISOString();
       const startedMetadata = {
         agent: agent.id, agentVersion: agent.version, startedBy: caller.actor.id, startedByKind: caller.actor.kind,
@@ -115,7 +120,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
         correlationId,
         causationId: null,
         runId,
-        scopeId: core.scopeId,
+        scopeId,
         payload: { input: request.input, ...(assignment ? { assignmentBrief: assignment.brief as unknown as Json } : {}) },
         metadata: startedMetadata,
       };
@@ -175,7 +180,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
                         correlationId,
                         causationId: null,
                         runId,
-                        scopeId: core.scopeId,
+                        scopeId: scopeId,
                         payload: { snapshot: request.state },
                         metadata: { source: "caller", actor: caller.actor.id },
                       },
@@ -185,7 +190,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
               : []),
           ],
           records: [
-            { collection: RUNS, id: runId, expectedVersion: 0, value: { tenant: caller.tenant, agent: agent.id, correlationId, startedBy: caller.actor.id, scopeId: core.scopeId } },
+            { collection: RUNS, id: runId, expectedVersion: 0, value: { tenant: caller.tenant, agent: agent.id, correlationId, startedBy: caller.actor.id, scopeId } },
             // One run per assignment id (README section 11: a k already issued is ASSIGNMENT_ID_INVALID); a resume
             // uses resumeAssignment on the run, it does not start another one.
             ...(assignment ? [{ collection: ASSIGNMENTS, id: `${encodeURIComponent(caller.tenant)}/${assignment.assignment_id}`, expectedVersion: 0, value: { runId } }] : []),
