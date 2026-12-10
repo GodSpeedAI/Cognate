@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-mcp-v0.18.0...cognate-mcp-v0.19.0) (2026-12-10)
+
+
+### Miscellaneous Chores
+
+* **cognate-mcp:** Synchronize cognate SDK packages versions
+
 ## [0.18.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-mcp-v0.17.0...cognate-mcp-v0.18.0) (2026-12-10)
 
 

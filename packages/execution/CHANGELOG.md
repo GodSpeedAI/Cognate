@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-v0.18.0...cognate-execution-v0.19.0) (2026-12-10)
+
+
+### Features
+
+* **execution,runtime:** read-only verifier exec and criterion decision client ([#215](https://github.com/GodSpeedAI/Cognate/issues/215) prerequisites) ([#126](https://github.com/GodSpeedAI/Cognate/issues/126)) ([848120a](https://github.com/GodSpeedAI/Cognate/commit/848120ad2b9ebadd6894b376b05fe9c44b38f362))
+
 ## [0.18.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-v0.17.0...cognate-execution-v0.18.0) (2026-12-10)
 
 

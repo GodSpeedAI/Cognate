@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-protocol-connect-bun-v0.18.0...cognate-protocol-connect-bun-v0.19.0) (2026-12-10)
+
+
+### Miscellaneous Chores
+
+* **cognate-protocol-connect-bun:** Synchronize cognate SDK packages versions
+
 ## [0.18.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-protocol-connect-bun-v0.17.0...cognate-protocol-connect-bun-v0.18.0) (2026-12-10)
 
 
