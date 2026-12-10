@@ -153,6 +153,25 @@ export function storeConformance(name: string, factory: StoreFactory, options: S
       expect(other.kind).toBe("committed");
     });
 
+    test("getIdempotency reports presence and the stored fingerprint without comparing or writing", async () => {
+      const store = await open();
+      if (!store.getIdempotency) throw new Error("store does not implement getIdempotency (read-only idempotency lookup)");
+      // Absent scope+key: undefined, and the lookup itself writes nothing (a later commit of the
+      // same key is fresh, not a duplicate of a probe row).
+      expect(await store.getIdempotency("alice:pay", "pay-epoch")).toBeUndefined();
+      const first = await store.commit({ idempotency: { scope: "alice:pay", key: "pay-epoch", fingerprint: "fp-epoch" }, appends: [{ streamId: "pay", expectedVersion: 0, events: [event("pay.requested")] }], result: { receipt: "r-epoch" } });
+      expect(first.kind).toBe("committed");
+      const record = await store.getIdempotency("alice:pay", "pay-epoch");
+      expect(record).toMatchObject({ scope: "alice:pay", key: "pay-epoch", fingerprint: "fp-epoch", result: { receipt: "r-epoch" }, eventIds: first.events.map((e) => e.eventId) });
+      // Scope isolation: the same key under another scope is absent.
+      expect(await store.getIdempotency("bob:pay", "pay-epoch")).toBeUndefined();
+      expect(await store.getIdempotency("alice:pay", "other-key")).toBeUndefined();
+      // A mismatched commit afterwards is still refused by fingerprint, and the stored record is
+      // unchanged: getIdempotency is existence-only and never a dual-match or reinterpretation.
+      await expect(store.commit({ idempotency: { scope: "alice:pay", key: "pay-epoch", fingerprint: "fp-other" }, appends: [] })).rejects.toBeInstanceOf(IdempotencyMismatchError);
+      expect(await store.getIdempotency("alice:pay", "pay-epoch")).toMatchObject({ fingerprint: "fp-epoch", result: { receipt: "r-epoch" } });
+    });
+
     test("listeners see events only after commit, in commit order, and never for failed decisions", async () => {
       const store = await open();
       const seen: StoredEvent[] = [];

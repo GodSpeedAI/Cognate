@@ -494,9 +494,8 @@ export function decide(state: ParentState, command: Command): Decision | Refusal
       const held = a.cancel.settled;
       if (held && (held.outcome === command.outcome || (held.outcome !== "failed" && command.outcome === "failed"))) return { events: [], attempt: a };
       const events: Planned[] = [planned(RLM_EVENTS.cancelSettled, { invocationId: a.invocationId, attempt: a.attempt, outcome: command.outcome, ...(command.errorClass ? { errorClass: command.errorClass } : {}) })];
-      if (a.legacy && a.legacyVerified && !a.legacyReleased && command.outcome === "cancelled") {
-        events.push(planned(RLM_EVENTS.legacyReleased, { invocationId: a.invocationId, evidence: "cancelled" }));
-      }
+      // Q51 cutover: no rlm.legacy.released emission follows a legacy settle; the settled cancel
+      // is the record, and the legacy attempt stays unreleased (fail-closed for successors).
       return { events, attempt: a };
     }
     case "CancelParent": {
@@ -535,19 +534,16 @@ export function decide(state: ParentState, command: Command): Decision | Refusal
         attempt: a,
       };
     }
-    case "ImportLegacy": {
-      const importVersion = command.importVersion ?? LEGACY_IMPORT_VERSION;
-      if (state.legacyImported && state.legacyImportVersion >= importVersion) return { events: [] };
-      // Ids and keys are routing facts (metadata); the free-text revocation reasons are content (erasable payload).
-      return { events: [planned(RLM_EVENTS.legacyImported, { importVersion, source: command.source, ambiguous: command.ambiguous === true, attempts: command.attempts as unknown as Json, revokedKeys: command.revoked.map((r) => r.key) }, { reasons: Object.fromEntries(command.revoked.map((r) => [r.key, r.reason])) })] };
-    }
+    case "ImportLegacy":
+      // Q51 cutover: rlm.legacy.imported emissions are retired. Historical imported rows still
+      // fold in evolve(); no NEW import is minted and no legacy parent is admitted from one.
+      return new Refusal("legacy", "rlm.legacy.imported is retired at the Q51 cutover: new legacy imports are refused; start a new parent run under the modern protocol");
     case "ReleaseLegacy": {
       const a = need(command.invocationId);
       if (a instanceof Refusal) return a;
       if (!a.legacy) return new Refusal("invalid", `${a.invocationId} is not a pre-change attempt`);
-      if (a.legacyReleased) return { events: [], attempt: a };
-      if (!a.legacyVerified || !command.evidence) return new Refusal("legacy", "legacy release requires verified provider evidence");
-      return { events: [planned(RLM_EVENTS.legacyReleased, { invocationId: a.invocationId, evidence: command.evidence })], attempt: a };
+      // Q51 cutover: rlm.legacy.released emissions are retired (historical rows still fold).
+      return new Refusal("legacy", "rlm.legacy.released is retired at the Q51 cutover: legacy attempts are not released by new emissions and stay unresolved");
     }
   }
 }
@@ -566,6 +562,11 @@ export function buildControlEvents(envelope: { tenant: string; correlationId: st
   const out: NewEvent[] = [];
   let cause: string | null = lastEventId ?? envelope.cause;
   for (const input of events) {
+    // Q51 cutover: retired legacy event types are never minted again, even by a direct caller
+    // of the builder; historical rows are read by evolve(), never re-emitted.
+    if (input.eventType === RLM_EVENTS.legacyImported || input.eventType === RLM_EVENTS.legacyReleased) {
+      throw new Error(`${input.eventType}: legacy RLM emissions are retired at the Q51 cutover; refuse the command instead`);
+    }
     const eventId = crypto.randomUUID();
     out.push({
       eventId,
@@ -578,7 +579,9 @@ export function buildControlEvents(envelope: { tenant: string; correlationId: st
       runId: parentRunId,
       scopeId: envelope.scopeId,
       payload: { ...input.payload, at: new Date().toISOString() },
-      metadata: { ...input.metadata, parentRunId },
+      // Q51: modern rlm.* control is runtime-aggregate output under enforcement standing,
+      // stamped last so no planned/caller metadata can downgrade it.
+      metadata: { ...input.metadata, parentRunId, standing: "enforcement" },
     });
     cause = eventId;
   }

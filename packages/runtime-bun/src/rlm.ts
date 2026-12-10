@@ -9,13 +9,11 @@
 import { ConcurrencyError, type DurableStore, type Json } from "@godspeedai/cognate-events";
 import type { Component, HandlerContext, SemanticRef } from "@godspeedai/cognate-kernel-api";
 import {
-  foldState,
   INVOCATION_STATUSES,
   isTerminalInvocationStatus,
   RLM_AGENT_ID,
   RLM_CAPABILITIES,
   RlmProviderRefusal,
-  readInvocationBinding,
   unavailableSpawnPort,
   type AgentDefinition,
   type Caller,
@@ -39,7 +37,7 @@ import {
 } from "@godspeedai/cognate-runtime-api";
 import { Halt } from "./executor.ts";
 import { foldRun, runStream, toJson } from "./fold.ts";
-import { childInputOf, classifyRefusalCode, execute, isReleased, LEGACY_IMPORT_VERSION, readParent, Refusal, requestFingerprint, RLM_PROTOCOL, taskKeyOf, withdrawnReason, rlmControlStream, type AdmitFacts, type Attempt, type Command, type Outcome, type ParentState } from "./rlm-invocation.ts";
+import { childInputOf, classifyRefusalCode, execute, isReleased, readParent, Refusal, requestFingerprint, RLM_PROTOCOL, taskKeyOf, withdrawnReason, rlmControlStream, type AdmitFacts, type Attempt, type Command, type Outcome, type ParentState } from "./rlm-invocation.ts";
 import { fingerprint } from "@godspeedai/cognate-events";
 
 /** A typed refusal carrying one of the design D5 codes exactly; the code leads the message so it survives any transport. */
@@ -92,12 +90,6 @@ export function createRlmRegistry(): RlmRegistry {
 // ── helpers ─────────────────────────────────────────────────────────────────────
 
 const isObject = (value: unknown): value is Record<string, Json> => !!value && typeof value === "object" && !Array.isArray(value);
-
-async function foldRunState(service: RuntimeService, caller: Caller, runId: string): Promise<Json> {
-  const events = [];
-  for await (const event of service.events(caller, { runId })) events.push(event);
-  return foldState(events);
-}
 
 const REFUSAL_CODE_BY_REFUSAL: Record<Refusal["code"], RlmRefusalCode> = {
   unknown: "rlm-invocation-unknown",
@@ -417,34 +409,17 @@ async function verifyLegacyChild(store: DurableStore, parentRunId: string, invoc
   return !requireProviderCorroboration;
 }
 
-async function legacyFacts(store: DurableStore, service: RuntimeService, caller: Caller, parentRunId: string): Promise<{ attempts: { invocationId: string; childRunId: string; providerId: string; verified?: boolean }[]; revoked: { key: string; reason: string }[]; ambiguous: boolean }> {
-  const state = await foldRunState(service, caller, parentRunId);
-  const root = isObject(state) && isObject(state.rlm) ? state.rlm : {};
-  const attempts: { invocationId: string; childRunId: string; providerId: string; verified?: boolean }[] = [];
-  if (isObject(root.invocations)) {
-    for (const [key, raw] of Object.entries(root.invocations)) {
-      const b = readInvocationBinding({ rlm: { invocations: { [key]: raw } } } as unknown as Json, key);
-      if (!b) continue;
-      const verified = !!b.runId && await verifyLegacyChild(store, parentRunId, key, b.runId, b.providerId, true);
-      attempts.push({ invocationId: key, childRunId: b.runId, providerId: b.providerId, ...(verified ? { verified: true } : {}) });
-    }
+/**
+ * Q51 cutover: a NEW RLM start requires a modern parent (the `rlmParentHistory: 1` marker every
+ * current start stamps). A pre-change (unmarked) parent is refused typed, fail-closed — its
+ * snapshot bindings are never imported into new control events. Historical `rlm.legacy.*` rows
+ * already in a control stream still fold via `evolve()`/`readParent()` for inspection.
+ */
+async function assertModernParent(store: DurableStore, parentRunId: string): Promise<void> {
+  const parent = (await store.readStream(runStream(parentRunId)))[0];
+  if (parent?.eventType !== "run.started" || parent.metadata?.rlmParentHistory !== 1) {
+    throw new RlmRefusedError("rlm-attempt-refused", `legacy parent run ${parentRunId} is refused at the Q51 cutover: new RLM starts require a modern parent run (rlmParentHistory); start a new parent run`);
   }
-  const revoked: { key: string; reason: string }[] = [];
-  if (isObject(root.revoked)) for (const [key, reason] of Object.entries(root.revoked)) if (reason !== null && reason !== false) revoked.push({ key, reason: typeof reason === "string" ? reason : "revoked" });
-  const parent = (await store.readStream(runStream(parentRunId)))[0];
-  const ambiguous = parent?.metadata?.rlmParentHistory !== 1;
-  return { attempts, revoked, ambiguous };
-}
-
-/** Import one durable snapshot before admission; unknowable erased pre-change history remains blocked. */
-async function ensureLegacyImported(store: DurableStore, service: RuntimeService, caller: Caller, parentRunId: string): Promise<void> {
-  const parent = (await store.readStream(runStream(parentRunId)))[0];
-  if (parent?.eventType === "run.started" && parent.metadata?.rlmParentHistory === 1) return;
-  const current = await readParent(store, parentRunId);
-  if (current.legacyImported && current.legacyImportVersion >= LEGACY_IMPORT_VERSION) return;
-  const facts = await legacyFacts(store, service, caller, parentRunId);
-  if (facts.attempts.length === 0 && facts.revoked.length === 0 && !facts.ambiguous) return;
-  unwrap(await execute(store, parentRunId, { kind: "ImportLegacy", ...facts, importVersion: LEGACY_IMPORT_VERSION, source: "parent run state /rlm (pre-change protocol)" }));
 }
 
 // ── the component ───────────────────────────────────────────────────────────────
@@ -579,7 +554,7 @@ export function createRlmComponent(options: RlmComponentOptions): Component {
     const childInput = childInputOf({ invocationId: input.invocationId, providerId: input.providerId, parent: input.parent, attempt, task: input.task as unknown as Json, authority: input.authority as unknown as Json, budget: input.budget as unknown as Json, ...(input.caseContext ? { caseContext: input.caseContext as unknown as Json } : {}) });
     const admitAndStart = options.getAdmitAndStart?.();
     if (!admitAndStart) throw new RlmRefusedError("rlm-authority-exceeds-parent", "rlm component requires runtime atomic admission and start binding");
-    await ensureLegacyImported(db, svc, caller, parentRunId);
+    await assertModernParent(db, parentRunId);
     const admittedAt = new Date().toISOString();
     const facts: AdmitFacts = {
       invocationId: input.invocationId, attempt, childRunId: crypto.randomUUID(), taskKey: taskKeyOf(input.task), providerId: input.providerId, requestFingerprint: requestFingerprint(childInput),
@@ -605,7 +580,10 @@ export function createRlmComponent(options: RlmComponentOptions): Component {
     const db = store();
     const caller: Caller = { actor: ctx.actor, tenant: ctx.tenant };
     const parentRunId = await parentFor(svc, caller, input, ctx.runId, what);
-    if (release || true) await ensureLegacyImported(db, svc, caller, parentRunId);
+    // Q51: no legacy snapshot import on lookup either. readParent folds any historical
+    // rlm.legacy.* rows already committed; an unimported snapshot binding is simply not a
+    // recorded attempt and refuses typed below.
+    void release;
     const state = await readParent(db, parentRunId);
     const attempt = state.attempts.get(input.invocationId);
     if (!attempt) throw new RlmRefusedError("rlm-invocation-unknown", `invocation ${input.invocationId} is not recorded on run ${parentRunId}`);
@@ -666,8 +644,9 @@ export function createRlmComponent(options: RlmComponentOptions): Component {
         try { view = asView(snapshot(await entry.provider.inspect(a.childRunId))); } catch { /* unavailable is not proof */ }
         if (!view || view.invocationId !== a.invocationId) throw new RlmRefusedError("rlm-attempt-refused", "legacy provider observation is not tied to this invocation");
         if (isTerminalInvocationStatus(view.status)) {
-          unwrap(await execute(db, parentRunId, { kind: "ReleaseLegacy", invocationId: a.invocationId, evidence: "terminal" }));
-          return { status: "already-terminal" };
+          // Q51: rlm.legacy.released is retired — a terminal legacy provider no longer releases
+          // the attempt by a new emission. Refuse typed; the attempt stays unresolved/unreleased.
+          throw new RlmRefusedError("rlm-attempt-refused", "legacy release is retired at the Q51 cutover: rlm.legacy.released is no longer emitted and the legacy attempt stays unresolved");
         }
       }
       unwrap(await execute(db, parentRunId, { kind: "RequestCancel", invocationId: a.invocationId, reason, scope: "provider-only" }));

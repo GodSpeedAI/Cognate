@@ -56,8 +56,8 @@ envelope, so the audit chain survives while the content does not.
 | `state.changed` | `run-<id>` or `run-state-<id>` | `payload {snapshot}` or `{patch}`; metadata `source: "caller"`, `actor` for caller writes |
 | `message.delta` | `run-<id>` | `payload {text}`; agent-authored, via `ctx.emit` |
 | `ui.render` | `run-<id>` | `payload {component, props}`; generative UI |
-| `continuation.opened` / `.resumed` / `.cancelled` / `.expired` / `.failed` / `.blocked` | `continuation-<id>` | the continuation lifecycle |
-| `commitment.intended` / `.reconciled` | `commitment-<id>` | external commitment transitions |
+| `continuation.opened` / `.resumed` / `.cancelled` / `.expired` / `.blocked` / `.redacted` | `continuation-<id>` | the continuation lifecycle, enforcement standing (`.failed`/`fail()` removed at the Q51 cutover) |
+| `commitment.*` (emissions removed at the Q51 cutover) | `commitment-<id>` | historical rows only; commitments are record/outbox-driven with no events |
 | `artifact.created` / `.tombstoned` | `artifact-<id>` | ids, hashes, access, retention — never content |
 | `capability.selected` / `capability.outcome` | `capability-selection-<id>` | the learning record |
 | `erasure.recorded` | `$erasures` | an erased payload's id, reason, actor |
@@ -75,7 +75,7 @@ Two event types are deliberately **not** projected to AG-UI and are listed as ex
 | `run-state-<id>` | caller-written `state.changed` | a **separate** stream so a caller append cannot race the executor |
 | `continuation-<id>` | the continuation lifecycle | one record, one stream |
 | `artifact-<id>` | `artifact.created`, `artifact.tombstoned` | |
-| `commitment-<id>` | commitment transitions | |
+| `commitment-<id>` | historical commitment events only (no new emissions since Q51) | |
 | `$erasures` | `erasure.recorded` | |
 
 ## Record collections
@@ -99,7 +99,7 @@ exist.
 |---|---|---|
 | `run.execute` | `run.started` | the runtime loop → `execute(runId)` |
 | `continuation.resume` | a continuation transition | the loop → the `run.resume@1` handler |
-| `commitment.dispatch` | `commitment.intended` | `CommitmentService.dispatch()` |
+| `commitment.dispatch` | the commitment record | `CommitmentService.dispatch()` |
 | `observation.deliver` | the observed event | `ObservationDelivery` |
 
 Item id convention: `<topic>:<subject>` (e.g. `run.execute:<runId>`). Status: `pending` →

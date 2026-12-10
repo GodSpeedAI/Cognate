@@ -99,6 +99,8 @@ export class ContinuationService {
               runId: input.runId,
               scopeId: input.scopeId,
               payload: { type: input.type, condition: input.condition, payload: input.payload, handler: value.handler } as Json,
+              // Q51: a runtime lifecycle transition, committed atomically with its record.
+              metadata: { standing: "enforcement" },
             },
           ],
         },
@@ -215,42 +217,9 @@ export class ContinuationService {
     return this.terminalFallback(id);
   }
 
-  async fail(id: string, action: ContinuationAction & { readonly reason: string }): Promise<TransitionOutcome> {
-    const scope = `${action.actor.id}:continuation.fail`;
-    const key = action.idempotencyKey;
-
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const guarded = await this.guard(id, "OPEN", scope, key);
-      if (guarded.kind !== "proceed") return guarded;
-      const { stored, record } = guarded;
-
-      if (action.expectedVersion !== undefined && action.expectedVersion !== record.version) {
-        return { kind: "version_mismatch", record };
-      }
-
-      const eventId = this.ids();
-      const resolution = { eventId, actorId: action.actor.id, input: null, reason: action.reason };
-
-      try {
-        const result = await this.commitCas({
-          id,
-          stored,
-          scope,
-          key,
-          fingerprintInput: { actor: action.actor.id, idempotencyKey: key, reason: action.reason },
-          eventId,
-          eventType: "continuation.failed",
-          eventPayload: { actorId: action.actor.id, reason: action.reason },
-          newFields: { status: "FAILED", resolution },
-        });
-        return { kind: result.kind === "duplicate" ? "duplicate" : "transitioned", record: result.record };
-      } catch (error) {
-        if (error instanceof RecordConflictError || error instanceof ConcurrencyError) continue;
-        throw error;
-      }
-    }
-    return this.terminalFallback(id);
-  }
+  // Q51 cutover: the former fail() transition is removed — it had no policy.authorize and no
+  // production caller, and stamping enforcement on it would have laundered an unauthenticated
+  // transition. FAILED remains a readable historical status; cancel is the authorized terminal.
 
   /** Expire every OPEN continuation whose expiresAt <= now. Racing transitions still yield one terminal state. */
   async expireDue(): Promise<ContinuationRecord[]> {
@@ -424,6 +393,7 @@ export class ContinuationService {
                 runId: record.runId,
                 scopeId: record.scopeId,
                 payload: { reason: marker.reason, erasedAt },
+                metadata: { standing: "enforcement" },
               }],
             }],
             records: [{ collection: COLLECTION, id: record.id, expectedVersion: stored.version, value: newValue }],
@@ -531,6 +501,9 @@ export class ContinuationService {
               runId: value.runId as string,
               scopeId: value.scopeId as string,
               payload: eventPayload,
+              // Q51: resume/cancel/expire/block/unblock are authorized lifecycle transitions
+              // (policy.authorize at the call sites, or the system expire/block paths).
+              metadata: { standing: "enforcement" },
             },
           ],
         },

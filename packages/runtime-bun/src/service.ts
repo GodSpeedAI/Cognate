@@ -130,6 +130,23 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       }
       const agent = core.agents.get(request.agent);
       if (!agent) throw new ServiceError("not_found", `agent ${request.agent} not found`);
+      // Q50 execution-contract epoch (DECISION-LOG Round 10): bound starts — the only path whose
+      // fingerprint #124 changed — commit under the epoch-v2 scope; unbound starts keep the
+      // legacy scope with a byte-identical fingerprint. The cross-epoch guard is existence-only
+      // on the OTHER scope under the same key: a record there is a pre-/post-epoch replay, never
+      // reinterpreted and never fingerprint-compared (no dual matching). Fail closed when the
+      // store cannot answer the probe rather than silently skipping the guard.
+      const legacyRunStartScope = `${caller.tenant}:${caller.actor.id}:run.start`;
+      const epochRunStartScope = `${caller.tenant}:${caller.actor.id}:run.start.v2`;
+      const runStartScope = approvedBinding ? epochRunStartScope : legacyRunStartScope;
+      const otherRunStartScope = approvedBinding ? legacyRunStartScope : epochRunStartScope;
+      if (!store.getIdempotency) {
+        throw new ServiceError("failed_precondition", `legacy_idempotency_replay_rejected: the store does not implement getIdempotency, so the run.start epoch guard cannot be applied; refusing fail-closed across the epoch boundary (Q50)`);
+      }
+      const crossEpoch = await store.getIdempotency(otherRunStartScope, request.idempotencyKey);
+      if (crossEpoch) {
+        throw new ServiceError("failed_precondition", `legacy_idempotency_replay_rejected: idempotency key ${request.idempotencyKey} already has a ${approvedBinding ? "pre-epoch" : "epoch-v2"} run.start record under scope ${otherRunStartScope}; bound starts commit under run.start.v2 and unbound starts under run.start, and a replay across the epoch boundary is never reinterpreted as a new execution — use a new idempotency key`);
+      }
       // The run's scope: the identifier its events, memory and artifacts are scoped to, established here from the
       // caller's declaration and recorded with the run. Omitted, it is the runtime's own scope, which is exactly
       // what every caller got before this field existed — so no existing behaviour moves. An agent cannot reach
@@ -189,7 +206,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       try {
         const outcome = await store.commit({
           idempotency: {
-            scope: `${caller.tenant}:${caller.actor.id}:run.start`,
+            scope: runStartScope,
             key: request.idempotencyKey,
             // `state` is part of the fingerprint: reusing a key with a different seed is a different request.
             fingerprint: fingerprint({ agent: request.agent, input: request.input, correlationId: request.correlationId ?? null, state: request.state ?? null, ...(request.caseContext ? { caseContext: request.caseContext as unknown as Json } : {}), ...(assignment ? { assignment: assignment as unknown as Json, linkExpiresAt: request.linkExpiresAt ?? null } : {}), ...(approvedBinding ? { admissionBinding: canonicalApprovedBinding(approvedBinding) as unknown as Json } : {}) }),
@@ -722,6 +739,9 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
                 eventId: observationId,
                 payload: toJson({ kind: request.kind, subject: request.subject, facts: request.facts, evidence: request.evidence ?? null, attribution }),
                 metadata: {
+                  // Q51: observational telemetry at its owning boundary (authorize above) —
+                  // a Cognate runner applies it, an authoritative-establishment wrapper refuses it.
+                  standing: "observation",
                   source: "observation",
                   observer: request.source.observer,
                   provider: request.source.provider ?? null,

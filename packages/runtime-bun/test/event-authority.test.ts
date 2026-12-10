@@ -9,6 +9,7 @@ import { ProjectionRunner, type Projection } from "@godspeedai/cognate-projectio
 import { createMemoryStore } from "@godspeedai/cognate-store-memory";
 import { type ActionPolicy, createRuntime } from "../src/index.ts";
 import { runStream } from "../src/fold.ts";
+import { buildControlEvents, RLM_EVENTS } from "../src/rlm-invocation.ts";
 
 const caller: Caller = { actor: { id: "operator-1", kind: "user" }, tenant: "t" };
 const policy = { authorize: () => ({ allow: true, policyId: "test", reason: "allowed" }) };
@@ -735,6 +736,128 @@ describe("direct state.changed writes carry the runtime's standing (Workbench 0.
       expect(applied.filter((a) => a.startsWith("state.changed"))).toEqual([]);
       expect(recorded.filter((a) => a === "state.changed:claim")).toHaveLength(1);
       await runner.stop();
+    } finally {
+      await runtime.close();
+    }
+  });
+});
+
+describe("Q51 cutover: RLM/continuation enforcement standing and observation standing under enforced runners", () => {
+  const cutoverAgents: AgentDefinition[] = [
+    {
+      id: "agent.cutover-waiter",
+      version: "1",
+      run: async (_input, ctx) => {
+        await ctx.waitFor("gate", { type: "human-approval", condition: { kind: "human_approval" }, payload: {} });
+        return { ok: true };
+      },
+    },
+  ];
+
+  function recorder(name: string) {
+    const applied: string[] = [];
+    const recorded: string[] = [];
+    const projection: Projection = {
+      name,
+      version: "1",
+      apply(event, _state, standing) {
+        applied.push(`${event.eventType}:${standing ?? "none"}`);
+        return [];
+      },
+      record(event, _state, standing) {
+        recorded.push(`${event.eventType}:${standing ?? "none"}`);
+        return [];
+      },
+    };
+    return { projection, applied, recorded };
+  }
+
+  async function untilWaiting(runtime: Awaited<ReturnType<typeof createRuntime>>, runId: string) {
+    for (let i = 0; i < 200; i++) {
+      const view = await runtime.service.getRun(caller, { runId });
+      if (view.waitingOn.length > 0) return view;
+      await Bun.sleep(5);
+    }
+    throw new Error(`run ${runId} never waited`);
+  }
+
+  test("modern RLM control and continuation lifecycle events reach apply under enforcement, not refused", async () => {
+    const runtime = await createRuntime({ store: ":memory:", agents: cutoverAgents, policy, actions: actions(), eventAuthority: "enforce" });
+    try {
+      const run = await runtime.service.startRun(caller, { agent: "agent.cutover-waiter", input: {}, idempotencyKey: "cutover-rlm-1" });
+      await untilWaiting(runtime, run.runId);
+      // Commit modern RLM control events through the aggregate's builder, exactly as the
+      // service/rlm paths do, on the parent's control stream.
+      const first = (await runtime.store.readStream(runStream(run.runId)))[0]!;
+      const control = buildControlEvents(
+        { tenant: first.tenant, correlationId: first.correlationId, scopeId: first.scopeId, cause: first.eventId },
+        run.runId,
+        [
+          { eventType: RLM_EVENTS.admitted, metadata: { invocationId: "inv-1" }, payload: { request: {} } },
+          { eventType: RLM_EVENTS.childStarted, metadata: { invocationId: "inv-1" }, payload: {} },
+        ],
+        null,
+      );
+      await runtime.store.commit({ appends: [{ streamId: `rlm-control/${run.runId}`, expectedVersion: 0, events: control }] });
+      const continuations = await runtime.service.listContinuations(caller, { runId: run.runId });
+      expect(continuations).toHaveLength(1);
+      await runtime.service.resolveContinuation(caller, { continuationId: continuations[0]!.id, action: "resume", input: { approved: true }, idempotencyKey: "cutover-resume-1" });
+      await runtime.idle();
+
+      const { projection, applied, recorded } = recorder("q51-enforcement");
+      const runner = new ProjectionRunner(runtime.store, projection, { enforcement: "enforce" });
+      const result = await runner.catchUp();
+      expect(result.status).toBe("ok");
+      expect(applied).toContain(`${RLM_EVENTS.admitted}:enforcement`);
+      expect(applied).toContain(`${RLM_EVENTS.childStarted}:enforcement`);
+      expect(applied).toContain("continuation.opened:enforcement");
+      expect(applied).toContain("continuation.resumed:enforcement");
+      expect(recorded.filter((r) => r.startsWith("rlm.") || r.startsWith("continuation."))).toEqual([]);
+      await runner.stop();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("observation.recorded reaches apply with standing observation in a Cognate runner, and a strict establishment wrapper refuses it as authoritative", async () => {
+    const runtime = await createRuntime({ store: ":memory:", agents: [], policy, actions: actions(), eventAuthority: "enforce" });
+    try {
+      await runtime.service.observe(caller, {
+        kind: "port.available",
+        subject: { worldId: "local", resource: "port/5173", kind: "port" },
+        facts: { port: 5173 },
+        source: { observer: "ports-observer" },
+        observedAt: "2026-01-01T00:00:00Z",
+        idempotencyKey: "cutover-obs-1",
+      });
+
+      // Cognate runner under enforcement: observation standing is applied (observational channel).
+      const plain = recorder("q51-observation-plain");
+      const plainRunner = new ProjectionRunner(runtime.store, plain.projection, { enforcement: "enforce" });
+      await plainRunner.catchUp();
+      expect(plain.applied).toContain("observation.recorded:observation");
+      await plainRunner.stop();
+
+      // Strict-wrapper analogue (the Workbench establishment pattern): only decision/enforcement
+      // establish authoritative state for a declared-authoritative type; observation refuses.
+      const declaredAuthoritative = new Set(["observation.recorded"]);
+      const refusedAsAuthoritative: string[] = [];
+      const strict: Projection = {
+        name: "q51-observation-strict",
+        version: "1",
+        apply(event, _state, standing) {
+          if (declaredAuthoritative.has(event.eventType) && standing !== "decision" && standing !== "enforcement") {
+            refusedAsAuthoritative.push(`${event.eventType}:${standing ?? "none"}`);
+            return [];
+          }
+          return [{ key: `established:${event.eventId}`, value: 1 }];
+        },
+      };
+      const strictRunner = new ProjectionRunner(runtime.store, strict, { enforcement: "enforce" });
+      await strictRunner.catchUp();
+      expect(refusedAsAuthoritative).toEqual(["observation.recorded:observation"]);
+      expect((await runtime.store.listProjection("q51-observation-strict")).filter((r) => r.key.startsWith("established:"))).toEqual([]);
+      await strictRunner.stop();
     } finally {
       await runtime.close();
     }

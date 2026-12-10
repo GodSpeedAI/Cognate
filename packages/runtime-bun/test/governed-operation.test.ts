@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fingerprint } from "@godspeedai/cognate-events";
 import type { Component } from "@godspeedai/cognate-kernel-api";
 import { formatAssignmentId, type AgentDefinition, type Assignment } from "@godspeedai/cognate-runtime-api";
 import { createRuntime, timeoutSecsEnforcer, type ConstraintEnforcer, type GovernanceAuthority, type GovernanceDecision, type GovernedOperation, type Runtime } from "../src/index.ts";
@@ -445,6 +446,66 @@ describe("GovernedOperation choke point", () => {
       const first = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: "normalize-1", caseContext });
       const second = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: "normalize-1", caseContext });
       expect(second.runId).toBe(first.runId);
+    });
+
+    test("Q50 epoch: a pre-epoch legacy-scope record refuses a bound start under the same key and creates no run", async () => {
+      await openBound(async () => approved());
+      const store = runtime!.store;
+      const legacyScope = `${alice.tenant}:${alice.actor.id}:run.start`;
+      // The fingerprint exactly as pre-#124 wrote it (no admissionBinding term), seeded directly
+      // into the legacy scope — the residue of an outstanding pre-cutover start.
+      await store.commit({
+        idempotency: { scope: legacyScope, key: "epoch-legacy-1", fingerprint: fingerprint({ agent: echo.id, input: {}, correlationId: null, state: null, caseContext: caseContext as never }) },
+        appends: [],
+        result: { runId: "pre-epoch-run" },
+      });
+      const error = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: "epoch-legacy-1", caseContext }).catch((e: unknown) => e);
+      expect(error).toMatchObject({ code: "failed_precondition" });
+      expect((error as Error).message).toContain("legacy_idempotency_replay_rejected");
+      expect((error as Error).message).toContain("epoch");
+      // No new run, and the legacy record is preserved in place, untouched.
+      expect(await store.listRecords("runs")).toEqual([]);
+      expect(await store.getIdempotency!(legacyScope, "epoch-legacy-1")).toMatchObject({ result: { runId: "pre-epoch-run" } });
+      expect(await store.getIdempotency!(`${alice.tenant}:${alice.actor.id}:run.start.v2`, "epoch-legacy-1")).toBeUndefined();
+    });
+
+    test("Q50 epoch: an epoch-v2 bound record refuses an unbound start under the same key", async () => {
+      let bound = true;
+      await openBound(async () => (bound ? approved() : undefined));
+      const first = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: "epoch-v2-1", caseContext });
+      bound = false;
+      // Standalone (no caseContext) with the resolver finding nothing: an unbound start, which
+      // commits under the legacy scope — the v2 record across the epoch boundary refuses it.
+      const error = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: "epoch-v2-1" }).catch((e: unknown) => e);
+      expect(error).toMatchObject({ code: "failed_precondition" });
+      expect((error as Error).message).toContain("legacy_idempotency_replay_rejected");
+      expect((await runtime!.store.listRecords("runs")).map((r) => r.id)).toEqual([first.runId]);
+    });
+
+    test("Q50 epoch: bound starts commit under run.start.v2 and a same-request replay returns the existing run", async () => {
+      await openBound(async () => approved());
+      const first = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: "epoch-replay-1", caseContext });
+      const second = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: "epoch-replay-1", caseContext });
+      expect(second.runId).toBe(first.runId);
+      expect((await runtime!.store.listRecords("runs")).map((r) => r.id)).toEqual([first.runId]);
+      expect(await runtime!.store.getIdempotency!(`${alice.tenant}:${alice.actor.id}:run.start.v2`, "epoch-replay-1")).toMatchObject({ result: { runId: first.runId } });
+      expect(await runtime!.store.getIdempotency!(`${alice.tenant}:${alice.actor.id}:run.start`, "epoch-replay-1")).toBeUndefined();
+    });
+
+    test("Q50 epoch: a different request under the same v2 key is still already_exists", async () => {
+      await openBound(async () => approved());
+      const first = await runtime!.service.startRun(alice, { agent: echo.id, input: { x: 1 }, idempotencyKey: "epoch-diff-1", caseContext });
+      await expect(runtime!.service.startRun(alice, { agent: echo.id, input: { x: 2 }, idempotencyKey: "epoch-diff-1", caseContext })).rejects.toMatchObject({ code: "already_exists" });
+      expect((await runtime!.store.listRecords("runs")).map((r) => r.id)).toEqual([first.runId]);
+    });
+
+    test("Q50 epoch: a store without getIdempotency fails closed on a bound start, naming the missing capability", async () => {
+      await openBound(async () => approved());
+      delete (runtime!.store as { getIdempotency?: unknown }).getIdempotency;
+      const error = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: "epoch-nolookup-1", caseContext }).catch((e: unknown) => e);
+      expect(error).toMatchObject({ code: "failed_precondition" });
+      expect((error as Error).message).toContain("getIdempotency");
+      expect(await runtime!.store.listRecords("runs")).toEqual([]);
     });
 
     test("a bound agent's direct shared-state write carries the frozen binding, as a claim", async () => {
