@@ -35,6 +35,11 @@ type StoredValue = Record<string, Json> & {
 /**
  * External commitments (spec §9.3): INTENT → DISPATCHING → SUCCEEDED | FAILED | UNKNOWN_RECONCILIATION_REQUIRED.
  * Never a reversible effect; compensation is a separate commitment.
+ *
+ * Q51 cutover: the commitment.* event emissions are removed (never instantiated in-tree, folded
+ * by no projection). This service is record/outbox-driven like continuations: state lives in the
+ * commitment record, dispatch in the outbox, and historical commitment.* rows remain readable
+ * through the raw store. The CommitmentRecord/CommitmentTarget types are unchanged.
  */
 export class CommitmentService {
   private readonly now: () => number;
@@ -66,7 +71,6 @@ export class CommitmentService {
     const scope = `commitment:${request.targetId}:${request.operation}`;
     const key = request.idempotencyKey;
     const id = this.ids();
-    const eventId = this.ids();
     const outboxId = this.ids();
     const causationId = request.causationId ?? null;
 
@@ -97,26 +101,7 @@ export class CommitmentService {
         key,
         fingerprint: fingerprint({ targetId: request.targetId, operation: request.operation, idempotencyKey: key, payload: request.payload }),
       },
-      appends: [
-        {
-          streamId: `commitment-${id}`,
-          expectedVersion: 0,
-          events: [
-            {
-              eventId,
-              eventType: "commitment.intended",
-              schemaVersion: 1,
-              occurredAt: new Date(this.now()).toISOString(),
-              tenant: request.tenant,
-              correlationId: request.correlationId,
-              causationId,
-              runId: null,
-              scopeId: request.scopeId,
-              payload: { targetId: request.targetId, operation: request.operation, idempotencyKey: key, payload: request.payload } as Json,
-            },
-          ],
-        },
-      ],
+      appends: [],
       records: [{ collection: COLLECTION, id, expectedVersion: 0, value }],
       outbox: [{ id: outboxId, topic: DISPATCH_TOPIC, payload: { commitmentId: id } }],
       result: resultSnapshot,
@@ -156,7 +141,7 @@ export class CommitmentService {
         if (state === "DISPATCHING") {
           // A crash committed DISPATCHING but never recorded an outcome.
           if (!target.idempotent) {
-            await this.commitTransition(commitmentId, stored, "commitment.unknown", { reason: "dispatcher crashed before outcome was recorded" }, {
+            await this.commitTransition(commitmentId, stored, {
               state: "UNKNOWN_RECONCILIATION_REQUIRED",
               lastError: "dispatcher crashed before outcome was recorded",
             });
@@ -166,7 +151,7 @@ export class CommitmentService {
         }
 
         const attempts = (value.attempts as number) + 1;
-        const dispatching = await this.commitTransition(commitmentId, stored, "commitment.dispatching", { attempt: attempts }, { state: "DISPATCHING", attempts });
+        const dispatching = await this.commitTransition(commitmentId, stored, { state: "DISPATCHING", attempts });
 
         const controller = new AbortController();
         try {
@@ -174,15 +159,15 @@ export class CommitmentService {
             { commitmentId, idempotencyKey: value.idempotencyKey as string, operation: value.operation as string, payload: (value.payload ?? null) as Json, attempt: attempts },
             controller.signal,
           );
-          await this.commitTransition(commitmentId, dispatching.stored, "commitment.succeeded", { remoteRef, result }, { state: "SUCCEEDED", remoteRef, result, lastError: null });
+          await this.commitTransition(commitmentId, dispatching.stored, { state: "SUCCEEDED", remoteRef, result, lastError: null });
           return { succeeded: true, remoteRef } as Json;
         } catch (error) {
           if (error instanceof CommitmentRejectedError) {
-            await this.commitTransition(commitmentId, dispatching.stored, "commitment.failed", { error: error.message }, { state: "FAILED", lastError: error.message });
+            await this.commitTransition(commitmentId, dispatching.stored, { state: "FAILED", lastError: error.message });
             return { failed: true } as Json;
           }
           const message = error instanceof Error ? error.message : String(error);
-          await this.commitTransition(commitmentId, dispatching.stored, "commitment.unknown", { error: message }, { state: "UNKNOWN_RECONCILIATION_REQUIRED", lastError: message });
+          await this.commitTransition(commitmentId, dispatching.stored, { state: "UNKNOWN_RECONCILIATION_REQUIRED", lastError: message });
           if (target.idempotent) throw new Error(message);
           throw new PermanentDeliveryError(message);
         }
@@ -204,7 +189,7 @@ export class CommitmentService {
     const outcome = await target.status({ commitmentId: id, idempotencyKey: value.idempotencyKey as string });
     if (outcome.state === "unknown") return this.toRecord(stored);
     if (outcome.state === "succeeded") {
-      const result = await this.commitTransition(id, stored, "commitment.succeeded", { remoteRef: outcome.remoteRef, result: outcome.result }, {
+      const result = await this.commitTransition(id, stored, {
         state: "SUCCEEDED",
         remoteRef: outcome.remoteRef,
         result: outcome.result,
@@ -212,7 +197,7 @@ export class CommitmentService {
       });
       return this.toRecord(result.stored);
     }
-    const result = await this.commitTransition(id, stored, "commitment.failed", { error: outcome.error }, { state: "FAILED", lastError: outcome.error });
+    const result = await this.commitTransition(id, stored, { state: "FAILED", lastError: outcome.error });
     return this.toRecord(result.stored);
   }
 
@@ -233,7 +218,7 @@ export class CommitmentService {
         ? { state: "SUCCEEDED", remoteRef: resolution.outcome.remoteRef, result: resolution.outcome.result, lastError: null }
         : { state: "FAILED", lastError: resolution.outcome.error };
 
-    const result = await this.commitTransition(id, stored, "commitment.reconciled", { actorId: resolution.actor.id, reason: resolution.reason }, newFields);
+    const result = await this.commitTransition(id, stored, { ...newFields, manualResolution: { actorId: resolution.actor.id, reason: resolution.reason } });
     return this.toRecord(result.stored);
   }
 
@@ -245,7 +230,6 @@ export class CommitmentService {
     if (value.state !== "SUCCEEDED") throw new Error(`commitment ${id} has not succeeded; cannot compensate`);
 
     const compensationId = this.ids();
-    const eventId = this.ids();
     const outboxId = this.ids();
     const target = this.targets.get(request.targetId);
     const targetIdempotent = target?.idempotent ?? false;
@@ -281,26 +265,7 @@ export class CommitmentService {
         key: request.idempotencyKey,
         fingerprint: fingerprint({ targetId: request.targetId, operation: request.operation, idempotencyKey: request.idempotencyKey, payload: request.payload, compensates: id }),
       },
-      appends: [
-        {
-          streamId: `commitment-${compensationId}`,
-          expectedVersion: 0,
-          events: [
-            {
-              eventId,
-              eventType: "commitment.intended",
-              schemaVersion: 1,
-              occurredAt: new Date(this.now()).toISOString(),
-              tenant: value.tenant as string,
-              correlationId,
-              causationId,
-              runId: null,
-              scopeId: value.scopeId as string,
-              payload: { targetId: request.targetId, operation: request.operation, idempotencyKey: request.idempotencyKey, payload: request.payload, compensates: id } as Json,
-            },
-          ],
-        },
-      ],
+      appends: [],
       records: [{ collection: COLLECTION, id: compensationId, expectedVersion: 0, value: newValue }],
       outbox: [{ id: outboxId, topic: DISPATCH_TOPIC, payload: { commitmentId: compensationId } }],
       result: resultSnapshot,
@@ -335,41 +300,17 @@ export class CommitmentService {
     };
   }
 
-  /** Commit a CAS transition on a commitment record and its stream event; returns the fresh stored record for chaining. */
+  /** Commit a CAS transition on a commitment record (record-only since Q51); returns the fresh stored record for chaining. */
   private async commitTransition(
     id: string,
     stored: StoredRecord,
-    eventType: string,
-    eventPayload: Json,
     newFields: Record<string, Json>,
   ): Promise<{ readonly record: CommitmentRecord; readonly stored: StoredRecord }> {
     const value = stored.value as StoredValue;
     const newValue: Record<string, Json> = { ...value, ...newFields };
-    const occurredAt = new Date(this.now()).toISOString();
-    const streamId = `commitment-${id}`;
-    const streamVersion = await this.store.streamVersion(streamId);
 
     const outcome = await this.store.commit({
-      appends: [
-        {
-          streamId,
-          expectedVersion: streamVersion,
-          events: [
-            {
-              eventId: this.ids(),
-              eventType,
-              schemaVersion: 1,
-              occurredAt,
-              tenant: value.tenant,
-              correlationId: value.correlationId,
-              causationId: value.causationId,
-              runId: null,
-              scopeId: value.scopeId,
-              payload: eventPayload,
-            },
-          ],
-        },
-      ],
+      appends: [],
       records: [{ collection: COLLECTION, id, expectedVersion: stored.version, value: newValue }],
     });
 

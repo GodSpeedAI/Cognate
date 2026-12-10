@@ -27,6 +27,7 @@ import type {
   CommitOutcome,
   CommitRequest,
   DurableStore,
+  IdempotencyRecord,
   Json,
   OutboxItem,
   OutboxSettlement,
@@ -514,6 +515,14 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
         }
         throw error;
       }
+    },
+
+    async getIdempotency(scope: string, key: string): Promise<IdempotencyRecord | undefined> {
+      assertOpen();
+      const rows = await sql`SELECT scope, key, fingerprint, result::text AS result, event_ids::text AS event_ids, created_at FROM ${t.idempotency} WHERE scope = ${scope} AND key = ${key}`;
+      if (rows.length === 0) return undefined;
+      const row = rows[0]!;
+      return { scope: row.scope, key: row.key, fingerprint: row.fingerprint, result: json<Json>(row.result), eventIds: json<string[]>(row.event_ids), createdAt: row.created_at };
     },
 
     async streamVersion(streamId: string): Promise<number> {

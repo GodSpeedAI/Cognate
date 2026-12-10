@@ -61,8 +61,6 @@ const DYNAMIC_EVENT_TYPES: Readonly<Record<string, string>> = {
   "runtime-bun/src/runtime.ts::target.eventType": "erasure propagation job record; not an append",
   // Assignment envelope plumbing: callers pass string literals or the ASSIGNMENT_SPEND_EVENT constant (scanned below).
   "runtime-bun/src/assignment.ts::shorthand::eventType,": "envelope() copies its caller's runtime-fixed type into the lifecycle event",
-  // Commitment transitions: one helper, fed fixed commitment.* names by its callers in the same module.
-  "continuations/src/commitments.ts::shorthand::eventType,": "commitTransition copies its caller's fixed commitment event name",
   // Continuation transitions: resume passes its blocked/resumed ternary of literals; commitCas copies it.
   "continuations/src/continuations.ts::shorthand::eventType,": "continuation transition names are literals at the call sites; commitCas copies the chosen one",
   "continuations/src/continuations.ts::shorthand::const { id, stored, scope, key, fingerprintInput, eventId, eventType, eventPayload, newFields, outbox } = params;": "commitCas destructures its own typed parameter object",
@@ -140,6 +138,26 @@ describe("append-path conformance", () => {
       .flatMap(({ file, source }) => [...source.matchAll(/\.registerHandler\(/g)].map(() => file))
       .filter((f, i, all) => all.indexOf(f) === i);
     expect(registrations).toEqual(["runtime-bun/src/runtime.ts"]);
+  });
+
+  test("Q51 cutover: retired emissions have no remaining emit sites in runtime/continuations sources", () => {
+    // commitment.* emissions, continuation.failed, and planned rlm.legacy.* events are removed;
+    // the strings may survive only as historical fold vocabulary (RLM_EVENTS constants and the
+    // evolve() cases that read old rows), never at an emission site.
+    const forbidden: readonly RegExp[] = [
+      /eventType:\s*"commitment\./,
+      /"continuation\.failed"/,
+      /planned\(\s*RLM_EVENTS\.legacy(Imported|Released)/,
+      /eventType:\s*"rlm\.legacy\./,
+    ];
+    for (const { file, source } of runtimeSources) {
+      for (const pattern of forbidden) expect(pattern.test(source), `${file} matches ${pattern}`).toBe(false);
+    }
+    // The builder refuses legacy types outright (its guard names them in a template, not literals).
+    const rlmSource = runtimeSources.find((f) => f.file === "runtime-bun/src/rlm-invocation.ts")!.source;
+    expect(rlmSource).toContain("legacy RLM emissions are retired");
+    const continuationsSource = runtimeSources.find((f) => f.file === "continuations/src/continuations.ts")!.source;
+    expect(/async fail\(/.test(continuationsSource)).toBe(false);
   });
 
   test("the runtime surface offers no post-construction registration", async () => {

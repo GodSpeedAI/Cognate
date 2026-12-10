@@ -244,6 +244,11 @@ export function createMemoryStore(): DurableStore {
       return withLock(() => doCommit(request));
     },
 
+    async getIdempotency(scope, key) {
+      const entry = state.idempotency.get(idempotencyKey(scope, key));
+      return entry ? { scope, key, fingerprint: entry.fingerprint, result: clone(entry.result), eventIds: entry.events.map((e) => e.eventId) } : undefined;
+    },
+
     async streamVersion(streamId) {
       return state.streamVersions.get(streamId) ?? 0;
     },

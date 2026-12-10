@@ -147,6 +147,18 @@ export interface Idempotency {
   readonly fingerprint: string;
 }
 
+/** A stored idempotency record, as read back by `getIdempotency`. Read-only: presence and the
+ * recorded fingerprint/result are reported verbatim; no fingerprint comparison happens on read. */
+export interface IdempotencyRecord {
+  readonly scope: string;
+  readonly key: string;
+  readonly fingerprint: string;
+  readonly result: Json;
+  readonly eventIds: readonly string[];
+  /** Store insertion time (ISO-8601) where the store records one; absent in memory-only stores. */
+  readonly createdAt?: string;
+}
+
 /** One decision: everything here commits atomically or not at all (spec §10, §13.1). */
 export interface CommitRequest {
   readonly idempotency?: Idempotency;
@@ -191,6 +203,10 @@ export interface ProjectionCommit {
 export interface DurableStore {
   /** Atomically apply one decision. Throws ConcurrencyError / RecordConflictError / IdempotencyMismatchError; fails closed. */
   commit(request: CommitRequest): Promise<CommitOutcome>;
+  /** Optional read-only existence probe for one idempotency scope+key: the stored record, or
+   * undefined when absent. Never writes, never compares fingerprints. Stores that cannot answer
+   * omit it; callers that require the answer must fail closed rather than skip the probe. */
+  getIdempotency?(scope: string, key: string): Promise<IdempotencyRecord | undefined>;
   streamVersion(streamId: string): Promise<number>;
   readStream(streamId: string, options?: { readonly afterSequence?: number; readonly limit?: number }): Promise<StoredEvent[]>;
   /** Events in store position order across all streams. */

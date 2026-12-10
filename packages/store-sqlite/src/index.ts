@@ -12,6 +12,7 @@ import type {
   StoredRecord,
   CommitRequest,
   CommitOutcome,
+  IdempotencyRecord,
   OutboxItem,
   OutboxStatus,
   OutboxSettlement,
@@ -394,6 +395,12 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
         for (const listener of listeners) listener(outcome.events);
       }
       return outcome;
+    },
+
+    async getIdempotency(scope: string, key: string): Promise<IdempotencyRecord | undefined> {
+      assertOpen();
+      const row = db.query("SELECT scope, key, fingerprint, result, event_ids, created_at FROM idempotency WHERE scope = ? AND key = ?").get(scope, key) as { scope: string; key: string; fingerprint: string; result: string; event_ids: string; created_at: string } | null;
+      return row ? { scope: row.scope, key: row.key, fingerprint: row.fingerprint, result: JSON.parse(row.result) as Json, eventIds: JSON.parse(row.event_ids) as string[], createdAt: row.created_at } : undefined;
     },
 
     async streamVersion(streamId: string): Promise<number> {

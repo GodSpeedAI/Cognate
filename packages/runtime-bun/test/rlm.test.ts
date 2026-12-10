@@ -1168,7 +1168,7 @@ describe("RLM component (I1)", () => {
     expect((await childOf(rt, run.runId)).status).toBe("cancelled");
   });
 
-  test("an invocation recorded in the parent's state before the control stream existed is never admitted again", async () => {
+  test("Q51 cutover (semantic change): an invocation recorded in pre-change parent state is refused on a legacy parent — never imported, never admitted again", async () => {
     const provider = testProvider("test-provider", "complete");
     const rt = await open([{ provider, label: "pre-control" }], parentAgent(async (ctx) => {
       await ctx.waitFor("probe", { type: "rlm-probe", condition: { kind: "rlm_probe" }, payload: {} });
@@ -1181,11 +1181,12 @@ describe("RLM component (I1)", () => {
     await rt.service.updateState(alice, { runId: run.runId, update: { snapshot: { rlm: { invocations: { [INV]: old } } } as unknown as Json }, idempotencyKey: "old-binding" });
     await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: "probe-go" });
     const done = await until(rt, run.runId, "completed");
-    expect((done.output as unknown as { refusal: string }).refusal).toMatch(/recorded before the RLM control stream existed/);
+    // Cutover: a new start from an unmarked legacy parent is refused typed before any import.
+    expect((done.output as unknown as { refusal: string }).refusal).toMatch(/legacy parent run .*Q51 cutover/);
     expect(provider.spawns).toBe(0);
-    const shown = await inspect(rt, run.runId, INV); // still resolvable through inspect, as evidence only
-    expect(shown.status).toBe("unknown");
-    expect(shown.evidence).toContain("legacy-unverified");
+    expect((await rt.store.readStream(rlmControlStream(run.runId))).map((e) => e.eventType)).not.toContain("rlm.legacy.imported");
+    // Inspect no longer imports the snapshot binding: it is not a recorded attempt.
+    await expect(inspect(rt, run.runId, INV)).rejects.toThrow(/not recorded on run/);
   });
 
   test("the start of an admitted-but-unstarted child is refused once its parent is cancelled", async () => {
@@ -1951,7 +1952,7 @@ describe("RLM component (I1)", () => {
     for (let i = 1; i < events.length; i++) expect(events[i]!.causationId).toBe(events[i - 1]!.eventId);
   });
 
-  test("pre-change pending bindings are inspect-only evidence: unverified, whatever they say about cancellation", async () => {
+  test("Q51 cutover (semantic change): pre-change pending snapshot bindings are not recorded attempts — inspect refuses typed, whatever they say about cancellation", async () => {
     const provider = testProvider("test-provider", "complete");
     const rt = await open([{ provider, label: "legacy-cancelled" }], idleParent());
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "legacy-cancelled" });
@@ -1961,13 +1962,12 @@ describe("RLM component (I1)", () => {
     const invocations = { "old-live": { ...base, invocationId: "old-live" }, "old-cancelled": { ...base, invocationId: "old-cancelled", cancellation: { requestedAt: "t", reason: "stop", dispatched: false, providerCancel: "not-dispatched" } } };
     await rt.service.updateState(alice, { runId: run.runId, update: { snapshot: { rlm: { invocations } } as unknown as Json }, idempotencyKey: "old-bindings" });
     for (const id of ["old-live", "old-cancelled"]) {
-      const shown = await inspect(rt, run.runId, id);
-      expect(shown.status).toBe("unknown");
-      expect(shown.evidence).toContain("legacy-unverified");
+      await expect(inspect(rt, run.runId, id)).rejects.toThrow(/not recorded on run/);
     }
+    expect((await rt.store.readStream(rlmControlStream(run.runId))).map((e) => e.eventType)).not.toContain("rlm.legacy.imported");
   });
 
-  test("a pre-change attempt is never driven: cancelling it touches no provider, whatever its binding names", async () => {
+  test("Q51 cutover (semantic change): a pre-change snapshot attempt is never driven or imported: cancelling it touches no provider, whatever its binding names", async () => {
     const provider = testProvider("test-provider", "complete");
     extraAgents = [{ id: "agent.other", version: "1.0.0", run: async (_i, ctx) => { await ctx.waitFor("w", { type: "t", condition: { kind: "k" }, payload: {} }); return {}; } }];
     const rt = await open([{ provider, label: "ghost" }], idleParent());
@@ -1977,9 +1977,9 @@ describe("RLM component (I1)", () => {
     const kid = await rt.service.startRun(alice, { agent: "agent.other", input: {}, idempotencyKey: "ghost-kid" });
     const old = { invocationId: INV, runId: kid.runId, providerId: "test-provider", parentRunId: run.runId, depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "started" };
     await rt.service.updateState(alice, { runId: run.runId, update: { snapshot: { rlm: { invocations: { [INV]: old } } } as unknown as Json }, idempotencyKey: "ghost-binding" });
-    await expect(cancelCap(rt, run.runId)).rejects.toThrow(/ownership cannot be verified/);
+    await expect(cancelCap(rt, run.runId)).rejects.toThrow(/not recorded on run/);
     expect(provider.cancels).toBe(0);
-    expect((await readParent(rt.store, run.runId)).attempts.get(INV)?.legacyReleased).toBe(false);
+    expect((await readParent(rt.store, run.runId)).attempts.get(INV)).toBeUndefined();
     expect((await rt.service.getRun(alice, { runId: kid.runId })).status).not.toBe("cancelled"); // an unrelated run is not touched through a planted binding
   });
 

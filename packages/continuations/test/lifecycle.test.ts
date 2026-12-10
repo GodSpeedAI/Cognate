@@ -47,6 +47,8 @@ for (const storeCase of storeCases) {
       expect(record).toMatchObject({ type: "refund-approval", runId: "run-1", scopeId: "root", status: "OPEN", version: 1, expiresAt: 5_000, semanticRef, semanticProjectionVersion: "1", handler: { id: "refund.resume", version: "1.0.0" }, condition: { kind: "human_approval" }, payload: { amount: 42 }, resolution: null, ownerComponentId: "refunds" });
       const [created] = await store.readStream(`continuation-${record.id}`);
       expect(created).toMatchObject({ eventType: "continuation.opened", eventId: record.createdEventId, runId: "run-1", correlationId: "corr-1" });
+      // Q51: lifecycle events carry enforcement standing from their owning boundary.
+      expect((created!.metadata as { standing?: string } | null)?.standing).toBe("enforcement");
       expect(await svc.get(record.id)).toEqual(record);
     });
 
@@ -59,6 +61,7 @@ for (const storeCase of storeCases) {
       const again = await svc.resume(id, { actor: alice, idempotencyKey: "a-1", input: { approved: true } });
       expect(again).toMatchObject({ kind: "duplicate", record: { status: "RESUMED" } });
       expect((await store.readStream(`continuation-${id}`)).map((e) => e.eventType)).toEqual(["continuation.opened", "continuation.resumed"]);
+      for (const e of await store.readStream(`continuation-${id}`)) expect((e.metadata as { standing?: string } | null)?.standing).toBe("enforcement");
     });
 
     test("racing resume, cancel, and expiry yield exactly one terminal transition", async () => {
@@ -138,13 +141,42 @@ for (const storeCase of storeCases) {
       expect((await svc.get(id))!.status).toBe("RESUMED");
     });
 
-    test("fail and cancel are terminal and carry their reasons", async () => {
-      const { svc } = await service();
-      const a = await svc.open(approval());
+    test("Q51 cutover: the unauthenticated fail() path is removed; cancel remains the authorized terminal", async () => {
+      const { svc, store } = await service();
+      // fail() had no policy.authorize and no production caller: the method and its
+      // continuation.failed emission are gone. FAILED remains a readable historical status.
+      expect((svc as unknown as { fail?: unknown }).fail).toBeUndefined();
       const b = await svc.open(approval());
-      expect(await svc.fail(a.id, { actor: alice, idempotencyKey: "f", reason: "upstream gone" })).toMatchObject({ kind: "transitioned", record: { status: "FAILED", resolution: { reason: "upstream gone" } } });
       expect(await svc.cancel(b.id, { actor: alice, idempotencyKey: "c", reason: "withdrawn" })).toMatchObject({ kind: "transitioned", record: { status: "CANCELLED" } });
-      expect(await svc.resume(a.id, { actor: alice, idempotencyKey: "late", input: {} })).toMatchObject({ kind: "already_terminal", record: { status: "FAILED" } });
+      expect(await svc.resume(b.id, { actor: alice, idempotencyKey: "late", input: {} })).toMatchObject({ kind: "already_terminal", record: { status: "CANCELLED" } });
+      const events = await store.readStream(`continuation-${b.id}`);
+      expect(events.map((e) => e.eventType)).toEqual(["continuation.opened", "continuation.cancelled"]);
+      for (const e of events) expect((e.metadata as { standing?: string } | null)?.standing).toBe("enforcement");
+    });
+
+    test("Q51 cutover: expiry, block and redaction events carry enforcement standing", async () => {
+      let clock = 1_000;
+      const { svc, store } = await service(() => clock);
+      const expiring = await svc.open(approval({ expiresAt: 1_500 }));
+      clock = 2_000;
+      await svc.expireDue();
+      const expiredEvents = await store.readStream(`continuation-${expiring.id}`);
+      expect(expiredEvents.map((e) => e.eventType)).toEqual(["continuation.opened", "continuation.expired"]);
+      for (const e of expiredEvents) expect((e.metadata as { standing?: string } | null)?.standing).toBe("enforcement");
+
+      const seen: string[] = [];
+      svc.registerHandler(handler("2.0.0", seen));
+      const blocked = await svc.open(approval());
+      expect(await svc.resume(blocked.id, { actor: alice, idempotencyKey: "k-block", input: {} })).toMatchObject({ kind: "transitioned", record: { status: "BLOCKED" } });
+      expect(await svc.unblock(blocked.id, { actor: alice, idempotencyKey: "u-block" })).toMatchObject({ kind: "transitioned", record: { status: "RESUMED" } });
+      const blockedEvents = await store.readStream(`continuation-${blocked.id}`);
+      expect(blockedEvents.map((e) => e.eventType)).toEqual(["continuation.opened", "continuation.blocked", "continuation.resumed"]);
+      for (const e of blockedEvents) expect((e.metadata as { standing?: string } | null)?.standing).toBe("enforcement");
+
+      expect(await svc.redactForRun("run-1", { reason: "dsar" })).toBeGreaterThan(0);
+      const redacted = (await store.readAll()).filter((e) => e.eventType === "continuation.redacted");
+      expect(redacted.length).toBeGreaterThan(0);
+      for (const e of redacted) expect((e.metadata as { standing?: string } | null)?.standing).toBe("enforcement");
     });
   });
 }

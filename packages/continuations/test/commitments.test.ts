@@ -65,7 +65,10 @@ for (const storeCase of storeCases) {
       const { id } = await svc.intend(charge("order-2"));
       await svc.dispatch();
       expect(await svc.get(id)).toMatchObject({ state: "SUCCEEDED", attempts: 1, remoteRef: "ch_order-2", result: { charged: true } });
-      expect((await store.readStream(`commitment-${id}`)).map((e) => e.eventType)).toEqual(["commitment.intended", "commitment.dispatching", "commitment.succeeded"]);
+      // Q51 cutover: commitment.* emissions are removed (the feature was never instantiated and
+      // no projection folded them). The record/outbox behavior above is the contract; the stream
+      // carries no events.
+      expect(await store.readStream(`commitment-${id}`)).toEqual([]);
     });
 
     test("a definite rejection is FAILED, not retried", async () => {
@@ -129,8 +132,9 @@ for (const storeCase of storeCases) {
       await svc.dispatch();
       const resolved = await svc.resolveManually(id, { actor: { id: "ops", kind: "user" }, reason: "bank statement shows charge", outcome: { state: "succeeded", remoteRef: "bank-77", result: null } });
       expect(resolved).toMatchObject({ state: "SUCCEEDED", remoteRef: "bank-77" });
-      const reconciled = (await store.readStream(`commitment-${id}`)).at(-1)!;
-      expect(reconciled).toMatchObject({ eventType: "commitment.reconciled", payload: { actorId: "ops", reason: "bank statement shows charge" } });
+      // Q51: no commitment.reconciled emission; the reconciling actor/reason ride the record.
+      expect(await store.readStream(`commitment-${id}`)).toEqual([]);
+      expect((await store.getRecord("commitments", id))!.value).toMatchObject({ manualResolution: { actorId: "ops", reason: "bank statement shows charge" } });
       const refund = await svc.compensate(id, { targetId: "wire", operation: "refund", idempotencyKey: "wire-3-refund", payload: { amount: 42 } });
       expect(refund).toMatchObject({ state: "INTENDED", compensates: id, operation: "refund" });
       expect(await svc.get(id)).toMatchObject({ state: "SUCCEEDED", remoteRef: "bank-77" });

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Json, StoredEvent } from "@godspeedai/cognate-events";
-import { decide, emptyState, evolve, LEGACY_IMPORT_VERSION, RLM_EVENTS } from "../src/rlm-invocation.ts";
+import { buildControlEvents, decide, emptyState, evolve, LEGACY_IMPORT_VERSION, Refusal, RLM_EVENTS } from "../src/rlm-invocation.ts";
 
 const event = (eventType: string, metadata: { [key: string]: Json } = {}, payload: Json = {}): StoredEvent => ({
   eventType, metadata, payload, eventId: eventType, occurredAt: "2026-01-01T00:00:00Z",
@@ -83,6 +83,42 @@ test("prior-format revocation after dispatch intent schedules the missing stop r
   state = evolve(state, event(RLM_EVENTS.revoked, { key: "a" }));
   const decision = decide(state, { kind: "EnsureRevokedCancel", invocationId: "a" });
   expect("events" in decision && decision.events.map((e) => [e.eventType, e.metadata.invocationId])).toEqual([[RLM_EVENTS.cancelRequested, "a"]]);
+});
+
+test("Q51: buildControlEvents stamps enforcement standing at the aggregate boundary, overriding caller metadata", () => {
+  const built = buildControlEvents(
+    { tenant: "tenant", correlationId: "corr", scopeId: "root", cause: "cause-1" },
+    "parent-1",
+    [{ eventType: RLM_EVENTS.admitted, metadata: { invocationId: "a", standing: "claim" }, payload: { request: {} } }],
+    null,
+  );
+  expect(built).toHaveLength(1);
+  expect((built[0]!.metadata as { standing?: string }).standing).toBe("enforcement");
+  expect((built[0]!.metadata as { parentRunId?: string }).parentRunId).toBe("parent-1");
+});
+
+test("Q51 cutover: new legacy import/release commands are refused typed, while historical rows still fold", () => {
+  const imported = decide(emptyState(), { kind: "ImportLegacy", attempts: [{ invocationId: "old", childRunId: "old-child", providerId: "p" }], revoked: [], source: "test" });
+  expect(imported).toBeInstanceOf(Refusal);
+  expect((imported as Refusal).code).toBe("legacy");
+
+  // A historical imported row (already in the log) still folds, and a historical release row
+  // still reads released — folding is preserved; only NEW emissions are refused.
+  let state = evolve(emptyState(), event(RLM_EVENTS.legacyImported, { importVersion: LEGACY_IMPORT_VERSION, attempts: [{ invocationId: "old", childRunId: "old-child", providerId: "p", verified: true }], revokedKeys: [] }));
+  expect(state.attempts.get("old")?.legacy).toBe(true);
+  const released = decide(state, { kind: "ReleaseLegacy", invocationId: "old", evidence: "cancelled" });
+  expect(released).toBeInstanceOf(Refusal);
+  expect((released as Refusal).code).toBe("legacy");
+
+  // Settling a legacy cancel records only the modern cancel.settled — no legacyReleased emission.
+  state = evolve(state, event(RLM_EVENTS.cancelRequested, { invocationId: "old", scope: "provider-only" }));
+  const settled = decide(state, { kind: "SettleCancel", invocationId: "old", outcome: "cancelled" });
+  if (settled instanceof Refusal) throw settled;
+  expect(settled.events.map((e) => e.eventType)).toEqual([RLM_EVENTS.cancelSettled]);
+
+  // The builder itself refuses to mint retired legacy event types.
+  expect(() => buildControlEvents({ tenant: "t", correlationId: "c", scopeId: "s", cause: "x" }, "p", [{ eventType: RLM_EVENTS.legacyImported, metadata: {}, payload: {} }], null)).toThrow(/legacy/);
+  expect(() => buildControlEvents({ tenant: "t", correlationId: "c", scopeId: "s", cause: "x" }, "p", [{ eventType: RLM_EVENTS.legacyReleased, metadata: {}, payload: {} }], null)).toThrow(/legacy/);
 });
 
 test("prior-format legacy imports without importVersion v2 remain unverified until migrated", () => {

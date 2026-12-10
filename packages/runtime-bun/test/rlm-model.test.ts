@@ -766,6 +766,28 @@ async function child(w: World, parentIdx: number, inv: string): Promise<string |
   return (e?.metadata as { childRunId?: string } | undefined)?.childRunId;
 }
 const admittedFor = async (w: World, p: number, inv: string): Promise<boolean> => (await child(w, p, inv)) !== undefined;
+
+// Q51 cutover: historical rlm.legacy.imported rows are seeded directly (as a pre-cutover log
+// would already contain them) instead of minted through the retired ImportLegacy command.
+// Folding them is preserved; minting new ones is refused in rlm-invocation decide().
+const seedHistoricalLegacyImport = async (w: World, p: number, spec: { attempts: readonly { invocationId: string; childRunId: string; providerId: string; verified?: boolean }[]; revokedKeys?: readonly string[]; reasons?: Record<string, string>; ambiguous?: boolean }): Promise<void> => {
+  const parent = w.parents[p]!;
+  const first = (await w.store.readStream(`run-${parent}`))[0]!;
+  const streamId = `rlm-control/${parent}`;
+  await w.store.commit({
+    appends: [{
+      streamId,
+      expectedVersion: await w.store.streamVersion(streamId),
+      events: [{
+        eventType: "rlm.legacy.imported", schemaVersion: 1, occurredAt: "2026-01-01T00:00:00Z",
+        tenant: first.tenant, correlationId: first.correlationId, causationId: first.eventId,
+        runId: parent, scopeId: first.scopeId,
+        payload: { reasons: spec.reasons ?? {} },
+        metadata: { importVersion: 2, source: "historical pre-cutover row (seeded)", ambiguous: spec.ambiguous ?? true, attempts: spec.attempts as unknown as Json, revokedKeys: [...(spec.revokedKeys ?? [])] },
+      }],
+    }],
+  });
+};
 const childInputOf = (w: World, p: number, inv: string, task: string, attempt = 1): Json => ({ invocationId: inv, providerId: "model-provider", runId: w.parents[p], depth: 1, maxDepth: 2, attempt, task: { purpose: task, acceptance: ["done"], contextRefs: [`ctx/${task}`], contextDigest: DIGEST }, authority: { tools: ["read"], mode: "read-only" }, budget: { currency: "time", limit: "unknown" } }) as unknown as Json;
 const eventsOf = async (w: World, runId: string): Promise<StoredEvent[]> => w.store.readStream(`run-${runId}`);
 
@@ -1245,10 +1267,10 @@ describe("round-6 regressions", () => {
 
   // ── the CodeRabbit round on the aggregate head ──────────────────────────────────────────────────────────
 
-  test("#20 an imported legacy revocation keeps its reason in the erasable payload; the fold still enforces the revocation after erasure", async () => {
+  test("#20 (Q51 setup change) a historical imported legacy revocation keeps its reason in the erasable payload; the fold still enforces the revocation after erasure", async () => {
     const w = await fresh();
     w.legacyParents.add(w.parents[0]!);
-    await execute(w.store, w.parents[0]!, { kind: "ImportLegacy", attempts: [], revoked: [{ key: "zz", reason: "PRIVATE-REASON-TEXT" }], source: "test" });
+    await seedHistoricalLegacyImport(w, 0, { attempts: [], revokedKeys: ["zz"], reasons: { zz: "PRIVATE-REASON-TEXT" } });
     const imported = (await w.control(0)).find((e) => e.eventType === "rlm.legacy.imported")!;
     expect(JSON.stringify(imported.metadata)).not.toContain("PRIVATE-REASON-TEXT");
     expect(JSON.stringify(imported.payload)).toContain("PRIVATE-REASON-TEXT");
@@ -1263,7 +1285,7 @@ describe("round-6 regressions", () => {
   test("#21 a legacy child terminal status alone cannot release its provider exclusion", async () => {
     const w = await fresh();
     w.legacyParents.add(w.parents[0]!);
-    await execute(w.store, w.parents[0]!, { kind: "ImportLegacy", attempts: [{ invocationId: "old", childRunId: "old-child", providerId: "model-provider", released: true }], revoked: [], source: "test" });
+    await seedHistoricalLegacyImport(w, 0, { attempts: [{ invocationId: "old", childRunId: "old-child", providerId: "model-provider" }] });
     const state = await readParent(w.store, w.parents[0]!);
     const facts = (id: string) => ({ invocationId: id, attempt: 1, childRunId: `c-${id}`, taskKey: "task:x", providerId: "model-provider", requestFingerprint: "fp", principalId: "alice", principalKind: "agent", caseContextFingerprint: "cc", depth: 1, admittedAt: "2026-01-01T00:00:00Z", budgetLimit: "unknown" as const, request: {} as Json });
     const again = decide(state, { kind: "Admit", parentCancelledNow: false, facts: facts("old") });
@@ -1312,7 +1334,7 @@ describe("round-6 regressions", () => {
   });
 
   for (const providerStatus of ["completed", "running", "foreign"] as const) {
-    test(`legacy ${providerStatus} provider evidence settles only the verified attempt`, async () => {
+    test(`Q51 cutover (semantic change): legacy ${providerStatus} provider evidence on a verified historical attempt releases nothing`, async () => {
       const w = await fresh(1);
       const parent = w.parents[0]!;
       w.legacyParents.add(parent);
@@ -1321,6 +1343,7 @@ describe("round-6 regressions", () => {
       await w.store.commit({ appends: [{ streamId: `run-${oldChild}`, expectedVersion: 0, events: [{ eventType: "run.started", schemaVersion: 1, occurredAt: "2026-01-01T00:00:00Z", tenant: original.tenant, correlationId: `rlm:${parent}:old`, causationId: null, runId: oldChild, scopeId: original.scopeId, metadata: { agent: RLM_AGENT_ID, startedBy: "alice", startedByKind: "agent" }, payload: { input: { invocationId: "old", runId: parent, providerId: "model-provider", private: "erasable" } } }] }] });
       const binding = { invocationId: "old", runId: oldChild, providerId: "model-provider", parentRunId: parent, depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "started" };
       await w.rt.service.updateState(alice, { runId: parent, update: { snapshot: { rlm: { invocations: { old: binding } } } }, idempotencyKey: "legacy-bound" });
+      await seedHistoricalLegacyImport(w, 0, { attempts: [{ invocationId: "old", childRunId: oldChild, providerId: "model-provider", verified: true }] });
       w.provider.views.set(oldChild, { status: providerStatus === "foreign" ? "running" : providerStatus, invocationId: providerStatus === "foreign" ? "other" : "old", evidence: [], payment: { currency: "time", spent: "unknown", basis: "unmeasured" }, isolation: "process", lastEventAt: "t" });
       if (providerStatus === "foreign") {
         await expect(w.rt.service.invoke(alice, { capability: RLM_CAPABILITIES.cancel, input: { parentRunId: parent, invocationId: "old", reason: "model" } })).rejects.toThrow();
@@ -1334,17 +1357,27 @@ describe("round-6 regressions", () => {
         expect((await readParent(w.store, parent)).attempts.get("old")?.legacyReleased).toBe(false);
         w.provider.failCancel = false;
       }
+      if (providerStatus === "completed") {
+        // Q51: a tied terminal view no longer mints rlm.legacy.released; the cancel is refused
+        // typed and the attempt stays unreleased (foreign/running evidence likewise releases
+        // nothing — the running case below still delivers provider cancels, settling only the
+        // cancel record, never the legacy exclusion).
+        await expect(w.rt.service.invoke(alice, { capability: RLM_CAPABILITIES.cancel, input: { parentRunId: parent, invocationId: "old", reason: "model" } })).rejects.toThrow(/legacy release is retired/);
+        expect((await readParent(w.store, parent)).attempts.get("old")?.legacyReleased).toBe(false);
+        expect(w.provider.calls.filter((call) => call.kind === "invoke")).toHaveLength(0);
+        expect(w.provider.calls.filter((call) => call.kind === "cancel")).toHaveLength(0);
+        return;
+      }
       await w.rt.service.invoke(alice, { capability: RLM_CAPABILITIES.cancel, input: { parentRunId: parent, invocationId: "old", reason: "model" } });
-      expect((await readParent(w.store, parent)).attempts.get("old")?.legacyReleased).toBe(true);
+      expect((await readParent(w.store, parent)).attempts.get("old")?.legacyReleased).toBe(false);
       expect(w.provider.calls.filter((call) => call.kind === "invoke")).toHaveLength(0);
       // ADR-0014: a stop is delivered at least once, so the running case is not an exact count.
       const cancels = w.provider.calls.filter((call) => call.kind === "cancel").length;
-      if (providerStatus === "running") expect(cancels).toBeGreaterThanOrEqual(2);
-      else expect(cancels).toBe(0);
+      expect(cancels).toBeGreaterThanOrEqual(2);
     });
   }
 
-  test("legacy binding without durable provider corroboration stays unresolved and never settles", async () => {
+  test("Q51 cutover (setup change): legacy binding without durable provider corroboration stays unresolved and never settles", async () => {
     const w = await fresh(1);
     const parent = w.parents[0]!;
     w.legacyParents.add(parent);
@@ -1355,13 +1388,14 @@ describe("round-6 regressions", () => {
     await w.store.erasePayload(legacyStart.eventId, "privacy", "alice");
     const binding = { invocationId: "old", runId: oldChild, providerId: "model-provider", parentRunId: parent, depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "started" };
     await w.rt.service.updateState(alice, { runId: parent, update: { snapshot: { rlm: { invocations: { old: binding } } } }, idempotencyKey: "legacy-uncorroborated" });
+    await seedHistoricalLegacyImport(w, 0, { attempts: [{ invocationId: "old", childRunId: oldChild, providerId: "model-provider" }] });
     w.provider.views.set(oldChild, { status: "completed", invocationId: "old", evidence: [], payment: { currency: "time", spent: "unknown", basis: "unmeasured" }, isolation: "process", lastEventAt: "t" });
     await expect(w.rt.service.invoke(alice, { capability: RLM_CAPABILITIES.cancel, input: { parentRunId: parent, invocationId: "old", reason: "model" } })).rejects.toThrow(/ownership cannot be verified/);
     expect((await readParent(w.store, parent)).attempts.get("old")?.legacyReleased).toBe(false);
     expect(w.provider.calls).toHaveLength(0);
   });
 
-  test("verified legacy stop persists cancel request before provider.cancel and resumes on restart", async () => {
+  test("Q51 cutover (semantic change): verified legacy stop persists cancel request before provider.cancel and resumes on restart, settling the cancel without releasing the attempt", async () => {
     const w = await fresh(1);
     const parent = w.parents[0]!;
     w.legacyParents.add(parent);
@@ -1370,6 +1404,7 @@ describe("round-6 regressions", () => {
     await w.store.commit({ appends: [{ streamId: `run-${oldChild}`, expectedVersion: 0, events: [{ eventType: "run.started", schemaVersion: 1, occurredAt: "2026-01-01T00:00:00Z", tenant: original.tenant, correlationId: `rlm:${parent}:old`, causationId: null, runId: oldChild, scopeId: original.scopeId, metadata: { agent: RLM_AGENT_ID, startedBy: "alice", startedByKind: "agent" }, payload: { input: { invocationId: "old", runId: parent, providerId: "model-provider" } } }] }] });
     const binding = { invocationId: "old", runId: oldChild, providerId: "model-provider", parentRunId: parent, depth: 1, contextDigest: DIGEST, admittedAt: "t", budgetLimit: "unknown", state: "started" };
     await w.rt.service.updateState(alice, { runId: parent, update: { snapshot: { rlm: { invocations: { old: binding } } } }, idempotencyKey: "legacy-stop" });
+    await seedHistoricalLegacyImport(w, 0, { attempts: [{ invocationId: "old", childRunId: oldChild, providerId: "model-provider", verified: true }] });
     w.provider.views.set(oldChild, { status: "running", invocationId: "old", evidence: [], payment: { currency: "time", spent: "unknown", basis: "unmeasured" }, isolation: "process", lastEventAt: "t" });
     w.provider.failCancel = true;
     await w.cancelChild(0, "old");
@@ -1378,7 +1413,8 @@ describe("round-6 regressions", () => {
     await w.rt.close();
     w.provider.failCancel = false;
     await w.open();
-    await eventually("legacy cancel settlement on restart", async () => (await readParent(w.store, parent)).attempts.get("old")?.legacyReleased === true, 15000);
+    await eventually("legacy cancel settlement on restart", async () => (await readParent(w.store, parent)).attempts.get("old")?.cancel?.settled?.outcome === "cancelled", 15000);
+    expect((await readParent(w.store, parent)).attempts.get("old")?.legacyReleased).toBe(false);
     expect(w.provider.calls.some((c) => c.kind === "cancel" && c.child === oldChild && c.ok)).toBe(true);
   });
 
@@ -1395,7 +1431,7 @@ describe("round-6 regressions", () => {
     await w.settle();
     expect((await w.rt.service.getRun(alice, { runId: other })).status).not.toBe("cancelled");
     expect(w.provider.calls.filter((c) => c.kind === "cancel").length).toBe(0);
-    expect((await readParent(w.store, w.parents[0]!)).attempts.get("zz")?.legacyReleased).toBe(false);
+    expect((await readParent(w.store, w.parents[0]!)).attempts.has("zz")).toBe(false); // Q51: snapshot binding never imported
   });
 
   test("#23 a closed runtime delivers no effect: its listener is gone and the runtime that takes over acts once", async () => {

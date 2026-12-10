@@ -64,6 +64,8 @@ describe("observation ingestion (RuntimeService.observe)", () => {
       expect(obs!.runId).toBeNull();
       expect(obs!.causationId).toBeNull();
       const meta = obs!.metadata as Record<string, unknown>;
+      // Q51: observations are observational telemetry at the owning boundary — never enforcement.
+      expect(meta.standing).toBe("observation");
       expect(meta.source).toBe("observation");
       expect(meta.worldId).toBe("local");
       expect(meta.observer).toBe("ports-observer");
