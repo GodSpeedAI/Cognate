@@ -9,10 +9,10 @@
 import type { Caller } from "@godspeedai/cognate-runtime-api";
 import type { AuthorizationRequest, Policy, PolicyDecision, Principal } from "@godspeedai/cognate-kernel-api";
 import type { ActionPolicy } from "./index.ts";
-import { validateAdmissionBinding, type AdmissionBinding } from "./criterion-binding.ts";
+import { approvedFieldsEqual, validateAdmissionBinding, type AdmissionBinding } from "./criterion-binding.ts";
 
 export type { AdmissionBinding, ApprovedCriterionBinding, ClaimedDigest, DigestSource, LinkQualification, RecordRef } from "./criterion-binding.ts";
-export { ADMISSION_BINDING_VERSION, MAX_RELIES_ON, admissionBindingsEqual, canonicalAdmissionBinding, validateAdmissionBinding } from "./criterion-binding.ts";
+export { ADMISSION_BINDING_VERSION, MAX_RELIES_ON, admissionBindingsEqual, approvedFieldsEqual, canonicalAdmissionBinding, canonicalApprovedBinding, validateAdmissionBinding } from "./criterion-binding.ts";
 
 export type GovernanceMode = "sea-forge" | "off";
 
@@ -360,6 +360,17 @@ export class Governor {
 
   private async interpret(mode: GovernanceMode, decision: GovernanceDecision, operation: GovernedOperation): Promise<GovernedResult> {
     if (!decision || !KNOWN.has(decision.disposition)) return { allow: false, mode, disposition: "unknown", reason: "governance authority returned an unrecognized disposition" };
+    // The authority may stamp `principal` (its authenticated identity), but a returned criterion
+    // binding that differs from the resolved one in any approved field — criterion, approval,
+    // invocation or scope — is not the decision this operation asked for, and is never recorded.
+    // A malformed returned binding is refused the same way, before it can travel anywhere.
+    if (decision.criterionBinding) {
+      const defect = validateAdmissionBinding(decision.criterionBinding);
+      if (defect) return { allow: false, mode, disposition: "unknown", reason: `admission_binding_invalid: ${defect}` };
+      if (!operation.admissionBinding || !approvedFieldsEqual(operation.admissionBinding, decision.criterionBinding)) {
+        return { allow: false, mode, disposition: "unknown", reason: "admission_binding_mismatch: the authority returned a criterion binding that differs from the resolved approved binding" };
+      }
+    }
     const ref = { ...(decision.decisionRef === undefined ? {} : { decisionRef: decision.decisionRef }), ...(decision.authority ? { authority: decision.authority } : {}), ...(decision.criterionBinding ? { criterionBinding: decision.criterionBinding } : {}) };
     const refuse = (disposition: Disposition, reason: string): GovernedResult => ({ allow: false, mode, disposition, reason, ...ref });
     if (decision.disposition === "allow") return { allow: true, mode, disposition: "allow", reason: decision.reason, ...ref };

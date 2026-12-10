@@ -378,6 +378,7 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
         runId: original.run_id,
         scopeId: original.scope_id,
         payload: { eventId, reason, actorId },
+        metadata: { standing: "enforcement" },
       },
       erasedAt,
     );

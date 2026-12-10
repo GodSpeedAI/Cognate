@@ -857,7 +857,7 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
         const tombstoneId = crypto.randomUUID();
         const payload = { eventId, reason, actorId };
         await tx`INSERT INTO ${t.events} (position, event_id, stream_id, stream_sequence, event_type, schema_version, occurred_at, recorded_at, tenant, correlation_id, causation_id, run_id, scope_id, semantic_ref, metadata)
-          VALUES (${position}, ${tombstoneId}, ${'$erasures'}, ${sequence}, ${'erasure.recorded'}, 1, ${erasedAt}, ${erasedAt}, ${original.tenant}, ${original.correlation_id}, ${original.event_id}, ${original.run_id}, ${original.scope_id}, NULL, NULL)`;
+          VALUES (${position}, ${tombstoneId}, ${'$erasures'}, ${sequence}, ${'erasure.recorded'}, 1, ${erasedAt}, ${erasedAt}, ${original.tenant}, ${original.correlation_id}, ${original.event_id}, ${original.run_id}, ${original.scope_id}, NULL, ${sql.json({ standing: "enforcement" })}::jsonb)`;
         await tx`INSERT INTO ${t.payloads} (event_id, payload) VALUES (${tombstoneId}, ${jsonb(payload)})`;
         await tx`UPDATE ${t.streams} SET version = ${sequence} WHERE stream_id = ${'$erasures'}`;
         await tx`SELECT pg_notify(${channel}, ${JSON.stringify({ from: position, to: position, source: instanceId })})`;
@@ -878,7 +878,7 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
           component_id: null,
           fiber_id: null,
           semantic_ref_text: null,
-          metadata_text: null,
+          metadata_text: JSON.stringify({ standing: "enforcement" }),
           payload_text: JSON.stringify(payload),
         });
       });

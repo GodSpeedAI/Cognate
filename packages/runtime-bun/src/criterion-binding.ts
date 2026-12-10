@@ -178,6 +178,47 @@ export function canonicalAdmissionBinding(binding: AdmissionBinding): AdmissionB
   } as AdmissionBinding;
 }
 
+/**
+ * The approved fields of a binding in canonical wire form: known fields only, qualified refs
+ * unadorned, an empty `relies_on` dropped, and `principal`/`invocation_id`/`attempt_id` excluded
+ * (the authority stamps the principal; the runtime stamps the invocation ids). Two spellings of the
+ * same approved binding — omitted `qualification` vs `"qualified"`, omitted `relies_on` vs `[]` —
+ * produce one form, so a fingerprint or a comparison over it cannot split on spelling alone, while
+ * any approval/revision change still changes it.
+ */
+export function canonicalApprovedBinding(binding: ApprovedCriterionBinding | AdmissionBinding): Obj {
+  return {
+    version: binding.version,
+    workspace: wireRef(binding.workspace),
+    task: wireRef(binding.task),
+    criterion: wireRef(binding.criterion),
+    approval_ref: binding.approval_ref,
+    criterion_digest: wireDigest(binding.criterion_digest),
+    instrument_digest: wireDigest(binding.instrument_digest),
+    governing_context: binding.governing_context,
+    ...(binding.verified_assignment ? { verified_assignment: wireRef(binding.verified_assignment) } : {}),
+    ...(binding.case_or_plan_item !== undefined ? { case_or_plan_item: binding.case_or_plan_item } : {}),
+    ...(binding.relies_on?.length ? { relies_on: binding.relies_on.map(wireRef) } : {}),
+  };
+}
+
+/**
+ * Whether two bindings carry the same approved fields, principal aside: the authority may stamp
+ * `principal` from its authenticated identity, but it may not substitute the criterion, approval
+ * or invocation an operation was resolved under. Never throws.
+ */
+export function approvedFieldsEqual(a: unknown, b: unknown): boolean {
+  try {
+    const strip = (binding: AdmissionBinding): Obj => {
+      const { principal: _principal, ...rest } = canonicalAdmissionBinding(binding);
+      return rest as Obj;
+    };
+    return canonicalJson(strip(a as AdmissionBinding)) === canonicalJson(strip(b as AdmissionBinding));
+  } catch {
+    return false;
+  }
+}
+
 /** Deep equality over canonical bytes, so key order in an echoed binding cannot matter. Never throws. */
 export function admissionBindingsEqual(a: unknown, b: unknown): boolean {
   try {

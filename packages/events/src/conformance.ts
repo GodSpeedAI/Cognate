@@ -353,6 +353,9 @@ export function storeConformance(name: string, factory: StoreFactory, options: S
       expect(erased).toMatchObject({ eventId: id, eventType: "user.registered", streamSequence: 1, payload: null, erasure: { reason: "gdpr-art-17" } });
       const tombstones = await store.readStream("$erasures");
       expect(tombstones.map((e) => [e.eventType, e.payload])).toEqual([["erasure.recorded", { eventId: id, reason: "gdpr-art-17", actorId: "operator-1" }]]);
+      // The tombstone is a runtime-originated record (the store erases on the runtime's behalf), so
+      // it carries the runtime's own standing like every other runtime-originated event.
+      expect((tombstones[0]!.metadata as { standing?: string } | null)?.standing).toBe("enforcement");
       expect(JSON.stringify(await store.readAll())).not.toContain("a@example.com");
     });
 

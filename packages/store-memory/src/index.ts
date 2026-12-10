@@ -471,6 +471,8 @@ export function createMemoryStore(): DurableStore {
           runId: event.runId,
           scopeId: event.scopeId,
           payload: { eventId, reason, actorId },
+          // The tombstone is recorded by the store on the runtime's behalf: enforcement standing.
+          metadata: { standing: "enforcement" },
         };
         const [recorded] = applyAppend("$erasures", [tombstone]);
         if (recorded) {

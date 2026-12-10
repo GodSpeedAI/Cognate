@@ -14,7 +14,7 @@ export { createRlmAgent, createRlmComponent, createRlmRegistry, revokeRlmGrant, 
 export type { RlmComponentOptions, RlmProviderAvailability, RlmProviderRegistration, RlmRegistry } from "./rlm.ts";
 export { EventEmissionRefused, Governor, MAX_AUTHORITY_CLAIMS, MAX_AUTHORITY_CLAIM_LENGTH, assertAuthorityClaims, isSystemRead, isWorldRef, parseTimeoutSeconds, timeoutSecsEnforcer, validateGovernance } from "./governed-operation.ts";
 export type { ApprovalReference, AuthorityClaims, AuthorityReference, ApprovalState, CapabilityHooks, ConstraintEnforcer, GovernanceEscalation, Disposition, GovernanceAuthority, GovernanceConstraint, GovernanceDecision, GovernanceMode, GovernanceOptions, GovernedOperation, GovernedResult } from "./governed-operation.ts";
-export { ADMISSION_BINDING_VERSION, MAX_RELIES_ON, admissionBindingsEqual, canonicalAdmissionBinding, validateAdmissionBinding } from "./criterion-binding.ts";
+export { ADMISSION_BINDING_VERSION, MAX_RELIES_ON, admissionBindingsEqual, approvedFieldsEqual, canonicalAdmissionBinding, canonicalApprovedBinding, validateAdmissionBinding } from "./criterion-binding.ts";
 export type { AdmissionBinding, ApprovedCriterionBinding, ClaimedDigest, CriterionBindingRequest, CriterionBindingResolver, DigestSource, LinkQualification, RecordRef } from "./criterion-binding.ts";
 
 export interface ActionPolicy {

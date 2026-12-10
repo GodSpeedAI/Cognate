@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Component } from "@godspeedai/cognate-kernel-api";
 import { type AgentDefinition, type Assignment, type Caller, formatAssignmentId } from "@godspeedai/cognate-runtime-api";
+import { ProjectionRunner, type Projection } from "@godspeedai/cognate-projections";
 import { createMemoryStore } from "@godspeedai/cognate-store-memory";
 import { type ActionPolicy, createRuntime } from "../src/index.ts";
 import { runStream } from "../src/fold.ts";
@@ -631,6 +632,109 @@ describe("run start context: the first event records what was in progress (SLP)"
       const b = await bRun!;
       await runtime.idle();
       expect(await startContextOf(runtime.store, b.runId)).toBeUndefined();
+    } finally {
+      await runtime.close();
+    }
+  });
+});
+
+describe("direct state.changed writes carry the runtime's standing (Workbench 0.17 enforcement)", () => {
+  // `state.changed` commits bypass the executor's append seam (service writes on the run/thread
+  // state streams, the seed at start, the agent's thread write). They used to carry no standing,
+  // so an enforcement-required projection runner refused them outright. Service-origin writes are
+  // runtime commits on behalf of validated callers: `enforcement`, like `run.started`. The agent's
+  // own thread write is only ever a `claim`.
+  const directAgents: AgentDefinition[] = [
+    {
+      id: "agent.direct-waiter",
+      version: "1",
+      run: async (_input, ctx) => {
+        await ctx.waitFor("gate", { type: "human-approval", condition: { kind: "human_approval" }, payload: {} });
+        return { ok: true };
+      },
+    },
+    {
+      id: "agent.direct-sharer",
+      version: "1",
+      run: async (_input, ctx) => {
+        await ctx.updateSharedState("write", { snapshot: { source: "agent" } });
+        return { ok: true };
+      },
+    },
+  ];
+
+  async function untilWaiting(runtime: Awaited<ReturnType<typeof createRuntime>>, runId: string) {
+    for (let i = 0; i < 200; i++) {
+      const view = await runtime.service.getRun(caller, { runId });
+      if (view.waitingOn.length > 0) return view;
+      await Bun.sleep(5);
+    }
+    throw new Error(`run ${runId} never waited`);
+  }
+
+  function recorder(name: string) {
+    const applied: string[] = [];
+    const recorded: string[] = [];
+    const projection: Projection = {
+      name,
+      version: "1",
+      apply(event, _state, standing) {
+        applied.push(`${event.eventType}:${standing ?? "none"}`);
+        return [];
+      },
+      record(event, _state, standing) {
+        recorded.push(`${event.eventType}:${standing ?? "none"}`);
+        return [];
+      },
+    };
+    return { projection, applied, recorded };
+  }
+
+  test("caller-seeded and service state writes are enforcement and reach an enforced runner's apply", async () => {
+    const runtime = await createRuntime({ store: ":memory:", agents: directAgents, policy, actions: actions() });
+    try {
+      const threadId = "direct-thread";
+      const run = await runtime.service.startRun(caller, { agent: "agent.direct-waiter", input: {}, idempotencyKey: "seed-1", state: { seeded: true } });
+      await untilWaiting(runtime, run.runId);
+      await runtime.service.updateState(caller, { runId: run.runId, update: { snapshot: { seeded: true, edited: true } }, idempotencyKey: "u1" });
+      await runtime.service.updateSharedState(caller, { threadId, update: { snapshot: { edited: true } }, idempotencyKey: "t1" });
+
+      const seeded = (await runtime.store.readStream(`run-state-${run.runId}`)).filter((e) => e.eventType === "state.changed");
+      expect(seeded.length).toBe(2);
+      for (const e of seeded) expect((e.metadata as { standing?: string }).standing).toBe("enforcement");
+      const thread = (await runtime.store.readStream(`thread-state:t:${threadId}`)).filter((e) => e.eventType === "state.changed");
+      expect(thread).toHaveLength(1);
+      expect((thread[0]!.metadata as { standing?: string }).standing).toBe("enforcement");
+
+      const { projection, applied, recorded } = recorder("direct-enforcement");
+      const runner = new ProjectionRunner(runtime.store, projection, { enforcement: "enforce" });
+      const result = await runner.catchUp();
+      expect(result.status).toBe("ok");
+      // All three service-written state.changed events are applied by the enforced runner.
+      expect(applied.filter((a) => a === "state.changed:enforcement")).toHaveLength(3);
+      expect(recorded.filter((a) => a.startsWith("state.changed"))).toEqual([]);
+      await runner.stop();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("an agent's shared-state write arrives as claim: evidence to an enforced runner, never apply", async () => {
+    const runtime = await createRuntime({ store: ":memory:", agents: directAgents, policy, actions: actions(), eventAuthority: "enforce" });
+    try {
+      const run = await runtime.service.startRun(caller, { agent: "agent.direct-sharer", input: {}, idempotencyKey: "share-1", correlationId: "direct-agent-thread" });
+      await runtime.idle();
+      expect((await runtime.service.getRun(caller, { runId: run.runId })).status).toBe("completed");
+      const written = (await runtime.store.readStream("thread-state:t:direct-agent-thread")).filter((e) => e.eventType === "state.changed");
+      expect(written).toHaveLength(1);
+      expect((written[0]!.metadata as { standing?: string }).standing).toBe("claim");
+
+      const { projection, applied, recorded } = recorder("direct-claim");
+      const runner = new ProjectionRunner(runtime.store, projection, { enforcement: "enforce" });
+      await runner.catchUp();
+      expect(applied.filter((a) => a.startsWith("state.changed"))).toEqual([]);
+      expect(recorded.filter((a) => a === "state.changed:claim")).toHaveLength(1);
+      await runner.stop();
     } finally {
       await runtime.close();
     }

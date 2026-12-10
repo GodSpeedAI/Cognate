@@ -543,7 +543,10 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
                   runId,
                   scopeId: started.scopeId,
                   payload: toJson(update),
-                  metadata: { scope: "thread", threadId: view.correlationId, source: "agent", actor: context.actor.id, stepId: `shared-state.update:${id}` },
+                  // This direct commit bypasses `append`, so it stamps the frozen binding and the
+                  // runtime's standing itself: the write is the agent's assertion, hence `claim` —
+                  // an agent never grants establishment to its own writes.
+                  metadata: { scope: "thread", threadId: view.correlationId, source: "agent", actor: context.actor.id, stepId: `shared-state.update:${id}`, ...(admissionBinding ? { admissionBinding } : {}), standing: "claim" },
                 }],
                 ...(ownership ? { runOwnership: { runId, ownerId: ownership.ownerId, generation: ownership.generation } } : {}),
               }],
