@@ -11,9 +11,30 @@ const action: GovernedOperation = { kind: "action", action: "run.start", caller:
 
 type Obj = Record<string, any>;
 
+/** A frozen-shaped approved criterion binding (`cge.admission-binding.v1`, SEA-Forge#210). */
+function bindingFor(overrides: Obj = {}): Obj {
+  return {
+    version: "cge.admission-binding.v1",
+    workspace: { owner: "sea-forge", kind: "workspace", identity: "workspace:demo", revision: "rev-1" },
+    task: { owner: "cognate-workbench", kind: "task", identity: "task:config-migrate", revision: "rev-1" },
+    criterion: { owner: "cognate-workbench", kind: "criterion", identity: "crit:config-parses", revision: "rev-1" },
+    approval_ref: "apr-123",
+    criterion_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "a".repeat(64), source: { owner: "cognate-workbench", kind: "approved_criterion_snapshot", identity: "crit:config-parses", revision: "rev-1" } },
+    instrument_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "c".repeat(64), source: { owner: "cognate-workbench", kind: "instrument", identity: "instrument:json-check", revision: "rev-1" } },
+    invocation_id: "inv-1",
+    attempt_id: "attempt-inv-1",
+    principal: "cognate-service",
+    governing_context: "ctx:mode-governed",
+    ...overrides,
+  };
+}
+const boundAction = (binding: Obj): GovernedOperation => ({ ...action, admissionBinding: binding as never });
+
 /** What a faithful SEA-Forge would answer for `request`. */
 function decisionFor(request: Obj, decision: string, extra: Obj = {}, envelopeExtra: Obj = {}): Obj {
   const ext = request.envelope.extensions["godspeed.authority_request"];
+  // Faithful SEA-Forge (cep.rs): an allowing verdict echoes the recorded binding as `criterion_binding`.
+  if (ext.admission_binding && ["allow", "constrained_allow", "boundary", "degraded"].includes(decision) && !("criterion_binding" in extra)) extra = { ...extra, criterion_binding: ext.admission_binding };
   return {
     ok: true,
     envelope: {
@@ -179,6 +200,86 @@ describe("SeaForgeAuthority", () => {
     } finally {
       await runtime.close();
     }
+  });
+
+  describe("criterion binding (#214)", () => {
+    test("the request carries the admission binding in the authority_request extension", () => {
+      const { envelope } = buildAuthorityRequest(boundAction(bindingFor()), WORLD);
+      const ext = (envelope.extensions as Obj)["godspeed.authority_request"] as Obj;
+      expect(ext.admission_binding).toEqual(bindingFor());
+      expect(buildAuthorityRequest(action, WORLD).envelope.extensions).not.toHaveProperty("godspeed.authority_request.admission_binding");
+    });
+
+    test("a faithful allow echoes the binding and the decision carries it back", async () => {
+      const { path, seen } = fake((request) => JSON.stringify(decisionFor(request, "allow")));
+      const decision = await new SeaForgeAuthority({ socketPath: path }).decide(boundAction(bindingFor()), WORLD);
+      expect(decision.disposition).toBe("allow");
+      expect(decision.criterionBinding).toEqual(bindingFor() as never);
+      expect(seen[0]!.envelope.extensions["godspeed.authority_request"].admission_binding).toEqual(bindingFor());
+    });
+
+    test("principal is stamped from the authenticated actor, never from the operation", async () => {
+      const { path, seen } = fake((request) => JSON.stringify(decisionFor(request, "allow")));
+      const { principal: _omit, ...withoutPrincipal } = bindingFor();
+      const decision = await new SeaForgeAuthority({ socketPath: path, actor: { actor_id: "svc-wire", role: "service" } }).decide(boundAction(withoutPrincipal), WORLD);
+      expect(decision.disposition).toBe("allow");
+      expect(seen[0]!.envelope.extensions["godspeed.authority_request"].admission_binding.principal).toBe("svc-wire");
+      expect(decision.criterionBinding?.principal).toBe("svc-wire");
+    });
+
+    test("a principal that is not the authenticated caller is refused before anything is sent", async () => {
+      const { path, seen } = fake((request) => JSON.stringify(decisionFor(request, "allow")));
+      const decision = await new SeaForgeAuthority({ socketPath: path }).decide(boundAction(bindingFor({ principal: "mallory" })), WORLD);
+      expect(decision).toMatchObject({ disposition: "unknown" });
+      expect(decision.reason).toContain("admission_binding_principal_mismatch");
+      expect(seen).toEqual([]);
+    });
+
+    test("delegation stamps the delegated principal", async () => {
+      const { path, seen } = fake((request) => JSON.stringify(decisionFor(request, "allow")));
+      const { principal: _omit, ...withoutPrincipal } = bindingFor();
+      const decision = await new SeaForgeAuthority({ socketPath: path }).decide(boundAction(withoutPrincipal), WORLD, undefined, undefined, { onBehalfOf: { actor_id: "actor:operator", role: "operator" } });
+      expect(decision.disposition).toBe("allow");
+      expect(seen[0]!.envelope.extensions["godspeed.authority_request"].admission_binding.principal).toBe("actor:operator");
+    });
+
+    test("an allow that does not echo the binding it was sent is unknown, not allow", async () => {
+      const sent = buildAuthorityRequest(boundAction(bindingFor()), WORLD);
+      const response = decisionFor({ envelope: sent.envelope }, "allow");
+      delete response.envelope.extensions["godspeed.authority_decision"].criterion_binding;
+      expect(interpretDecision(response, sent, WORLD)).toMatchObject({ disposition: "unknown" });
+    });
+
+    test("an allow echoing a different criterion digest is unknown", async () => {
+      const sent = buildAuthorityRequest(boundAction(bindingFor()), WORLD);
+      const other = bindingFor({ criterion_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "b".repeat(64), source: { owner: "cognate-workbench", kind: "approved_criterion_snapshot", identity: "crit:config-parses", revision: "rev-1" } } });
+      const response = decisionFor({ envelope: sent.envelope }, "allow", { criterion_binding: other });
+      const decision = interpretDecision(response, sent, WORLD);
+      expect(decision.disposition).toBe("unknown");
+      expect(decision.reason).toContain("criterion_binding");
+    });
+
+    test("a malformed binding (digest source disagrees with the criterion) is refused before sending", async () => {
+      const { path, seen } = fake((request) => JSON.stringify(decisionFor(request, "allow")));
+      const bad = bindingFor({ criterion_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "a".repeat(64), source: { owner: "cognate-workbench", kind: "approved_criterion_snapshot", identity: "crit:other", revision: "rev-1" } } });
+      const decision = await new SeaForgeAuthority({ socketPath: path }).decide(boundAction(bad), WORLD);
+      expect(decision).toMatchObject({ disposition: "unknown" });
+      expect(decision.reason).toContain("admission_binding_invalid");
+      expect(seen).toEqual([]);
+    });
+
+    test("builder refuses a malformed binding instead of putting it on the wire", () => {
+      expect(() => buildAuthorityRequest(boundAction(bindingFor({ version: "cge.admission-binding.v2" })), WORLD)).toThrow(/admission_binding_invalid/);
+    });
+
+    test("deny and escalate are preserved with a binding sent; no echo is required of them", async () => {
+      for (const d of ["deny", "escalate"] as const) {
+        const { path } = fake((request) => JSON.stringify(decisionFor(request, d, d === "escalate" ? { approval_id: "apr-op-x", approval_expires_at: "2099-01-01T00:00:00Z" } : {})));
+        const decision = await new SeaForgeAuthority({ socketPath: path }).decide(boundAction(bindingFor()), WORLD);
+        expect(decision.disposition).toBe(d);
+        expect(decision.criterionBinding).toBeUndefined();
+      }
+    });
   });
 
   describe("world transitions", () => {

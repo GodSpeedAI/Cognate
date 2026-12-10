@@ -4,6 +4,7 @@ import type { Component, Kernel, Policy, Principal } from "@godspeedai/cognate-k
 import type { Projection } from "@godspeedai/cognate-projections";
 import type { AgentDefinition, AssignmentService, Caller, RuntimeService, RunView } from "@godspeedai/cognate-runtime-api";
 import type { GovernanceOptions } from "./governed-operation.ts";
+import type { CriterionBindingResolver } from "./criterion-binding.ts";
 import { startRuntime } from "./runtime.ts";
 
 export { canonicalJson, hashCanonical, pinLedgerTrust, verifyAuthorityDecision, type DecisionVerification, type LedgerTrust, type PinResult } from "./authority-decision-proof.ts";
@@ -13,6 +14,8 @@ export { createRlmAgent, createRlmComponent, createRlmRegistry, revokeRlmGrant, 
 export type { RlmComponentOptions, RlmProviderAvailability, RlmProviderRegistration, RlmRegistry } from "./rlm.ts";
 export { EventEmissionRefused, Governor, MAX_AUTHORITY_CLAIMS, MAX_AUTHORITY_CLAIM_LENGTH, assertAuthorityClaims, isSystemRead, isWorldRef, parseTimeoutSeconds, timeoutSecsEnforcer, validateGovernance } from "./governed-operation.ts";
 export type { ApprovalReference, AuthorityClaims, AuthorityReference, ApprovalState, CapabilityHooks, ConstraintEnforcer, GovernanceEscalation, Disposition, GovernanceAuthority, GovernanceConstraint, GovernanceDecision, GovernanceMode, GovernanceOptions, GovernedOperation, GovernedResult } from "./governed-operation.ts";
+export { ADMISSION_BINDING_VERSION, MAX_RELIES_ON, admissionBindingsEqual, approvedFieldsEqual, canonicalAdmissionBinding, canonicalApprovedBinding, validateAdmissionBinding } from "./criterion-binding.ts";
+export type { AdmissionBinding, ApprovedCriterionBinding, ClaimedDigest, CriterionBindingRequest, CriterionBindingResolver, DigestSource, LinkQualification, RecordRef } from "./criterion-binding.ts";
 
 export interface ActionPolicy {
   /** Authorize run and continuation actions (start, cancel, resume, read artifacts). Default: deny (spec §32). */
@@ -65,6 +68,17 @@ export interface RuntimeOptions {
   readonly eventAuthority?: "enforce";
   /** Governance of every consequential operation. Default `{ mode: "off" }` (local policy only) until Stage 6 wires SEA-Forge. */
   readonly governance?: GovernanceOptions;
+  /**
+   * Trusted admitted-state resolver for approved criterion bindings (#214, `cge.admission-binding.v1`).
+   * At a service start the runtime asks it — with the authenticated caller and the validated case
+   * context, never with payload claims — for the approved revision this run starts under. A returned
+   * binding is stamped with this start's invocation/attempt ids, carried on the `run.start` authority
+   * request, and frozen on `run.started`. A managed start (one carrying a `caseContext`) for which it
+   * returns nothing is refused; a standalone start proceeds unbound, exactly as before. Absent: no
+   * binding is resolved and starts behave as they always have. Resolving verified Case Assignment
+   * admission (wp23) is the host resolver's input, not a second mechanism here.
+   */
+  readonly criterionBindingResolver?: CriterionBindingResolver;
   readonly agents: readonly AgentDefinition[];
   /** Capability-providing components mounted in the root scope. */
   readonly components?: readonly Component[];

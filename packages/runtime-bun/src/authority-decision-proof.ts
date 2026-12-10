@@ -106,6 +106,19 @@ function check(response: unknown, sent: { envelope: Obj; operationId: string }, 
   const ext = obj(obj(envelope.extensions, "envelope extensions")[DECISION_EXT], "decision extension");
   if (typeof ext.decision !== "string" || !GRANTING.has(ext.decision)) refuse("decision does not grant");
   if (ext.operation_id !== sent.operationId) refuse("decision is for a different operation");
+  // A granting decision for a request that carried an approved criterion binding must echo exactly
+  // that binding in the committed envelope (#214). Checked before the request hash so the refusal
+  // names the binding; the hash check below still binds the whole request either way.
+  const sentBinding = (obj(sent.envelope.extensions, "envelope extensions")["godspeed.authority_request"] as Obj | undefined)?.admission_binding;
+  if (sentBinding !== undefined) {
+    let echoed: string | undefined;
+    try {
+      echoed = canonicalJson(ext.criterion_binding);
+    } catch {
+      echoed = undefined;
+    }
+    if (echoed === undefined || echoed !== canonicalJson(sentBinding)) refuse("decision criterion_binding does not match the admission binding sent");
+  }
   if (ext.action_request_hash !== hashCanonical(sent.envelope)) refuse("decision is bound to a different request");
   const authority = envelope.authority;
   if (!Array.isArray(authority) || authority.length === 0 || !authority.every((a) => isObj(a) && a.subject_actor_ref === principal)) refuse("decision subject is not the requesting principal");

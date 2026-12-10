@@ -158,6 +158,19 @@ describe("pinLedgerTrust", () => {
   });
 });
 
+describe("criterion binding in the committed proof (#214)", () => {
+  test("a request that carried a binding refuses a granting decision that does not echo it exactly", () => {
+    const b = golden();
+    const sent = structuredClone(b.request);
+    sent.extensions["godspeed.authority_request"].admission_binding = { version: "cge.admission-binding.v1", approval_ref: "apr-1" };
+    const r = verifyAuthorityDecision({ ok: true, envelope: b.envelope, proof: b.proof }, { envelope: sent, operationId: "op-golden" }, b.trust, PRINCIPAL);
+    expect(r).toEqual({ ok: false, reason: "decision criterion_binding does not match the admission binding sent" });
+  });
+  test("a request without a binding is unchanged (golden vector still verifies)", () => {
+    expect(run(golden())).toEqual({ ok: true });
+  });
+});
+
 describe("SeaForgeAuthority decision proof wiring", () => {
   const dirs: string[] = [];
   const servers: { stop(close?: boolean): void }[] = [];
@@ -167,11 +180,16 @@ describe("SeaForgeAuthority decision proof wiring", () => {
   });
   // The golden vector was signed for a request built in Rust, so it cannot be answered for a request Cognate
   // builds. Wiring is exercised against a real signed proof made here with a throwaway key over a fresh request.
-  function proofFor(sent: { envelope: Obj; operationId: string }, world: string, tamper = false) {
+  function proofFor(sent: { envelope: Obj; operationId: string }, world: string, tamper = false, bindingMode: "echo" | "wrong" | "omit" = "echo") {
     const { privateKey, publicKey } = generateKeyPairSync("ed25519");
     const pubHex = (publicKey.export({ format: "der", type: "spki" }) as Buffer).subarray(-32).toString("hex");
     const dom = (d: string, c: string) => `sha256:${createHash("sha256").update(Buffer.concat([Buffer.from(d), Buffer.from([0]), Buffer.from(c)])).digest("hex")}`;
-    const ext = { decision: "allow", operation_id: sent.operationId, request_ref: sent.envelope.envelope_id, decision_id: "auth_01", ledger_entry: "01ENTRY", action_request_hash: `sha256:${createHash("sha256").update(canonicalJson(sent.envelope)).digest("hex")}` };
+    const sentBinding = (sent.envelope.extensions as Obj)?.["godspeed.authority_request"]?.admission_binding;
+    const ext: Obj = { decision: "allow", operation_id: sent.operationId, request_ref: sent.envelope.envelope_id, decision_id: "auth_01", ledger_entry: "01ENTRY", action_request_hash: `sha256:${createHash("sha256").update(canonicalJson(sent.envelope)).digest("hex")}` };
+    // Faithful SEA-Forge echoes the recorded binding; "wrong" signs a different one (still a valid
+    // signature over that envelope), "omit" signs none.
+    if (sentBinding && bindingMode === "echo") ext.criterion_binding = sentBinding;
+    if (sentBinding && bindingMode === "wrong") ext.criterion_binding = { ...sentBinding, approval_ref: "apr-other" };
     const envelope = {
       envelope_id: `env-authority_decision-${sent.operationId}`,
       envelope_kind: "authority_decision",
@@ -191,7 +209,7 @@ describe("SeaForgeAuthority decision proof wiring", () => {
     return { trust: { key_id: "k1", algorithm: "ed25519", public_key: pubHex }, response: { ok: true, envelope, proof: { entry, checkpoint: cp, inclusion: { leaf_index: 0, proof_hashes: [] }, mmr } } };
   }
 
-  async function serve(mode: "valid" | "tampered" | "none") {
+  async function serve(mode: "valid" | "tampered" | "none", bindingMode: "echo" | "wrong" | "omit" = "echo") {
     const dir = mkdtempSync(join(tmpdir(), "wire-"));
     dirs.push(dir);
     const socketPath = join(dir, "server.sock");
@@ -211,7 +229,7 @@ describe("SeaForgeAuthority decision proof wiring", () => {
           pending.delete(socket);
           const request = JSON.parse(buffered.slice(0, buffered.indexOf("\n")));
           const sent = { envelope: request.envelope, operationId: request.request_id };
-          const made = proofFor(sent, world, mode === "tampered");
+          const made = proofFor(sent, world, mode === "tampered", bindingMode);
           trust = made.trust;
           writeFileSync(join(dir, "ledger-trust.json"), JSON.stringify(made.trust));
           const body = mode === "none" ? { ok: true, envelope: made.response.envelope, proof_unavailable: "no signing key" } : made.response;
@@ -250,6 +268,38 @@ describe("SeaForgeAuthority decision proof wiring", () => {
       expect(again.reason).toContain("decision proof not verified");
     }
   });
+  const bindingOp: GovernedOperation = {
+    kind: "action", action: "run.start", caller: { tenant: "tenant-a", actor: { id: "alice", kind: "user" } }, resource: "agent.echo",
+    admissionBinding: {
+      version: "cge.admission-binding.v1",
+      workspace: { owner: "sea-forge", kind: "workspace", identity: "workspace:demo", revision: "rev-1" },
+      task: { owner: "cognate-workbench", kind: "task", identity: "task:config-migrate", revision: "rev-1" },
+      criterion: { owner: "cognate-workbench", kind: "criterion", identity: "crit:config-parses", revision: "rev-1" },
+      approval_ref: "apr-123",
+      criterion_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "a".repeat(64), source: { owner: "cognate-workbench", kind: "approved_criterion_snapshot", identity: "crit:config-parses", revision: "rev-1" } },
+      instrument_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "c".repeat(64), source: { owner: "cognate-workbench", kind: "instrument", identity: "instrument:json-check", revision: "rev-1" } },
+      invocation_id: "inv-1", attempt_id: "attempt-inv-1", governing_context: "ctx:mode-governed",
+    },
+  };
+
+  test("a bound operation with a faithful signed echo verifies and carries the binding", async () => {
+    const s = await serve("valid");
+    const auth = new SeaForgeAuthority({ socketPath: s.socketPath, ledgerTrust: { publishedPath: join(s.dir, "ledger-trust.json"), pinPath: join(s.dir, "pin.json") } });
+    const d = await auth.decide(bindingOp, s.world);
+    expect(d).toMatchObject({ disposition: "allow", decisionVerified: true });
+    expect(d.criterionBinding).toMatchObject({ approval_ref: "apr-123", principal: "cognate-service", criterion_digest: { sha256: "a".repeat(64) } });
+  });
+
+  test("a signed echo of a different binding (or none) is still refused", async () => {
+    for (const mode of ["wrong", "omit"] as const) {
+      const s = await serve("valid", mode);
+      const auth = new SeaForgeAuthority({ socketPath: s.socketPath, ledgerTrust: { publishedPath: join(s.dir, "ledger-trust.json"), pinPath: join(s.dir, "pin.json") } });
+      const d = await auth.decide(bindingOp, s.world);
+      expect(d.disposition, mode).toBe("unknown");
+      expect(d.decisionVerified).toBe(false);
+    }
+  });
+
   test("option unset -> unchanged, decisionVerified false", async () => {
     const s = await serve("none");
     const d = await new SeaForgeAuthority({ socketPath: s.socketPath }).decide(op, s.world);

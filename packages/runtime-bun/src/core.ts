@@ -7,6 +7,7 @@ import type { AgentDefinition } from "@godspeedai/cognate-runtime-api";
 import type { Invoker } from "./invoker.ts";
 import type { Governor } from "./governed-operation.ts";
 import type { PendingEvent } from "./index.ts";
+import type { CriterionBindingResolver } from "./criterion-binding.ts";
 import type { RemoteOfferRegistry } from "./remote-offers.ts";
 
 export interface RecallResultJson {
@@ -30,6 +31,8 @@ export interface Core {
   readonly recall: (query: { readonly text: string; readonly k: number; readonly actor: Principal; readonly tenant: string }) => Promise<RecallResultJson>;
   /** Extra outbox intents committed with each run event (RuntimeOptions.outboxFor). */
   readonly outboxFor: (event: PendingEvent) => readonly OutboxIntent[];
+  /** Trusted admitted-state resolver for approved criterion bindings (RuntimeOptions.criterionBindingResolver). */
+  readonly criterionBindingResolver?: CriterionBindingResolver;
   /** Abort controllers of executions in progress, by run id (cancellation aborts `RunContext.signal`). */
   readonly controllers: Map<string, AbortController>;
   /** Stops cooperative execution without cancelling its durable objective. */
