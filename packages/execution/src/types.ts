@@ -38,6 +38,11 @@ export interface ExecSpec {
   readonly timeoutMs?: number;
   /** The caller-known invocation/attempt this execution realises. Bound into the showing when present. */
   readonly invocation?: ExecutionInvocation;
+  /**
+   * Mount the workspace read-only for this execution (the bubblewrap provider binds it with
+   * `--ro-bind` instead of `--bind`). Absent or false is the provider's default profile, unchanged.
+   */
+  readonly readOnlyWorkspace?: boolean;
 }
 
 export interface ExecResult {

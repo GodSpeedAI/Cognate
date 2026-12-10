@@ -129,11 +129,22 @@ export async function observeContainment(pid: number | undefined, reader: Kernel
   const interfaces = netDev.value === undefined ? [] : networkInterfaces(netDev.value);
   const lastNspid = nspid?.split(/\s+/).filter(Boolean).at(-1);
 
+  // The workspace access is read from the actual mount, never from the requested profile: a
+  // read-only bind is shown as read-only, a read-write bind keeps the original scope, and a mount
+  // that is neither (or ambiguously both) does not hold.
+  const workspaceAccess =
+    workspace !== undefined && workspace.options.includes("ro") && !workspace.options.includes("rw")
+      ? "ro"
+      : workspace !== undefined && workspace.options.includes("rw") && !workspace.options.includes("ro")
+        ? "rw"
+        : undefined;
+  const filesystemScope =
+    workspaceAccess === "ro"
+      ? "the workspace bind is read-only; no writes reach the host through the workspace; runtime roots are read-only; scratch is a private tmpfs"
+      : "writes reach the host only through the workspace bind; runtime roots are read-only; scratch is a private tmpfs";
+
   const isolation = classify([mntNs, userNs, status], (await differs("mnt")) && (await differs("user")) && /^0+$/.test(capEff ?? ""));
-  const filesystem = classify(
-    [mountinfo],
-    root?.fstype === "tmpfs" && workspace !== undefined && workspace.options.includes("rw") && !hostHome,
-  );
+  const filesystem = classify([mountinfo], root?.fstype === "tmpfs" && workspaceAccess !== undefined && !hostHome);
   const network = classify([netNs, netDev], (await differs("net")) && interfaces.length === 1 && interfaces[0] === "lo");
   const lifecycle = classify([pidNs, status], (await differs("pid")) && lastNspid === "1");
 
@@ -150,7 +161,7 @@ export async function observeContainment(pid: number | undefined, reader: Kernel
     {
       property: "filesystem",
       result: filesystem,
-      scope: "writes reach the host only through the workspace bind; runtime roots are read-only; scratch is a private tmpfs",
+      scope: filesystemScope,
       observed: [mountinfo],
       unverified: [
         "no aggregate disk or inode quota",

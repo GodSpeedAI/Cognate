@@ -118,13 +118,14 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
     if(disposed)unavailable("Execution world is disposed");
     if(signal?.aborted)throw new DOMException("Execution cancelled","AbortError");
     if(!spec.argv.length || spec.argv.some(arg=>typeof arg!=="string" || arg.includes("\0")))throw new Error("Invalid process argv");
+    if(spec.readOnlyWorkspace!==undefined && typeof spec.readOnlyWorkspace!=="boolean")throw new Error("Invalid readOnlyWorkspace");
     for(const key of Object.keys(spec.env ?? {}))if(!ENVIRONMENT.has(key))unavailable(`Environment variable is not allowed: ${key}`);
     await verifyBinary();
     const cwd=assertHostPath(spec.cwd);
     const args=[executable,"--unshare-all","--unshare-user","--disable-userns","--assert-userns-disabled","--new-session","--die-with-parent","--cap-drop","ALL","--clearenv",...mounts,
       "--tmpfs","/tmp","--proc","/proc","--dev","/dev","--dir","/opt/cognate/bin",
       ...(bunExecutable ? ["--ro-bind",bunExecutable,"/opt/cognate/bin/bun"]:[]),
-      "--bind",workspace,"/workspace","--chdir",cwd,"--setenv","PATH","/opt/cognate/bin:/usr/bin:/bin","--setenv","HOME","/nonexistent",
+      ...(spec.readOnlyWorkspace ? ["--ro-bind",workspace,"/workspace"] : ["--bind",workspace,"/workspace"]),"--chdir",cwd,"--setenv","PATH","/opt/cognate/bin:/usr/bin:/bin","--setenv","HOME","/nonexistent",
       ...Object.entries(spec.env ?? {}).flatMap(([key,value])=>["--setenv",key,value]),"--",...spec.argv];
     const binding:ShowingBinding={executionId:randomUUID(),invocation:spec.invocation,world:{id:worldId,kind:"linux-bubblewrap"},providerName:"linux-bubblewrap",binarySha256:proof.binarySha256,profileId};
     let proc:ReturnType<typeof Bun.spawn>;

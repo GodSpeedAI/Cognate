@@ -64,6 +64,8 @@ const runtime = await createRuntime({
 
 Published capability ids: `filesystem.resolve`, `filesystem.stat`, `filesystem.readText`, `filesystem.writeText`, `filesystem.list`, `filesystem.version`, `process.exec`. Removing a provider makes its capabilities resolve unavailable — a clean failure, never a silent local fallback.
 
+`process.exec` inputs additionally accept `invocation: { id, attempt }` and `readOnlyWorkspace: boolean`, forwarded to the provider's `exec` (absent fields stay absent). The bubblewrap provider mounts the workspace read-only (`--ro-bind`) for a read-only execution and reports that access, read from the execution's actual mount record, in its containment showing; the default execution is unchanged. A provider-produced `showing` on the result is surfaced through the capability result unchanged.
+
 ### `program.run`
 
 `programExecutorComponent(registry)` publishes `program.run`, a separate capability that applies a hash-pinned unified diff inside a declared workspace and then runs one declared command. It is invoked through the kernel like any capability, so your policy and governance decide whether it runs (it is deliberately not in `EXECUTION_CAPABILITY_IDS`).
