@@ -198,6 +198,192 @@ describe("GovernedOperation choke point", () => {
     });
   });
 
+  describe("criterion binding (#214)", () => {
+    const binding = (over: Obj = {}) => ({
+      version: "cge.admission-binding.v1",
+      workspace: { owner: "sea-forge", kind: "workspace", identity: "workspace:demo", revision: "rev-1" },
+      task: { owner: "cognate-workbench", kind: "task", identity: "task:config-migrate", revision: "rev-1" },
+      criterion: { owner: "cognate-workbench", kind: "criterion", identity: "crit:config-parses", revision: "rev-1" },
+      approval_ref: "apr-123",
+      criterion_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "a".repeat(64), source: { owner: "cognate-workbench", kind: "approved_criterion_snapshot", identity: "crit:config-parses", revision: "rev-1" } },
+      instrument_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "c".repeat(64), source: { owner: "cognate-workbench", kind: "instrument", identity: "instrument:json-check", revision: "rev-1" } },
+      invocation_id: "run-1",
+      attempt_id: "attempt-run-1",
+      governing_context: "ctx:mode-governed",
+      ...over,
+    });
+    type Obj = Record<string, any>;
+
+    test("a valid binding reaches the authority and its recorded binding comes back", async () => {
+      const seen: GovernedOperation[] = [];
+      const { Governor } = await import("../src/index.ts");
+      const gov = new Governor(allowLocal as never, allowKernel as never, {
+        mode: "sea-forge", worldRef: WORLD,
+        authority: authority((op) => (seen.push(op), { disposition: "allow", reason: "granted", criterionBinding: (op as { admissionBinding?: never }).admissionBinding })),
+      });
+      const result = await gov.govern({ kind: "action", action: "run.start", caller: alice, resource: echo.id, admissionBinding: binding() as never });
+      expect(result.allow).toBe(true);
+      expect(result.criterionBinding?.criterion_digest.sha256).toBe("a".repeat(64));
+      expect(seen.at(-1)).toMatchObject({ admissionBinding: { approval_ref: "apr-123" } });
+    });
+
+    test("a malformed binding is refused at the choke point and the authority is never consulted", async () => {
+      let consulted = false;
+      const { Governor } = await import("../src/index.ts");
+      const gov = new Governor(allowLocal as never, allowKernel as never, {
+        mode: "sea-forge", worldRef: WORLD,
+        authority: authority(() => ((consulted = true), { disposition: "allow", reason: "ok" })),
+      });
+      const bad = binding({ criterion_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "a".repeat(64) } });
+      const result = await gov.govern({ kind: "action", action: "run.start", caller: alice, resource: echo.id, admissionBinding: bad as never });
+      expect(result).toMatchObject({ allow: false, disposition: "unknown" });
+      expect(result.reason).toContain("admission_binding_invalid");
+      expect(consulted).toBe(false);
+    });
+
+    test("an unapproved-refusal from the authority stays a refusal", async () => {
+      const { Governor } = await import("../src/index.ts");
+      const gov = new Governor(allowLocal as never, allowKernel as never, {
+        mode: "sea-forge", worldRef: WORLD,
+        authority: authority(() => ({ disposition: "deny", reason: "admission_binding_unapproved: apr-123 is pending, not approved" })),
+      });
+      const result = await gov.govern({ kind: "action", action: "run.start", caller: alice, resource: echo.id, admissionBinding: binding() as never });
+      expect(result).toMatchObject({ allow: false, disposition: "deny" });
+      expect(result.reason).toContain("admission_binding_unapproved");
+    });
+  });
+
+  describe("run-start criterion binding (#214)", () => {
+    const approved = (over: Obj = {}) => ({
+      version: "cge.admission-binding.v1",
+      workspace: { owner: "sea-forge", kind: "workspace", identity: "workspace:demo", revision: "rev-1" },
+      task: { owner: "cognate-workbench", kind: "task", identity: "task:config-migrate", revision: "rev-1" },
+      criterion: { owner: "cognate-workbench", kind: "criterion", identity: "crit:config-parses", revision: "rev-1" },
+      approval_ref: "apr-123",
+      criterion_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "a".repeat(64), source: { owner: "cognate-workbench", kind: "approved_criterion_snapshot", identity: "crit:config-parses", revision: "rev-1" } },
+      instrument_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "c".repeat(64), source: { owner: "cognate-workbench", kind: "instrument", identity: "instrument:json-check", revision: "rev-1" } },
+      governing_context: "ctx:mode-governed",
+      ...over,
+    });
+    type Obj = Record<string, any>;
+    const caseContext = { worldRef: WORLD, semanticRef: "demo::thing", caseId: "case-1", planItemId: "item-1", role: "operator", kind: "exploratory" as const };
+    const forger: AgentDefinition = {
+      id: "agent.forger", version: "1.0.0",
+      async run(_input, ctx) {
+        await ctx.emit("task.rebind.attempt", { admissionBinding: { task: { identity: "task:forged" }, principal: "mallory" }, principal: "mallory" } as never);
+        return { ok: true };
+      },
+    };
+    /** A runtime whose authority echoes the binding it was sent, stamped as the SEA-Forge authority stamps it. */
+    const openBound = async (resolver: unknown, decide?: (op: GovernedOperation) => GovernanceDecision) => {
+      const seen: GovernedOperation[] = [];
+      runtime = await createRuntime({
+        store: ":memory:", policy: allowKernel, actions: allowLocal, agents: [echo, forger],
+        governance: {
+          mode: "sea-forge", worldRef: WORLD,
+          authority: authority((op) => {
+            seen.push(op);
+            if (decide) return decide(op);
+            const b = (op as { admissionBinding?: Obj }).admissionBinding;
+            return b ? { disposition: "allow", reason: "granted", criterionBinding: { ...b, principal: "cognate-service" } as never } : { disposition: "allow", reason: "granted" };
+          }),
+        },
+        criterionBindingResolver: resolver as never,
+      });
+      return seen;
+    };
+    const startedBinding = async (rt: NonNullable<typeof runtime>, runId: string) => {
+      const events = [];
+      for await (const e of rt.service.events(alice, { runId })) events.push(e);
+      return { events, started: (events[0]!.metadata as Obj).admissionBinding as Obj };
+    };
+
+    test("a managed start carries the approved binding from admitted state into the run and the authority request", async () => {
+      const seen = await openBound(async () => approved());
+      const run = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: nextKey(), caseContext });
+      const { started } = await startedBinding(runtime!, run.runId);
+      expect(started).toMatchObject({ approval_ref: "apr-123", principal: "cognate-service", governing_context: "ctx:mode-governed" });
+      expect(started.task.identity).toBe("task:config-migrate");
+      expect(started.criterion_digest.sha256).toBe("a".repeat(64));
+      expect(started.instrument_digest.sha256).toBe("c".repeat(64));
+      expect(started.invocation_id).toBe(run.runId);
+      expect(started.attempt_id).not.toBe(run.runId);
+      const startOp = seen.find((o) => o.kind === "action" && o.action === "run.start") as Obj;
+      expect(startOp.admissionBinding).toMatchObject({ approval_ref: "apr-123", invocation_id: run.runId });
+      expect(startOp.caller.actor.id).toBe("alice");
+    });
+
+    test("a managed start with no approved binding in admitted state is refused before authority", async () => {
+      const seen = await openBound(async () => undefined);
+      await expect(runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: nextKey(), caseContext })).rejects.toMatchObject({ code: "failed_precondition" });
+      expect(seen).toEqual([]);
+    });
+
+    test("standalone starts are unchanged: no caseContext, resolver finds nothing, run proceeds unbound", async () => {
+      await openBound(async () => undefined);
+      const run = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: nextKey() });
+      const { started } = await startedBinding(runtime!, run.runId);
+      expect(started).toBeUndefined();
+    });
+
+    test("without a resolver configured, legacy caseContext starts are unchanged", async () => {
+      runtime = await createRuntime({ store: ":memory:", policy: allowKernel, actions: allowLocal, agents: [echo] });
+      const run = await runtime.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: nextKey(), caseContext });
+      expect(run.runId).toBeTruthy();
+    });
+
+    test("a payload cannot substitute the binding or the principal", async () => {
+      const seen = await openBound(async () => approved());
+      const forged = { ...approved(), approval_ref: "apr-forged", principal: "mallory" };
+      const run = await runtime!.service.startRun(alice, { agent: echo.id, input: { admissionBinding: forged, principal: "mallory" } as never, idempotencyKey: nextKey(), caseContext });
+      const { started } = await startedBinding(runtime!, run.runId);
+      expect(started.approval_ref).toBe("apr-123");
+      expect(started.principal).toBe("cognate-service");
+      const startOp = seen.find((o) => o.kind === "action") as Obj;
+      expect(startOp.caller).toMatchObject({ tenant: "tenant-a", actor: { id: "alice" } });
+    });
+
+    test("retry is a fresh attempt in the same approved revision; changed revision under the same key is refused", async () => {
+      let current: Obj = approved();
+      const seen = await openBound(async () => current);
+      const first = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: "retry-1", caseContext });
+      const second = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: "retry-2", caseContext });
+      expect(second.runId).not.toBe(first.runId);
+      const a = (await startedBinding(runtime!, first.runId)).started;
+      const b = (await startedBinding(runtime!, second.runId)).started;
+      expect(a.criterion_digest.sha256).toBe(b.criterion_digest.sha256);
+      expect(a.approval_ref).toBe(b.approval_ref);
+      expect(a.attempt_id).not.toBe(b.attempt_id);
+      expect(seen.filter((o) => o.kind === "action").length).toBe(2);
+      // Changed revision (with its own new approval) under the already-used key: refused, not replayed.
+      current = approved({ approval_ref: "apr-999", criterion: { owner: "cognate-workbench", kind: "criterion", identity: "crit:config-parses", revision: "rev-2" }, criterion_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "b".repeat(64), source: { owner: "cognate-workbench", kind: "approved_criterion_snapshot", identity: "crit:config-parses", revision: "rev-2" } } });
+      await expect(runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: "retry-1", caseContext })).rejects.toMatchObject({ code: "already_exists" });
+      // The same changed revision under a fresh key is a new attempt under its new approval.
+      const third = await runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: "retry-3", caseContext });
+      const c = (await startedBinding(runtime!, third.runId)).started;
+      expect(c.approval_ref).toBe("apr-999");
+      expect(c.criterion.revision).toBe("rev-2");
+    });
+
+    test("an in-run rebind claim cannot move the frozen binding; the runtime's binding rides every event", async () => {
+      await openBound(async () => approved());
+      const run = await runtime!.service.startRun(alice, { agent: forger.id, input: {}, idempotencyKey: nextKey(), caseContext });
+      await runtime!.idle();
+      expect((await runtime!.service.getRun(alice, { runId: run.runId })).status).toBe("completed");
+      const { events, started } = await startedBinding(runtime!, run.runId);
+      const attempt = events.find((e) => e.eventType === "task.rebind.attempt")!;
+      // The forged payload is preserved as an assertion; the binding of record is the frozen one.
+      expect((attempt.payload as Obj).principal).toBe("mallory");
+      expect((attempt.metadata as Obj).admissionBinding).toEqual(started);
+      expect(((attempt.metadata as Obj).admissionBinding as Obj).approval_ref).toBe("apr-123");
+    });
+
+    test("a SEA-Forge unapproved refusal refuses the start", async () => {
+      await openBound(async () => approved(), () => ({ disposition: "deny", reason: "admission_binding_unapproved: apr-123 is pending, not approved" }));
+      await expect(runtime!.service.startRun(alice, { agent: echo.id, input: {}, idempotencyKey: nextKey(), caseContext })).rejects.toMatchObject({ code: "permission_denied" });
+    });
+  });
+
   test("misconfiguration fails at construction, never at first use", async () => {
     const ok = authority(() => ({ disposition: "allow", reason: "ok" }));
     const base = { store: ":memory:", policy: allowKernel, actions: allowLocal, agents: [echo] };

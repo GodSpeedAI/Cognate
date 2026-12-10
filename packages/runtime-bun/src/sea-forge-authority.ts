@@ -7,6 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { pinLedgerTrust, verifyAuthorityDecision } from "./authority-decision-proof.ts";
+import { admissionBindingsEqual, canonicalAdmissionBinding, validateAdmissionBinding, type AdmissionBinding } from "./criterion-binding.ts";
 import type { ApprovalReference, ApprovalState, AuthorityClaims, AuthorityReference, GovernanceAuthority, GovernanceConstraint, GovernanceDecision, GovernedOperation } from "./governed-operation.ts";
 
 export interface SeaForgeAuthorityOptions {
@@ -144,7 +145,14 @@ function describe(operation: GovernedOperation): { kind: "action" | "capability"
 
 /** The CEP `authority_request` envelope for one operation (profile godspeed.authority_request). */
 export function buildAuthorityRequest(operation: GovernedOperation, worldRef: string, now: Date = new Date(), approval?: ApprovalReference, carry?: CarriedWork): { envelope: Obj; operationId: string } {
-  return buildEnvelope(describe(operation), worldRef, now, approval, carry);
+  const binding = operation.admissionBinding;
+  if (binding) {
+    // The builder puts the wire form on the wire: a binding that SEA-Forge would refuse is a
+    // programmer error here, never a request sent hoping for a deny.
+    const defect = validateAdmissionBinding(binding, { requirePrincipal: true });
+    if (defect) throw new Error(`admission_binding_invalid: ${defect}`);
+  }
+  return buildEnvelope(describe(operation), worldRef, now, approval, carry, binding);
 }
 
 /**
@@ -159,7 +167,7 @@ export interface CarriedWork {
   readonly transitionLedgerEntry: string;
 }
 
-function buildEnvelope(d: ReturnType<typeof describe>, worldRef: string, now: Date, approval?: ApprovalReference, carry?: CarriedWork): { envelope: Obj; operationId: string } {
+function buildEnvelope(d: ReturnType<typeof describe>, worldRef: string, now: Date, approval?: ApprovalReference, carry?: CarriedWork, admissionBinding?: AdmissionBinding): { envelope: Obj; operationId: string } {
   const operationId = `op-${randomUUID()}`;
   const at = now.toISOString().replace(/\.\d{3}Z$/, "Z");
   const provenanceId = `prov-${operationId}`;
@@ -196,7 +204,7 @@ function buildEnvelope(d: ReturnType<typeof describe>, worldRef: string, now: Da
     states: [{ state_id: `st-${operationId}`, state_type: "declared_state", subject_ref: `operation:${operationId}` }],
     extensions: {
       "cep.profile": { profile_id: REQUEST_PROFILE, profile_version: PROFILE_VERSION },
-      [REQUEST_PROFILE]: { operation_id: operationId, correlation_id: d.correlation || operationId, operation_kind: d.kind, operation_name: d.name, resource_id: d.resource, ...(approval ? { approval_id: approval.approvalId } : {}), ...(carry ? { transition_ref: carry.transitionLedgerEntry } : {}), ...(d.claims ? { claims: { ...d.claims } } : {}) },
+      [REQUEST_PROFILE]: { operation_id: operationId, correlation_id: d.correlation || operationId, operation_kind: d.kind, operation_name: d.name, resource_id: d.resource, ...(approval ? { approval_id: approval.approvalId } : {}), ...(carry ? { transition_ref: carry.transitionLedgerEntry } : {}), ...(admissionBinding ? { admission_binding: canonicalAdmissionBinding(admissionBinding) } : {}), ...(d.claims ? { claims: { ...d.claims } } : {}) },
     },
   };
   return { envelope, operationId };
@@ -300,6 +308,20 @@ export function interpretDecision(response: unknown, sent: { envelope: Obj; oper
   if (approval && namedApproval !== undefined && namedApproval !== approval.approvalId) return unknown("decision names a different approval than the one relied on");
   if (approval && decision === "allow" && ext.approval_used === true && namedApproval !== approval.approvalId) return unknown("approved allow does not name the approval relied on");
 
+  // A granting decision for a request that carried an approved criterion binding must echo exactly
+  // that binding (`criterion_binding`, SEA-Forge#210). An allow for a different criterion — or none
+  // at all — is not the decision this request asked for, whatever its signature later proves.
+  const sentExt = isObj(isObj(sent.envelope.extensions) ? sent.envelope.extensions[REQUEST_PROFILE] : undefined) ? (sent.envelope.extensions as Obj)[REQUEST_PROFILE] as Obj : {};
+  const sentBinding = isObj(sentExt.admission_binding) ? sentExt.admission_binding : undefined;
+  const granting = decision === "allow" || CONSTRAINED.has(decision);
+  let criterionBinding: AdmissionBinding | undefined;
+  if (sentBinding && granting) {
+    const echoed = ext.criterion_binding;
+    if (!isObj(echoed)) return unknown("allowing decision does not carry the criterion_binding it was sent");
+    if (!admissionBindingsEqual(echoed, sentBinding)) return unknown("decision criterion_binding does not match the admission binding sent");
+    criterionBinding = echoed as unknown as AdmissionBinding;
+  }
+
   const ledgerEntry = str(ext.ledger_entry);
   const decisionRef = ledgerEntry ?? str(ext.decision_id);
   const decisionEnvelopeId = str(envelope.envelope_id);
@@ -307,7 +329,7 @@ export function interpretDecision(response: unknown, sent: { envelope: Obj; oper
   const authority: AuthorityReference | undefined = decisionEnvelopeId
     ? { operationId: sent.operationId, requestEnvelopeId: String(sent.envelope.envelope_id), decisionEnvelopeId, worldRef, ...(decisionRef ? { decisionRef } : {}) }
     : undefined;
-  const base = { reason: `sea-forge decided ${decision}${str(ext.decision_id) ? ` (${str(ext.decision_id)})` : ""}`, ...(decisionRef ? { decisionRef } : {}), ...(ledgerEntry ? { ledgerEntry } : {}), ...(authority ? { authority } : {}) };
+  const base = { reason: `sea-forge decided ${decision}${str(ext.decision_id) ? ` (${str(ext.decision_id)})` : ""}`, ...(decisionRef ? { decisionRef } : {}), ...(ledgerEntry ? { ledgerEntry } : {}), ...(authority ? { authority } : {}), ...(criterionBinding ? { criterionBinding } : {}) };
   if (decision === "escalate" && namedApproval) {
     const expires = str(ext.approval_expires_at) ? Date.parse(str(ext.approval_expires_at)!) : Number.NaN;
     return { disposition: "escalate", ...base, escalation: { approvalId: namedApproval, ...(Number.isFinite(expires) ? { expiresAt: expires } : {}) } };
@@ -643,7 +665,20 @@ export class SeaForgeAuthority implements GovernanceAuthority {
       if (!isActor(who)) return unknown("delegation refused: onBehalfOf must carry a non-empty actor_id and role");
       if (who.actor_id === this.actor.actor_id) return unknown("delegation refused: on_behalf_of cannot name the service identity");
     }
-    const sent = buildAuthorityRequest(operation, worldRef, new Date(), approval, carry);
+    // The binding's principal is the authenticated SEA-Forge identity for this call (the socket
+    // actor, or a validated delegation) — stamped here, the only place it is known. A principal a
+    // caller/resolver/payload supplied that disagrees is refused before anything is sent, exactly
+    // the reason SEA-Forge itself would deny with.
+    let bound = operation;
+    if (operation.admissionBinding) {
+      const supplied = operation.admissionBinding;
+      const defect = validateAdmissionBinding(supplied);
+      if (defect) return unknown(`admission_binding_invalid: ${defect}`);
+      const effective = delegation?.onBehalfOf.actor_id ?? this.actor.actor_id;
+      if (supplied.principal !== undefined && supplied.principal !== effective) return unknown(`admission_binding_principal_mismatch: binding principal ${supplied.principal} is not the authenticated caller ${effective}`);
+      bound = { ...operation, admissionBinding: { ...supplied, principal: effective } } as GovernedOperation;
+    }
+    const sent = buildAuthorityRequest(bound, worldRef, new Date(), approval, carry);
     let response: unknown;
     try {
       response = await exchange(this.options.socketPath, { verb: "authority_request", envelope: sent.envelope, request_id: sent.operationId, actor: this.actor, ...(delegation ? { on_behalf_of: { actor_id: delegation.onBehalfOf.actor_id, role: delegation.onBehalfOf.role } } : {}) }, this.timeoutMs, this.maxBytes);

@@ -107,6 +107,9 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
   };
 
   const caseContext = field<Json>(meta(started), "caseContext") ?? undefined;
+  // The approved criterion binding frozen on `run.started` (#214): like the case context, it rides
+  // every event this runtime appends, and nothing an agent emits can move it.
+  const admissionBinding = field<Json>(meta(started), "admissionBinding") ?? undefined;
   const lifecycleStream = assignmentControlStream(runId);
   /**
    * An interrupt or a stop committed by another call, possibly in another process, is observed here, at every
@@ -160,6 +163,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
         // the event's own metadata would let an agent claim authority for itself. Refused rather than overwritten, so
         // a path that tries is a defect that fails loudly.
         if (event.metadata.standing !== undefined || lifecycle?.metadata.standing !== undefined) throw new Error("event metadata may not carry `standing`: the runtime establishes it");
+        if (event.metadata.admissionBinding !== undefined || lifecycle?.metadata.admissionBinding !== undefined) throw new Error("event metadata may not carry `admissionBinding`: the runtime establishes it (frozen at run start)");
         // Producer authority (SLP), decided before anything is written. Two separate questions: may this producer
         // emit at all (a refusal throws, so nothing is committed and no replay can promote it), and may what it
         // emits establish authoritative state (a refusal still records the event, as a claim). The runtime's own
@@ -184,8 +188,9 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
           scopeId: started.scopeId,
           payload: event.payload,
           // `standing` is spread last so the runtime's value always wins over anything the caller put in metadata.
-          // A case run's context (frozen on run.started) rides every event so its observation can be built from it.
-          metadata: { ...(caseContext ? { ...event.metadata, caseContext } : event.metadata), standing },
+          // A case run's context (frozen on run.started) rides every event so its observation can be built from it,
+          // as does the run's approved criterion binding (#214).
+          metadata: { ...(caseContext ? { ...event.metadata, caseContext } : event.metadata), ...(admissionBinding ? { admissionBinding } : {}), standing },
           ...(event.semanticRef ? { semanticRef: event.semanticRef } : {}),
           ...(event.componentId ? { componentId: event.componentId } : {}),
           ...(event.fiberId ? { fiberId: event.fiberId } : {}),
@@ -195,7 +200,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
           // streamSequence is the run-wide ordering coordinate (both streams' events so far), never restarting.
           // The paired lifecycle event is written by the same runtime decision, so it carries the same standing;
           // dropping it would leave the assignment terminal with no standing at all.
-          const lifecycleEnvelope: NewEvent | undefined = lifecycle && { ...envelope, eventType: lifecycle.eventType, payload: lifecycle.payload, metadata: { ...(caseContext ? { ...lifecycle.metadata, caseContext } : lifecycle.metadata), standing } };
+          const lifecycleEnvelope: NewEvent | undefined = lifecycle && { ...envelope, eventType: lifecycle.eventType, payload: lifecycle.payload, metadata: { ...(caseContext ? { ...lifecycle.metadata, caseContext } : lifecycle.metadata), ...(admissionBinding ? { admissionBinding } : {}), standing } };
           const lcEvent = lifecycleEnvelope && { ...lifecycleEnvelope, eventId: crypto.randomUUID() };
           const pending = { ...envelope, eventId: crypto.randomUUID(), streamId, recordedAt: envelope.occurredAt, streamSequence: version + lifecycleLength + (lcEvent ? 2 : 1) };
           const outcome = await core.store.commit({

@@ -1,29 +1,27 @@
 # Current status
 
-**Status revision:** 109
+**Status revision:** 110
 
-**Stage:** SLP Cognate runtime admission: startup probe, continuation wiring, run-start context, fold admission
+**Stage:** SEA-Forge#214 Cognate: approved criterion binding carried into the governed run
 
-**Summary:** Completed the Cognate runtime-admission slice on top of slices 1-4. (1) Startup probe: RuntimeOptions.eventAuthority enforce makes createRuntime refuse to start unless the installed ActionPolicy answers both event.emit and event.establish (Governor.probeEventPolicy; a deny is an answer, a throw or no usable decision is not); on success one runtime-owned record (collection runtime-enforcement, id active) carries the policy digest exactly as the policy returned it (explicit policyDigest, else sha256 in a reason, else null), and every projection runner including cognition is built with admission at the fold. Without the option nothing is probed or recorded. (2) Continuation service policy wired to the host Governor with the record type as resource (was allow-all); a run whose first event has no usable startedByKind resumes as agent, never user. (3) Run start context: the invoker establishes an AsyncLocalStorage call context (run invocation naming run+invocation causation, service invocation, or none); run.started metadata.startContext records it; the store listener wrapper leaves that context before calling commit listeners. (4) Fold admission: Projection.record optional; under enforcement claim events go to record only, legacy/undefined reach neither apply nor record and are counted (refusedCount, first/lastRefusedPosition, CatchUpResult.recorded/refused); ungoverned runners keep the exact prior result shape. (5) Append-path conformance test inventories every dynamic eventType site with justification and pins handler/projection construction to runtime.ts. Types change deliberately (Projection.record additive; ActionPolicy return gains optional policyDigest).
+**Summary:** Runtime-API half of #214. New criterion-binding.ts mirrors the frozen cge.admission-binding.v1 shape and SEA-Forge validate_admission_binding (version, qualified refs, sha256/jcs-nfc-v1 digests with authenticated sources, criterion-digest source agreement, relies_on bound). GovernedOperation may carry admissionBinding; the Governor validates it at the choke point in both modes and refuses malformed bindings without consulting the authority. SeaForgeAuthority stamps principal from the authenticated actor/delegation (refusing a mismatched supplied principal before sending), puts the canonical binding in the authority_request extension, and accepts a granting decision only when criterion_binding echoes exactly what was sent; the signed-proof verifier applies the same agreement check over the committed envelope. At run start, RuntimeOptions.criterionBindingResolver (host trusted admitted state; the wp23 assignment-admission substrate is not on main and remains the host resolver's deferred input) is asked with the authenticated caller and validated case context — never payload claims. The runtime stamps invocation (run id) and attempt ids, carries the binding on the run.start authority request, freezes the authority's stamped/echoed binding on run.started, includes the approved parts in the start fingerprint, and the executor stamps that frozen binding on every append while refusing agent-supplied admissionBinding metadata. A managed start (caseContext) with a configured resolver returning nothing is refused (admission_binding_missing); standalone starts and no-resolver legacy starts are unchanged.
 
 **Verified:**
 
 - bun run typecheck: exit 0
-- bun run check: Substrate check passed (81 requirements, 0 blocked)
-- bun test packages/runtime-bun/test/event-authority.test.ts: 27 pass / 0 fail
-- bun test packages/runtime-bun/test/append-path-conformance.test.ts: 5 pass / 0 fail
-- bun test packages/projections/: 34 pass / 0 fail
-- bun test packages/continuations/ packages/artifacts/: 42 pass / 0 fail
-- affected runtime-bun suites (assignment, lifecycle, governance-escalation, remote-offers, observation, rlm, rlm-recovery, rlm-invocation-purity, service, invoker, governed-operation, authority-claims, cognition): pass
-- remote-build job 20261210-000725-d4c7da: typecheck clean; shutdown-recovery + concurrency SQLite tests pass; 3 PostgreSQL tests fail (pg0 absent on worker)
+- bun run check: Substrate check passed (81 requirements, 0 blocked); bun scripts/check-readmes.mjs: OK (46 packages)
+- bun test packages/runtime-bun/test/sea-forge-authority.test.ts test/governed-operation.test.ts test/authority-decision-proof.test.ts: 126 pass / 0 fail (2 CEP-gated skips)
+- bun test service/assignment/event-authority/sea-forge-busy/settlement-receipt/governance-escalation/governance-env/authority-claims: 140 pass / 0 fail; receipt-relay + settlement-receipt locally: 35 pass / 0 fail
+- remote job 20261210-040342-903d2f (full runtime-bun suite): 543 pass / 18 skip / 28 fail / 2 errors — fails confined to receipt-relay (worker environment; same files pass locally) and PostgreSQL cases; remote job 20261210-041004-6996ff (receipt-relay + the three seam suites): 138 pass, 19 receipt-relay environment fails, seam suites green within the pass count
 
 **Limits:**
 
-- PostgreSQL/pg0 suites NOT_RUN: pg0 is not installed locally or on the worker (async-admission, run-ownership, shutdown-recovery, concurrency PostgreSQL cases fail or time out for that reason only; recorded honestly, not claimed).
-- Workbench vertical (sessionTaskBindings both-checks, session.task.bound through append), row-8 guard and G1 read gate are separate later lanes and were not touched.
-- Historical refused-at-fold events (persisted claim/legacy rows) are re-judged on rebuild to record/refused; nothing retrospective is qualified. New refusals at emission are not persisted (slice 2 semantics unchanged).
-- types.ts was edited despite packages/projections/AGENTS.md saying do not edit it: the prior SLP slice record establishes that no frozen-contract rule exists there and contracts change deliberately with proofs (additive record method + proof tests).
+- PostgreSQL suites NOT_RUN (pg0 absent on worker and locally unconfigured); not claimed.
+- Assignment-admission (packages/runtime-api/src/assignment-admission.ts) exists only on origin/feat/wp23-verified-assignment-start, not on main: verified-assignment resolution at start is deferred to the host resolver once wp23 lands; no second guard mechanism was added and the Workbench row-8 guard was not duplicated.
+- The binding is carried on the run.start authority operation; per-capability-operation bindings inside a run are the Workbench/settlement lane, unchanged here.
+- In governance-off mode a resolved binding is recorded from the trusted resolver without SEA-Forge approval verification (the resolver is the approval witness there); in sea-forge mode SEA-Forge binds and denies unapproved/mismatched bindings itself.
+- Managed-start refusal requires a configured resolver: hosts that set none keep legacy caseContext behaviour until the Workbench lane wires the resolver.
 
-**Next:** Coordinator publishes the branch; Workbench lane then requires runtime.eventAuthority enforce plus the runtime-enforcement fact in its authoritative-mode admission check.
+**Next:** Workbench lane (#214) wires its admitted state into criterionBindingResolver and pins the released Cognate version; wp23 assignment admission, once on main, becomes the resolver's verified-assignment input.
 
-**Evidence:** `packages/runtime-bun/src/runtime.ts`, `packages/runtime-bun/src/governed-operation.ts`, `packages/runtime-bun/src/call-context.ts`, `packages/runtime-bun/src/invoker.ts`, `packages/runtime-bun/src/service.ts`, `packages/runtime-bun/src/executor.ts`, `packages/projections/src/runner.ts`, `packages/projections/src/types.ts`, `packages/runtime-bun/test/event-authority.test.ts`, `packages/runtime-bun/test/append-path-conformance.test.ts`, `packages/projections/test/admission.test.ts`
+**Evidence:** `packages/runtime-bun/src/criterion-binding.ts`, `packages/runtime-bun/src/governed-operation.ts`, `packages/runtime-bun/src/sea-forge-authority.ts`, `packages/runtime-bun/src/authority-decision-proof.ts`, `packages/runtime-bun/src/service.ts`, `packages/runtime-bun/src/executor.ts`, `packages/runtime-bun/src/index.ts`, `packages/runtime-bun/src/core.ts`, `packages/runtime-bun/src/runtime.ts`, `packages/runtime-bun/test/sea-forge-authority.test.ts`, `packages/runtime-bun/test/governed-operation.test.ts`, `packages/runtime-bun/test/authority-decision-proof.test.ts`

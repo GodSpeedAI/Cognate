@@ -9,6 +9,10 @@
 import type { Caller } from "@godspeedai/cognate-runtime-api";
 import type { AuthorizationRequest, Policy, PolicyDecision, Principal } from "@godspeedai/cognate-kernel-api";
 import type { ActionPolicy } from "./index.ts";
+import { validateAdmissionBinding, type AdmissionBinding } from "./criterion-binding.ts";
+
+export type { AdmissionBinding, ApprovedCriterionBinding, ClaimedDigest, DigestSource, LinkQualification, RecordRef } from "./criterion-binding.ts";
+export { ADMISSION_BINDING_VERSION, MAX_RELIES_ON, admissionBindingsEqual, canonicalAdmissionBinding, validateAdmissionBinding } from "./criterion-binding.ts";
 
 export type GovernanceMode = "sea-forge" | "off";
 
@@ -18,8 +22,8 @@ export type Disposition = "allow" | "deny" | "escalate" | "unknown" | "constrain
 export type ActionName = Parameters<ActionPolicy["authorize"]>[0]["action"];
 
 export type GovernedOperation =
-  | { readonly kind: "action"; readonly action: ActionName; readonly caller: Caller; readonly resource: string }
-  | { readonly kind: "capability"; readonly request: AuthorizationRequest; readonly claims?: AuthorityClaims };
+  | { readonly kind: "action"; readonly action: ActionName; readonly caller: Caller; readonly resource: string; readonly admissionBinding?: AdmissionBinding }
+  | { readonly kind: "capability"; readonly request: AuthorizationRequest; readonly claims?: AuthorityClaims; readonly admissionBinding?: AdmissionBinding };
 
 /**
  * What the caller asserts about one governed capability call, carried verbatim to the authority (for SEA-Forge,
@@ -109,6 +113,8 @@ export interface GovernanceDecision {
   readonly authority?: AuthorityReference;
   /** True only when the authority's signed ledger proof for this decision was verified against a pinned key. */
   readonly decisionVerified?: boolean;
+  /** The approved criterion binding the allowing decision recorded, when the request carried one. */
+  readonly criterionBinding?: AdmissionBinding;
 }
 
 /** What SEA-Forge implements (Stage 6 supplies the CEP-backed implementation). */
@@ -158,6 +164,8 @@ export interface GovernedResult {
   readonly escalation?: GovernanceEscalation;
   /** The decision that allowed (or refused) this, for downstream trace, evidence and settlement. */
   readonly authority?: AuthorityReference;
+  /** The approved criterion binding recorded with the allowing decision, when the operation carried one. */
+  readonly criterionBinding?: AdmissionBinding;
 }
 
 // Mirror DomainForge WorldName's public grammar, rather than accepting a narrower name.
@@ -323,7 +331,14 @@ export class Governor {
     const mode = this.options.mode;
     const localDecision = await this.localDecision(operation);
     if (!localDecision.allow) return { allow: false, mode, disposition: "deny", reason: localDecision.reason };
-    if (mode === "off") return { allow: true, mode, disposition: "allow", reason: `${localDecision.reason} (governance off: local policy only)` };
+    // An operation on the evidence-eligible path carries its approved criterion binding; a malformed
+    // one never reaches the authority, in either mode. The authority stamps `principal` from its
+    // authenticated identity, so upstream the field may be absent but never wrong-shaped.
+    if (operation.admissionBinding) {
+      const defect = validateAdmissionBinding(operation.admissionBinding);
+      if (defect) return { allow: false, mode, disposition: "unknown", reason: `admission_binding_invalid: ${defect}` };
+    }
+    if (mode === "off") return { allow: true, mode, disposition: "allow", reason: `${localDecision.reason} (governance off: local policy only)`, ...(operation.admissionBinding ? { criterionBinding: operation.admissionBinding } : {}) };
     if (isSystemRead(operation) && this.options.governSystemReads !== true) {
       return { allow: true, mode, disposition: "allow", reason: `${localDecision.reason} (system read of runtime state: local policy only)` };
     }
@@ -345,7 +360,7 @@ export class Governor {
 
   private async interpret(mode: GovernanceMode, decision: GovernanceDecision, operation: GovernedOperation): Promise<GovernedResult> {
     if (!decision || !KNOWN.has(decision.disposition)) return { allow: false, mode, disposition: "unknown", reason: "governance authority returned an unrecognized disposition" };
-    const ref = { ...(decision.decisionRef === undefined ? {} : { decisionRef: decision.decisionRef }), ...(decision.authority ? { authority: decision.authority } : {}) };
+    const ref = { ...(decision.decisionRef === undefined ? {} : { decisionRef: decision.decisionRef }), ...(decision.authority ? { authority: decision.authority } : {}), ...(decision.criterionBinding ? { criterionBinding: decision.criterionBinding } : {}) };
     const refuse = (disposition: Disposition, reason: string): GovernedResult => ({ allow: false, mode, disposition, reason, ...ref });
     if (decision.disposition === "allow") return { allow: true, mode, disposition: "allow", reason: decision.reason, ...ref };
     if (decision.disposition === "escalate" && decision.escalation) {
