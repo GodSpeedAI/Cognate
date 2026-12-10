@@ -129,11 +129,27 @@ export async function observeContainment(pid: number | undefined, reader: Kernel
   const interfaces = netDev.value === undefined ? [] : networkInterfaces(netDev.value);
   const lastNspid = nspid?.split(/\s+/).filter(Boolean).at(-1);
 
+  // The workspace access is read from the actual mount, never from the requested profile: a
+  // read-only bind is shown as read-only, a read-write bind keeps the original scope, and a mount
+  // that is neither (or ambiguously both) does not hold.
+  const workspaceAccess =
+    workspace !== undefined && workspace.options.includes("ro") && !workspace.options.includes("rw")
+      ? "ro"
+      : workspace !== undefined && workspace.options.includes("rw") && !workspace.options.includes("ro")
+        ? "rw"
+        : undefined;
+  // A read-only bind's submount remount can skip a nested mount on EACCES, leaving it rw under
+  // /workspace/: the ro claim then does not hold, however the top mount reads. The guard scopes to
+  // the ro claim it protects — a read-write launch's fact never asserted anything about nested
+  // mounts, and its behaviour stays exactly as before.
+  const nestedWritable = mounts.some((entry) => entry.mountPoint.startsWith("/workspace/") && entry.options.includes("rw"));
+  const readOnlyHolds = workspaceAccess === "ro" && !nestedWritable;
+  const filesystemScope = readOnlyHolds
+    ? "the workspace bind is read-only; no writes reach the host through the workspace; runtime roots are read-only; scratch is a private tmpfs"
+    : "writes reach the host only through the workspace bind; runtime roots are read-only; scratch is a private tmpfs";
+
   const isolation = classify([mntNs, userNs, status], (await differs("mnt")) && (await differs("user")) && /^0+$/.test(capEff ?? ""));
-  const filesystem = classify(
-    [mountinfo],
-    root?.fstype === "tmpfs" && workspace !== undefined && workspace.options.includes("rw") && !hostHome,
-  );
+  const filesystem = classify([mountinfo], root?.fstype === "tmpfs" && workspaceAccess !== undefined && !hostHome && !(workspaceAccess === "ro" && nestedWritable));
   const network = classify([netNs, netDev], (await differs("net")) && interfaces.length === 1 && interfaces[0] === "lo");
   const lifecycle = classify([pidNs, status], (await differs("pid")) && lastNspid === "1");
 
@@ -150,7 +166,7 @@ export async function observeContainment(pid: number | undefined, reader: Kernel
     {
       property: "filesystem",
       result: filesystem,
-      scope: "writes reach the host only through the workspace bind; runtime roots are read-only; scratch is a private tmpfs",
+      scope: filesystemScope,
       observed: [mountinfo],
       unverified: [
         "no aggregate disk or inode quota",

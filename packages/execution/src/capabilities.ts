@@ -7,7 +7,7 @@
 import type { CapabilityContract, Component, SemanticRef } from "@godspeedai/cognate-kernel-api";
 import type { ExecutionWorldRegistry } from "./registry.ts";
 import { WorldUnavailableError } from "./types.ts";
-import type { DirEntry, ExecResult, FileStat } from "./types.ts";
+import type { DirEntry, ExecResult, ExecutionInvocation, FileStat } from "./types.ts";
 
 export const FILESYSTEM_CAPABILITIES = [
   "filesystem.resolve",
@@ -57,6 +57,10 @@ export interface ExecInput {
   readonly cwd: string;
   readonly env?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
+  /** The caller-known invocation/attempt this execution realises. Forwarded to the provider so its showing binds to it. */
+  readonly invocation?: ExecutionInvocation;
+  /** Run this execution with the workspace mounted read-only where the provider supports it. Forwarded verbatim. */
+  readonly readOnlyWorkspace?: boolean;
 }
 
 export interface ResolveResult {
@@ -131,8 +135,31 @@ export function executionWorldsComponent(registry: ExecutionWorldRegistry, optio
 
       fiber.provide(contract(PROCESS_CAPABILITY), async (raw, ctx): Promise<ExecResult> => {
         const input = raw as ExecInput;
+        // A showing copies invocation.id/attempt into typed fields; a malformed invocation would
+        // mint a showing whose fields do not match their declared types. Reject it here, before
+        // anything executes. Absent stays absent; a valid invocation is forwarded unchanged.
+        if (input.invocation !== undefined) {
+          const invocation = input.invocation as { readonly id?: unknown; readonly attempt?: unknown } | null;
+          if (
+            typeof invocation !== "object" ||
+            invocation === null ||
+            typeof invocation.id !== "string" ||
+            invocation.id.length === 0 ||
+            typeof invocation.attempt !== "number" ||
+            !Number.isFinite(invocation.attempt)
+          ) {
+            throw new Error("Invalid invocation: id must be a non-empty string and attempt must be a finite number");
+          }
+        }
         return registry.get(input.worldId).process.exec(
-          { argv: input.argv, cwd: input.cwd, ...(input.env ? { env: input.env } : {}), ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }) },
+          {
+            argv: input.argv,
+            cwd: input.cwd,
+            ...(input.env ? { env: input.env } : {}),
+            ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+            ...(input.invocation === undefined ? {} : { invocation: input.invocation }),
+            ...(input.readOnlyWorkspace === undefined ? {} : { readOnlyWorkspace: input.readOnlyWorkspace }),
+          },
           { signal: ctx.signal },
         );
       });

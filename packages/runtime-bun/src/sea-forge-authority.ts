@@ -7,7 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { pinLedgerTrust, verifyAuthorityDecision } from "./authority-decision-proof.ts";
-import { admissionBindingsEqual, canonicalAdmissionBinding, validateAdmissionBinding, type AdmissionBinding } from "./criterion-binding.ts";
+import { admissionBindingsEqual, canonicalAdmissionBinding, validateAdmissionBinding, type AdmissionBinding, type ClaimedDigest, type RecordRef } from "./criterion-binding.ts";
 import type { ApprovalReference, ApprovalState, AuthorityClaims, AuthorityReference, GovernanceAuthority, GovernanceConstraint, GovernanceDecision, GovernedOperation } from "./governed-operation.ts";
 
 export interface SeaForgeAuthorityOptions {
@@ -449,9 +449,108 @@ export type EvidenceReceipt =
  * governed attempt, never an authentic receipt: `peerVerified` is always `false`. Only `ReceiptResult` from
  * `settleReceipt` (`peerVerified: true`) is an authentic SEA-Forge receipt.
  */
+/** How the qualified check completed for the attempt, in SEA-Forge's `CheckResult` wire terms. */
+export type CriterionCheckResult = "completed" | "failed" | "inconclusive";
+
+/**
+ * The evidence chain presented with a settle call (SEA-Forge#215 prerequisites), mirroring SEA-Forge's
+ * frozen `CriterionEvidenceChain` serde field names exactly. SEA-Forge judges it against the criterion
+ * admitted at allow; Cognate sends it verbatim and does not pre-judge digests, standings or links —
+ * SEA-Forge's own refusal is surfaced instead. Any field SEA-Forge's serde defaults may be omitted.
+ */
+export interface CriterionEvidenceChain {
+  readonly contract: RecordRef;
+  readonly criterion_digest: ClaimedDigest;
+  readonly instrument_digest: ClaimedDigest;
+  readonly attempt_id: string;
+  readonly invocation_id: string;
+  readonly observation: RecordRef;
+  readonly evidence_stale?: boolean;
+  readonly disqualified?: boolean;
+  readonly measured_material: { readonly identity: string; readonly revision: string; readonly digest: ClaimedDigest };
+  readonly producer: { readonly principal: string; readonly qualified?: boolean };
+  readonly containment_showing?: RecordRef | null;
+  readonly verifier?: RecordRef | null;
+  readonly operation_receipts: readonly string[];
+  readonly check: CriterionCheckResult;
+  readonly agrees?: boolean | null;
+}
+
+/** The outcome of a SEA-Forge criterion decision, in its wire terms. */
+export type CriterionDecisionOutcome = "accepted" | "contradicted" | "inconclusive" | "failed" | "refused";
+
+/** SEA-Forge's criterion decision as returned alongside a settlement receipt (wire field names verbatim). */
+export interface CriterionDecisionReport {
+  readonly decision_id: string;
+  readonly outcome: CriterionDecisionOutcome;
+  readonly reasons: readonly string[];
+  readonly attempt_id: string;
+  readonly operation_receipts: readonly string[];
+  readonly observation: RecordRef;
+}
+
+/** SEA-Forge's refusal to record a criterion decision, returned alongside the unchanged receipt. */
+export interface CriterionDecisionRefusalReport {
+  readonly error: string;
+  readonly error_class: string;
+  readonly no_side_effect?: boolean;
+}
+
+/**
+ * The criterion outcome of a settle call, when SEA-Forge reported one. Absent on the receipt means
+ * no decision was reported (none was requested, or the field was malformed) — never a fabricated one.
+ */
+export type CriterionDecisionResult =
+  | { readonly kind: "decision"; readonly decision: CriterionDecisionReport }
+  | { readonly kind: "refused"; readonly refusal: CriterionDecisionRefusalReport };
+
 export type SettlementReceipt =
-  | { readonly ok: true; readonly peerVerified: false; readonly status: "settled" | "unsettled" | "rejected"; readonly final: boolean; readonly replayed: boolean; readonly envelope: Obj; readonly ledgerEntry: string }
+  | { readonly ok: true; readonly peerVerified: false; readonly status: "settled" | "unsettled" | "rejected"; readonly final: boolean; readonly replayed: boolean; readonly envelope: Obj; readonly ledgerEntry: string; readonly criterionDecision?: CriterionDecisionResult }
   | { readonly ok: false; readonly errorClass: string; readonly error: string };
+
+const CRITERION_OUTCOMES: ReadonlySet<string> = new Set(["accepted", "contradicted", "inconclusive", "failed", "refused"]);
+const LINK_QUALIFICATIONS: ReadonlySet<string> = new Set(["qualified", "unqualified", "stale"]);
+const nonEmptyStrings = (value: unknown): readonly string[] | undefined =>
+  Array.isArray(value) && value.length > 0 && value.every((entry) => typeof entry === "string" && entry.length > 0) ? (value as string[]) : undefined;
+const wireRef = (value: unknown): RecordRef | undefined => {
+  if (!isObj(value)) return undefined;
+  const owner = str(value.owner);
+  const kind = str(value.kind);
+  const identity = str(value.identity);
+  const revision = str(value.revision);
+  if (!owner || !kind || !identity || !revision) return undefined;
+  if (value.qualification !== undefined && (typeof value.qualification !== "string" || !LINK_QUALIFICATIONS.has(value.qualification))) return undefined;
+  return { owner, kind, identity, revision, ...(value.qualification !== undefined ? { qualification: value.qualification as RecordRef["qualification"] } : {}) };
+};
+
+/**
+ * Read SEA-Forge's optional criterion fields off a settlement response. A decision and a refusal in
+ * the same response, or any malformed field, reads as no decision reported — the receipt stands on
+ * its own and no decision is ever fabricated from a defective field.
+ */
+const parseCriterionDecision = (response: Obj): CriterionDecisionResult | undefined => {
+  const hasDecision = "criterion_decision" in response;
+  const hasRefusal = "criterion_decision_refused" in response;
+  if (hasDecision === hasRefusal) return undefined;
+  if (hasDecision) {
+    const raw = response.criterion_decision;
+    if (!isObj(raw)) return undefined;
+    const decisionId = str(raw.decision_id);
+    const outcome = str(raw.outcome);
+    const reasons = nonEmptyStrings(raw.reasons);
+    const attemptId = str(raw.attempt_id);
+    const operationReceipts = nonEmptyStrings(raw.operation_receipts);
+    const observation = wireRef(raw.observation);
+    if (!decisionId || !outcome || !CRITERION_OUTCOMES.has(outcome) || !reasons || !attemptId || !operationReceipts || !observation) return undefined;
+    return { kind: "decision", decision: { decision_id: decisionId, outcome: outcome as CriterionDecisionOutcome, reasons, attempt_id: attemptId, operation_receipts: operationReceipts, observation } };
+  }
+  const raw = response.criterion_decision_refused;
+  if (!isObj(raw)) return undefined;
+  const error = str(raw.error);
+  const errorClass = str(raw.error_class);
+  if (!error || !errorClass || (raw.no_side_effect !== undefined && typeof raw.no_side_effect !== "boolean")) return undefined;
+  return { kind: "refused", refusal: { error, error_class: errorClass, ...(raw.no_side_effect !== undefined ? { no_side_effect: raw.no_side_effect } : {}) } };
+};
 
 /** Accept a settlement response only if it is demonstrably the settlement of this operation in this world. */
 export function interpretSettlement(response: unknown, operationId: string, worldRef: string): SettlementReceipt {
@@ -475,7 +574,8 @@ export function interpretSettlement(response: unknown, operationId: string, worl
   if (typeof response.final !== "boolean" || typeof ext.final !== "boolean" || ext.final !== response.final) return refuse("settlement finality disagrees with its packet");
   if (status !== "unsettled" && !response.final) return refuse("settled or rejected settlement must be final");
   if (typeof response.ledger_entry !== "string" || response.ledger_entry.trim().length === 0) return refuse("settlement has no ledger entry");
-  return { ok: true, peerVerified: false, status, final: response.final, replayed: response.replayed === true, envelope, ledgerEntry: response.ledger_entry };
+  const criterionDecision = parseCriterionDecision(response);
+  return { ok: true, peerVerified: false, status, final: response.final, replayed: response.replayed === true, envelope, ledgerEntry: response.ledger_entry, ...(criterionDecision ? { criterionDecision } : {}) };
 }
 
 /**
@@ -764,13 +864,31 @@ export class SeaForgeAuthority implements GovernanceAuthority {
   /**
    * Ask SEA-Forge to settle an operation from the evidence it holds. The answer is accepted only if it is a
    * settlement_packet for this operation and world; anything else is refused. `unsettled` is a normal answer.
+   * When `criterionEvidence` is given its serialized snapshot is sent as `criterion_evidence`; SEA-Forge's separate
+   * criterion decision (or its refusal) then rides the receipt as the additive `criterionDecision` field,
+   * absent when SEA-Forge reported none.
    */
-  async settle(operationId: string, worldRef: string): Promise<SettlementReceipt> {
+  async settle(operationId: string, worldRef: string, criterionEvidence?: CriterionEvidenceChain): Promise<SettlementReceipt> {
+    // Fail closed before sending, on the SERIALIZED form: SEA-Forge judges the chain itself, but a
+    // value whose serialization is absent, empty, an array or a primitive (`{toJSON(){return undefined}}`,
+    // `{foo: undefined}` → `{}`) is a caller defect, never a request hoping for a refusal. The parsed
+    // snapshot — not the caller's live object — is what is sent.
+    let criterionSnapshot: CriterionEvidenceChain | undefined;
+    if (criterionEvidence !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(JSON.stringify(criterionEvidence));
+      } catch {
+        return { ok: false, errorClass: "invalid_input", error: "criterion_evidence must serialize to a non-empty JSON object" };
+      }
+      if (!isObj(parsed) || Object.keys(parsed).length === 0) return { ok: false, errorClass: "invalid_input", error: "criterion_evidence must serialize to a non-empty JSON object" };
+      criterionSnapshot = parsed as unknown as CriterionEvidenceChain;
+    }
     // One request id per (operation, call): settlement replays are SEA-Forge's to recognise, not ours to cache.
     const requestId = `settle:${operationId}:${randomUUID()}`;
     let response: unknown;
     try {
-      response = await exchange(this.options.socketPath, { verb: "authority_settle", operation_id: operationId, request_id: requestId, actor: this.actor }, this.timeoutMs, this.maxBytes);
+      response = await exchange(this.options.socketPath, { verb: "authority_settle", operation_id: operationId, request_id: requestId, actor: this.actor, ...(criterionSnapshot !== undefined ? { criterion_evidence: criterionSnapshot } : {}) }, this.timeoutMs, this.maxBytes);
     } catch (error) {
       return { ok: false, errorClass: "unreachable", error: error instanceof Error ? error.message : String(error) };
     }

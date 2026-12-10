@@ -62,6 +62,88 @@ describe("execution-bound containment showing", () => {
     expect(facts.every((fact) => fact.scope.length > 0)).toBe(true);
   });
 
+  test("a read-only workspace mount is shown as read-only, never silently rw and never refuted for being ro", async () => {
+    const files = containedFiles();
+    files[`/proc/${CHILD}/mountinfo`] = `${rootMount}\n${usrMount}\n700 465 0:91 /opencode/ws /workspace ro,nosuid,nodev,relatime - tmpfs tmpfs rw\n`;
+    const facts = await observeContainment(CHILD, readerFrom(files));
+    const filesystem = factOf(facts, "filesystem");
+    expect(filesystem?.result).toBe("shown");
+    expect(filesystem?.scope).toContain("read-only");
+    expect(filesystem?.scope).not.toContain("only writable");
+    for (const fact of facts) expect(fact.result).toBe("shown");
+    const showing = assembleShowing(binding("exec-ro"), "completed", "pid_namespace", facts);
+    expect(showing.evidenceEligible).toBe(true);
+  });
+
+  test("a read-write workspace mount keeps the exact pre-existing filesystem scope", async () => {
+    const facts = await observeContainment(CHILD, readerFrom(containedFiles()));
+    expect(factOf(facts, "filesystem")?.result).toBe("shown");
+    expect(factOf(facts, "filesystem")?.scope).toBe(
+      "writes reach the host only through the workspace bind; runtime roots are read-only; scratch is a private tmpfs",
+    );
+  });
+
+  test("a workspace mount that is neither rw nor ro, is missing, or exposes the host home is refuted", async () => {
+    for (const mountinfo of [
+      // Neither rw nor ro in the mount options.
+      `${rootMount}\n700 465 0:91 /opencode/ws /workspace nosuid,nodev - tmpfs tmpfs rw\n`,
+      // Both rw and ro: ambiguous access is not a readable fact.
+      `${rootMount}\n700 465 0:91 /opencode/ws /workspace rw,ro,nosuid,nodev - tmpfs tmpfs rw\n`,
+      // No /workspace mount at all.
+      `${rootMount}\n${usrMount}\n`,
+      // Read-only workspace, but the host home is also exposed.
+      `${rootMount}\n700 465 0:91 /opencode/ws /workspace ro,nosuid,nodev - tmpfs tmpfs rw\n701 465 8:48 /home/me /home/me rw,nosuid,nodev - ext4 /dev/sdd rw\n`,
+    ]) {
+      const files = containedFiles();
+      files[`/proc/${CHILD}/mountinfo`] = mountinfo;
+      const facts = await observeContainment(CHILD, readerFrom(files));
+      expect(factOf(facts, "filesystem")?.result).toBe("refuted");
+      const showing = assembleShowing(binding("exec-other"), "completed", "pid_namespace", facts);
+      expect(showing.evidenceEligible).toBe(false);
+    }
+  });
+
+  test("a read-only workspace with a writable nested mount is refuted and never evidence-eligible (ro scope must not be reported)", async () => {
+    const files = containedFiles();
+    // bubblewrap's submount remount can skip a nested mount on EACCES, leaving it rw under /workspace/.
+    files[`/proc/${CHILD}/mountinfo`] =
+      `${rootMount}\n700 465 0:91 /opencode/ws /workspace ro,nosuid,nodev,relatime - tmpfs tmpfs rw\n` +
+      `701 700 0:92 /ws/sub /workspace/sub rw,nosuid,nodev - ext4 /dev/sdd rw\n`;
+    const facts = await observeContainment(CHILD, readerFrom(files));
+    const filesystem = factOf(facts, "filesystem");
+    expect(filesystem?.result).toBe("refuted");
+    expect(filesystem?.scope).not.toContain("the workspace bind is read-only");
+    const showing = assembleShowing(binding("exec-nested-rw"), "completed", "pid_namespace", facts);
+    expect(showing.evidenceEligible).toBe(false);
+  });
+
+  test("a read-only workspace whose nested mounts are all read-only is shown as read-only", async () => {
+    const files = containedFiles();
+    files[`/proc/${CHILD}/mountinfo`] =
+      `${rootMount}\n700 465 0:91 /opencode/ws /workspace ro,nosuid,nodev,relatime - tmpfs tmpfs rw\n` +
+      `701 700 0:92 /ws/sub /workspace/sub ro,nosuid,nodev - ext4 /dev/sdd rw\n`;
+    const facts = await observeContainment(CHILD, readerFrom(files));
+    expect(factOf(facts, "filesystem")?.result).toBe("shown");
+    expect(factOf(facts, "filesystem")?.scope).toContain("read-only");
+    expect(assembleShowing(binding("exec-nested-ro"), "completed", "pid_namespace", facts).evidenceEligible).toBe(true);
+  });
+
+  test("a read-write workspace launch ignores nested mounts exactly as before (byte-identical default behaviour)", async () => {
+    // Judgment call: the pre-existing fact semantics claim only that writes reach the host through
+    // the workspace bind; nested mounts were never part of the rw predicate. Refuting rw launches
+    // over nested mounts would change default 0.18.0 behaviour, so the nested-rw guard scopes to
+    // the read-only claim it protects.
+    const files = containedFiles();
+    files[`/proc/${CHILD}/mountinfo`] =
+      `${rootMount}\n700 465 0:91 /opencode/ws /workspace rw,nosuid,nodev - tmpfs tmpfs rw\n` +
+      `701 700 0:92 /ws/sub /workspace/sub rw,nosuid,nodev - ext4 /dev/sdd rw\n`;
+    const facts = await observeContainment(CHILD, readerFrom(files));
+    expect(factOf(facts, "filesystem")?.result).toBe("shown");
+    expect(factOf(facts, "filesystem")?.scope).toBe(
+      "writes reach the host only through the workspace bind; runtime roots are read-only; scratch is a private tmpfs",
+    );
+  });
+
   test("a fact that cannot be read is an explicit unsupported state, never shown", async () => {
     const files = containedFiles();
     delete files[`/proc/${CHILD}/mountinfo`];

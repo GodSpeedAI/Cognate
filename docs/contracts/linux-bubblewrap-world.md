@@ -32,14 +32,22 @@ provider-assigned execution id, the caller's invocation and attempt when supplie
 provider, and a stable launch-profile id. A second launch on the same profile is bound to a different
 execution with the same profile id.
 
+A measured execution may request `readOnlyWorkspace: true` (directly or through the `process.exec`
+capability): the workspace is then bound read-only at `/workspace` for that execution only, with cwd,
+env and timeout unchanged, and writes inside fail. The filesystem fact derives the access from the
+execution's actual mountinfo — `ro` is shown as read-only (and can be evidence-eligible), `rw` keeps
+the original scope, and anything else is refuted. Absent the flag, launches are exactly as before.
+
 The showing's containment facts are read from the kernel for the exact execution, never from the
 launch configuration, the provider's name or a process-tree report. The provider is the parent of
 the bubblewrap monitor it spawns; it reads bubblewrap's init process (PID 1 in the new namespace)
 once that init has forked the workload, and it cites only `/proc/<pid>/…` reads:
 
 - **isolation** — the execution's own mount and user namespaces and empty effective capabilities.
-- **filesystem** — the root is a private tmpfs; the workspace is the only writable host bind; the
-  runtime roots are read-only.
+- **filesystem** — the root is a private tmpfs; the workspace is the only writable host bind (or,
+  for a `readOnlyWorkspace` execution, a read-only bind reported as read-only in the fact's scope);
+  the runtime roots are read-only. The access is read from the execution's actual mount record,
+  never from the requested profile.
 - **network** — an unshared network namespace holding only a private loopback interface.
 - **lifecycle** — the execution is PID 1 in a private pid namespace and ends with the provider parent.
 

@@ -80,6 +80,113 @@ describe("SeaForgeAuthority", () => {
     return { path, seen };
   };
 
+  /** A faithful settlement answer for request, with SEA-Forge's optional criterion fields appended. */
+  const settleReply = (request: Obj, extra: Obj = {}): string => JSON.stringify({
+    ok: true,
+    status: "settled",
+    final: true,
+    replayed: false,
+    ledger_entry: "01ENTRY",
+    envelope: {
+      envelope_kind: "settlement_packet",
+      envelope_id: `env-settlement-${request.operation_id}`,
+      cep_version: "1.0.0",
+      envelope_version: "1.0",
+      created_at: "2026-01-01T00:00:00Z",
+      created_by: "sea-forge-authority",
+      scope: { world_ref: WORLD },
+      extensions: {
+        "cep.profile": { profile_id: "godspeed.settlement_packet", profile_version: "1.0.0" },
+        "godspeed.settlement_packet": { operation_id: request.operation_id, overall_status: "settled", final: true },
+      },
+    },
+    ...extra,
+  });
+
+  /** The frozen chain shape SEA-Forge's CriterionEvidenceChain serde expects (wire names verbatim). */
+  const criterionChain = (): Obj => ({
+    contract: { owner: "cognate-workbench", kind: "contract", identity: "contract:config-migrate", revision: "rev-2" },
+    criterion_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "a".repeat(64), source: { owner: "cognate-workbench", kind: "approved_criterion_snapshot", identity: "crit:config-parses", revision: "rev-1" } },
+    instrument_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "b".repeat(64), source: { owner: "cognate-workbench", kind: "instrument", identity: "instrument:json-check", revision: "rev-1" } },
+    attempt_id: "attempt-1",
+    invocation_id: "op-1",
+    observation: { owner: "realitytrace", kind: "observation", identity: "obs:1", revision: "rev-1" },
+    measured_material: { identity: "material:config.json", revision: "rev-1", digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "c".repeat(64), source: { owner: "cognate-workbench", kind: "measured_material", identity: "material:config.json", revision: "rev-1" } } },
+    producer: { principal: "realitytrace-verifier", qualified: true },
+    containment_showing: { owner: "cognate-runtime", kind: "containment_showing", identity: "showing:1", revision: "rev-1" },
+    verifier: { owner: "cognate-runtime", kind: "verifier", identity: "verifier:json-check", revision: "rev-1" },
+    operation_receipts: ["receipt:op-1"],
+    check: "completed",
+    agrees: true,
+  });
+
+  const criterionDecision = {
+    decision_id: "criterion-decision:crit:config-parses:attempt-1",
+    outcome: "accepted",
+    reasons: ["criterion satisfied on qualified evidence"],
+    attempt_id: "attempt-1",
+    operation_receipts: ["receipt:op-1"],
+    observation: { owner: "realitytrace", kind: "observation", identity: "obs:1", revision: "rev-1" },
+  };
+
+  test("settle sends criterion evidence verbatim and surfaces the criterion decision", async () => {
+    const { path, seen } = fake((request) => settleReply(request, { criterion_decision: criterionDecision }));
+    const chain = criterionChain();
+    const receipt = await new SeaForgeAuthority({ socketPath: path }).settle("op-1", WORLD, chain as never);
+    expect(receipt).toMatchObject({ ok: true, peerVerified: false, status: "settled", criterionDecision: { kind: "decision", decision: criterionDecision } });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.verb).toBe("authority_settle");
+    expect(seen[0]!.criterion_evidence).toEqual(chain);
+  });
+
+  test("settle surfaces a criterion decision refusal without changing the receipt", async () => {
+    const refusal = { error: "the operation carries no admitted criterion", error_class: "criterion_settlement_refused", no_side_effect: true };
+    const { path, seen } = fake((request) => settleReply(request, { criterion_decision_refused: refusal }));
+    const receipt = await new SeaForgeAuthority({ socketPath: path }).settle("op-1", WORLD, criterionChain() as never);
+    expect(receipt).toMatchObject({ ok: true, criterionDecision: { kind: "refused", refusal } });
+    expect(seen[0]!.criterion_evidence).toEqual(criterionChain());
+  });
+
+  test("a settle without criterion evidence sends no criterion_evidence key and returns the legacy shape", async () => {
+    const { path, seen } = fake((request) => settleReply(request));
+    const receipt = await new SeaForgeAuthority({ socketPath: path }).settle("op-1", WORLD);
+    expect(receipt.ok).toBe(true);
+    expect("criterionDecision" in receipt).toBe(false);
+    expect(seen[0]!.verb).toBe("authority_settle");
+    expect("criterion_evidence" in seen[0]!).toBe(false);
+  });
+
+  test("malformed criterion evidence fails closed before anything is sent", async () => {
+    const { path, seen } = fake((request) => settleReply(request, { criterion_decision: criterionDecision }));
+    const authority = new SeaForgeAuthority({ socketPath: path });
+    for (const bad of [{}, [], null, "chain", 42]) {
+      expect(await authority.settle("op-1", WORLD, bad as never)).toMatchObject({ ok: false, errorClass: "invalid_input" });
+    }
+    expect(seen).toHaveLength(0);
+  });
+
+  test("criterion evidence that serializes away or to an empty object fails closed before sending", async () => {
+    const { path, seen } = fake((request) => settleReply(request, { criterion_decision: criterionDecision }));
+    const authority = new SeaForgeAuthority({ socketPath: path });
+    for (const bad of [{ toJSON: () => undefined }, { foo: undefined }]) {
+      expect(await authority.settle("op-1", WORLD, bad as never)).toMatchObject({ ok: false, errorClass: "invalid_input" });
+    }
+    expect(seen).toHaveLength(0);
+  });
+
+  test("settle sends the serialized snapshot, not the caller's live object", async () => {
+    const { path, seen } = fake((request) => settleReply(request, { criterion_decision: criterionDecision }));
+    const authority = new SeaForgeAuthority({ socketPath: path });
+    const chain = criterionChain();
+    const pending = authority.settle("op-1", WORLD, chain as never);
+    // Mutate the caller's object after the call starts but before the socket writes.
+    chain.check = "failed";
+    (chain.operation_receipts as string[]).push("receipt:evil");
+    const receipt = await pending;
+    expect(receipt).toMatchObject({ ok: true, criterionDecision: { kind: "decision", decision: criterionDecision } });
+    expect(seen[0]!.criterion_evidence).toEqual(criterionChain());
+  });
+
   test("the request is a complete authority_request for this operation", () => {
     const { envelope, operationId } = buildAuthorityRequest(action, WORLD, new Date("2026-10-04T12:00:00.123Z"));
     expect(envelope.envelope_kind).toBe("authority_request");

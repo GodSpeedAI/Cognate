@@ -315,6 +315,30 @@ describe("bubblewrap OS containment (explicit privileged integration gate)", () 
     }finally{await rm(root,{recursive:true,force:true});}
   });
 
+  test.skipIf(!runOsTests)("a read-only workspace execution cannot write, reads normally, and its showing is evidence-eligible as read-only",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"cognate-bwrap-ro-"));
+    try{
+      await writeFile(join(root,"material.txt"),"measured");
+      const provider=await bubblewrapExecutionWorld(osWorldOptions(root));
+      const read=await provider.process.exec({argv:["/usr/bin/bash","-c","cat /workspace/material.txt; sleep 0.2"],cwd:root,readOnlyWorkspace:true,invocation:{id:"verify-ro",attempt:1}});
+      expect(read.exitCode,read.stderr).toBe(0);
+      expect(read.stdout).toBe("measured");
+      expect(read.showing).toBeDefined();
+      expect(read.showing!.evidenceEligible).toBe(true);
+      expect(read.showing!.execution).toMatchObject({invocation:"verify-ro",attempt:1});
+      const filesystem=read.showing!.facts.find(fact=>fact.property==="filesystem");
+      expect(filesystem?.result).toBe("shown");
+      expect(filesystem?.scope).toContain("read-only");
+      const write=await provider.process.exec({argv:["/usr/bin/bash","-c","touch /workspace/wrote.txt"],cwd:root,readOnlyWorkspace:true});
+      expect(write.exitCode).not.toBe(0);
+      expect(await Bun.file(join(root,"wrote.txt")).exists()).toBe(false);
+      const writable=await provider.process.exec({argv:["/usr/bin/bash","-c","touch /workspace/wrote.txt"],cwd:root});
+      expect(writable.exitCode,writable.stderr).toBe(0);
+      expect(await Bun.file(join(root,"wrote.txt")).exists()).toBe(true);
+      await provider.dispose();
+    }finally{await rm(root,{recursive:true,force:true});}
+  });
+
   test.skipIf(!runOsTests)("an interrupted execution still carries its showing, never silently lost",async()=>{
     const root=await mkdtemp(join(tmpdir(),"cognate-bwrap-abort-"));
     const seen:ContainmentShowing[]=[];

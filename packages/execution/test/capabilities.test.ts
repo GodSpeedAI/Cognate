@@ -3,6 +3,7 @@ import { createCordisKernel } from "@godspeedai/cognate-kernel-cordis";
 import { allowCapabilities, isUnavailable } from "@godspeedai/cognate-kernel-api";
 import type { Component, InvocationContext } from "@godspeedai/cognate-kernel-api";
 import { EXECUTION_CAPABILITY_IDS, createExecutionWorldRegistry, executionWorldsComponent, memoryExecutionWorld } from "../src/index.ts";
+import type { ContainmentShowing, ExecResult, ExecSpec, ExecutionWorldProvider } from "../src/index.ts";
 
 const ctx: InvocationContext = { actor: { id: "test", kind: "user" }, correlationId: "execution-test", tenant: "test" };
 
@@ -26,6 +27,110 @@ describe("executionWorldsComponent", () => {
     expect(read.ok).toBe(true);
     expect(read.ok && (read.value as { content: string }).content).toBe("hello");
     expect(isUnavailable(kernel.resolve({ capability: "process.exec" }))).toBe(false);
+  });
+
+  test("process.exec forwards invocation and readOnlyWorkspace to the provider and surfaces its showing", async () => {
+    const specs: ExecSpec[] = [];
+    const showing: ContainmentShowing = {
+      id: "showing-1",
+      producer: { kind: "trusted-launch-boundary", id: "linux-bubblewrap" },
+      world: { id: "world-a", kind: "linux-bubblewrap" },
+      provider: { name: "linux-bubblewrap", binarySha256: "a".repeat(64) },
+      profile: { id: "profile-1" },
+      execution: { id: "exec-1", invocation: "verify-1", attempt: 2 },
+      status: "completed",
+      lifecycle: "pid_namespace",
+      facts: [],
+      scope: "fake",
+      evidenceEligible: false,
+    };
+    const provider: ExecutionWorldProvider = {
+      worldId: "world-a",
+      kind: "linux-bubblewrap",
+      metadata: {},
+      fileSystem: {
+        resolve: (_root, path) => path,
+        stat: async () => undefined,
+        exists: async () => false,
+        readText: async () => "",
+        list: async () => [],
+        writeText: async () => {},
+        version: async () => undefined,
+      },
+      process: {
+        exec: async (spec): Promise<ExecResult> => {
+          specs.push(spec);
+          return { stdout: "out", stderr: "", exitCode: 0, timedOut: false, showing };
+        },
+      },
+      dispose: async () => {},
+    };
+    const registry = createExecutionWorldRegistry([provider]);
+    const kernel = await kernelWith([executionWorldsComponent(registry)]);
+    const result = await invoke(kernel, "process.exec", {
+      worldId: "world-a",
+      argv: ["/usr/bin/true"],
+      cwd: "/workspace",
+      invocation: { id: "verify-1", attempt: 2 },
+      readOnlyWorkspace: true,
+    });
+    expect(result.ok).toBe(true);
+    expect(specs).toEqual([{ argv: ["/usr/bin/true"], cwd: "/workspace", invocation: { id: "verify-1", attempt: 2 }, readOnlyWorkspace: true }]);
+    const value = result.ok ? (result.value as ExecResult) : undefined;
+    expect(value?.showing).toEqual(showing);
+
+    // Absent fields stay absent: a legacy call reaches the provider byte-identically (no keys added).
+    const legacy = await invoke(kernel, "process.exec", { worldId: "world-a", argv: ["/usr/bin/true"], cwd: "/workspace" });
+    expect(legacy.ok).toBe(true);
+    expect(specs.at(-1)).toEqual({ argv: ["/usr/bin/true"], cwd: "/workspace" });
+    expect(Object.keys(specs.at(-1)!)).toEqual(["argv", "cwd"]);
+  });
+
+  test("a malformed invocation is rejected before anything executes; absent stays absent", async () => {
+    const specs: ExecSpec[] = [];
+    const provider: ExecutionWorldProvider = {
+      worldId: "world-a",
+      kind: "linux-bubblewrap",
+      metadata: {},
+      fileSystem: {
+        resolve: (_root, path) => path,
+        stat: async () => undefined,
+        exists: async () => false,
+        readText: async () => "",
+        list: async () => [],
+        writeText: async () => {},
+        version: async () => undefined,
+      },
+      process: {
+        exec: async (spec): Promise<ExecResult> => {
+          specs.push(spec);
+          return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
+        },
+      },
+      dispose: async () => {},
+    };
+    const kernel = await kernelWith([executionWorldsComponent(createExecutionWorldRegistry([provider]))]);
+    for (const invocation of [
+      { id: 123, attempt: "bad" },
+      { id: "", attempt: 1 },
+      { id: "verify-1", attempt: "2" },
+      { id: "verify-1", attempt: Number.NaN },
+      { id: "verify-1", attempt: Number.POSITIVE_INFINITY },
+      { id: "verify-1" },
+      { attempt: 1 },
+      null,
+      "verify-1",
+    ]) {
+      const result = await invoke(kernel, "process.exec", { worldId: "world-a", argv: ["/usr/bin/true"], cwd: "/workspace", invocation });
+      expect(result.ok, JSON.stringify(invocation)).toBe(false);
+      const failure = (result as { failure?: { error?: Error } }).failure;
+      expect(failure?.error?.message).toMatch(/invocation/);
+    }
+    expect(specs).toEqual([]);
+    // A valid invocation is still forwarded unchanged afterwards.
+    const valid = await invoke(kernel, "process.exec", { worldId: "world-a", argv: ["/usr/bin/true"], cwd: "/workspace", invocation: { id: "verify-1", attempt: 2 } });
+    expect(valid.ok).toBe(true);
+    expect(specs).toEqual([{ argv: ["/usr/bin/true"], cwd: "/workspace", invocation: { id: "verify-1", attempt: 2 } }]);
   });
 
   test("an unknown worldId fails the invocation instead of executing elsewhere", async () => {

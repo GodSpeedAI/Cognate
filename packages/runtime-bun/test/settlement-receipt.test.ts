@@ -35,6 +35,53 @@ describe("interpretSettlement: only SEA-Forge's settlement of this operation, in
     }
   });
 
+  const decision = {
+    decision_id: "criterion-decision:crit:config-parses:attempt-1",
+    outcome: "accepted",
+    reasons: ["criterion satisfied on qualified evidence"],
+    attempt_id: "attempt-1",
+    operation_receipts: ["receipt:op-1"],
+    observation: { owner: "realitytrace", kind: "observation", identity: "obs:1", revision: "rev-1" },
+  };
+  const refusal = { error: "the operation carries no admitted criterion", error_class: "criterion_settlement_refused", no_side_effect: true };
+
+  test("a criterion decision alongside the receipt is surfaced as a typed additive extension", () => {
+    const receipt = interpretSettlement(good({ criterion_decision: decision }), "op-1", WORLD);
+    expect(receipt).toMatchObject({ ok: true, status: "settled", criterionDecision: { kind: "decision", decision } });
+  });
+
+  test("a criterion decision refusal alongside the receipt is surfaced, never read as a decision", () => {
+    const receipt = interpretSettlement(good({ criterion_decision_refused: refusal }), "op-1", WORLD);
+    expect(receipt).toMatchObject({ ok: true, status: "settled", criterionDecision: { kind: "refused", refusal } });
+  });
+
+  test("a legacy response without criterion fields leaves the receipt result unchanged", () => {
+    const receipt = interpretSettlement(good(), "op-1", WORLD);
+    expect(receipt.ok).toBe(true);
+    expect("criterionDecision" in receipt).toBe(false);
+    expect(Object.keys(receipt).sort()).toEqual(["envelope", "final", "ledgerEntry", "ok", "peerVerified", "replayed", "status"]);
+  });
+
+  test("malformed or ambiguous criterion fields degrade to no decision reported, never a fabricated one", () => {
+    for (const extra of [
+      { criterion_decision: { ...decision, outcome: "settled" } },
+      { criterion_decision: { ...decision, decision_id: "" } },
+      { criterion_decision: { ...decision, reasons: ["ok", 3] } },
+      { criterion_decision: { ...decision, reasons: [] } },
+      { criterion_decision: { ...decision, attempt_id: "" } },
+      { criterion_decision: { ...decision, operation_receipts: [] } },
+      { criterion_decision: { ...decision, observation: { owner: "realitytrace", kind: "observation", identity: "obs:1" } } },
+      { criterion_decision: "accepted" },
+      { criterion_decision_refused: { error: "x" } },
+      { criterion_decision_refused: { error_class: "criterion_settlement_refused" } },
+      { criterion_decision: decision, criterion_decision_refused: refusal },
+    ]) {
+      const receipt = interpretSettlement(good(extra), "op-1", WORLD);
+      expect(receipt.ok).toBe(true);
+      expect("criterionDecision" in receipt).toBe(false);
+    }
+  });
+
   test("an obligation with inconsistent evidence can be final and unsettled", () => {
     // SEA-Forge obligation.rs judge() and settle_obligation() commit this final disposition.
     const response = good({ status: "unsettled", final: true });
