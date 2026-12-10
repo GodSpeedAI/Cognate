@@ -86,6 +86,53 @@ describe("executionWorldsComponent", () => {
     expect(Object.keys(specs.at(-1)!)).toEqual(["argv", "cwd"]);
   });
 
+  test("a malformed invocation is rejected before anything executes; absent stays absent", async () => {
+    const specs: ExecSpec[] = [];
+    const provider: ExecutionWorldProvider = {
+      worldId: "world-a",
+      kind: "linux-bubblewrap",
+      metadata: {},
+      fileSystem: {
+        resolve: (_root, path) => path,
+        stat: async () => undefined,
+        exists: async () => false,
+        readText: async () => "",
+        list: async () => [],
+        writeText: async () => {},
+        version: async () => undefined,
+      },
+      process: {
+        exec: async (spec): Promise<ExecResult> => {
+          specs.push(spec);
+          return { stdout: "", stderr: "", exitCode: 0, timedOut: false };
+        },
+      },
+      dispose: async () => {},
+    };
+    const kernel = await kernelWith([executionWorldsComponent(createExecutionWorldRegistry([provider]))]);
+    for (const invocation of [
+      { id: 123, attempt: "bad" },
+      { id: "", attempt: 1 },
+      { id: "verify-1", attempt: "2" },
+      { id: "verify-1", attempt: Number.NaN },
+      { id: "verify-1", attempt: Number.POSITIVE_INFINITY },
+      { id: "verify-1" },
+      { attempt: 1 },
+      null,
+      "verify-1",
+    ]) {
+      const result = await invoke(kernel, "process.exec", { worldId: "world-a", argv: ["/usr/bin/true"], cwd: "/workspace", invocation });
+      expect(result.ok, JSON.stringify(invocation)).toBe(false);
+      const failure = (result as { failure?: { error?: Error } }).failure;
+      expect(failure?.error?.message).toMatch(/invocation/);
+    }
+    expect(specs).toEqual([]);
+    // A valid invocation is still forwarded unchanged afterwards.
+    const valid = await invoke(kernel, "process.exec", { worldId: "world-a", argv: ["/usr/bin/true"], cwd: "/workspace", invocation: { id: "verify-1", attempt: 2 } });
+    expect(valid.ok).toBe(true);
+    expect(specs).toEqual([{ argv: ["/usr/bin/true"], cwd: "/workspace", invocation: { id: "verify-1", attempt: 2 } }]);
+  });
+
   test("an unknown worldId fails the invocation instead of executing elsewhere", async () => {
     const registry = createExecutionWorldRegistry([memoryExecutionWorld({ worldId: "world-a" })]);
     const kernel = await kernelWith([executionWorldsComponent(registry)]);

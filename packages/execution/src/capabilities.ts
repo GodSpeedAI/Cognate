@@ -135,6 +135,22 @@ export function executionWorldsComponent(registry: ExecutionWorldRegistry, optio
 
       fiber.provide(contract(PROCESS_CAPABILITY), async (raw, ctx): Promise<ExecResult> => {
         const input = raw as ExecInput;
+        // A showing copies invocation.id/attempt into typed fields; a malformed invocation would
+        // mint a showing whose fields do not match their declared types. Reject it here, before
+        // anything executes. Absent stays absent; a valid invocation is forwarded unchanged.
+        if (input.invocation !== undefined) {
+          const invocation = input.invocation as { readonly id?: unknown; readonly attempt?: unknown } | null;
+          if (
+            typeof invocation !== "object" ||
+            invocation === null ||
+            typeof invocation.id !== "string" ||
+            invocation.id.length === 0 ||
+            typeof invocation.attempt !== "number" ||
+            !Number.isFinite(invocation.attempt)
+          ) {
+            throw new Error("Invalid invocation: id must be a non-empty string and attempt must be a finite number");
+          }
+        }
         return registry.get(input.worldId).process.exec(
           {
             argv: input.argv,

@@ -864,26 +864,31 @@ export class SeaForgeAuthority implements GovernanceAuthority {
   /**
    * Ask SEA-Forge to settle an operation from the evidence it holds. The answer is accepted only if it is a
    * settlement_packet for this operation and world; anything else is refused. `unsettled` is a normal answer.
-   * When `criterionEvidence` is given it is sent verbatim as `criterion_evidence`; SEA-Forge's separate
+   * When `criterionEvidence` is given its serialized snapshot is sent as `criterion_evidence`; SEA-Forge's separate
    * criterion decision (or its refusal) then rides the receipt as the additive `criterionDecision` field,
    * absent when SEA-Forge reported none.
    */
   async settle(operationId: string, worldRef: string, criterionEvidence?: CriterionEvidenceChain): Promise<SettlementReceipt> {
+    // Fail closed before sending, on the SERIALIZED form: SEA-Forge judges the chain itself, but a
+    // value whose serialization is absent, empty, an array or a primitive (`{toJSON(){return undefined}}`,
+    // `{foo: undefined}` → `{}`) is a caller defect, never a request hoping for a refusal. The parsed
+    // snapshot — not the caller's live object — is what is sent.
+    let criterionSnapshot: CriterionEvidenceChain | undefined;
     if (criterionEvidence !== undefined) {
-      // Fail closed before sending: SEA-Forge judges the chain itself, but an absent-shaped value
-      // (empty, array, scalar, or unserializable) is a caller defect, never a request hoping for a refusal.
-      if (!isObj(criterionEvidence) || Object.keys(criterionEvidence).length === 0) return { ok: false, errorClass: "invalid_input", error: "criterion_evidence must be a non-empty object" };
+      let parsed: unknown;
       try {
-        JSON.stringify(criterionEvidence);
+        parsed = JSON.parse(JSON.stringify(criterionEvidence));
       } catch {
-        return { ok: false, errorClass: "invalid_input", error: "criterion_evidence must be JSON-serializable" };
+        return { ok: false, errorClass: "invalid_input", error: "criterion_evidence must serialize to a non-empty JSON object" };
       }
+      if (!isObj(parsed) || Object.keys(parsed).length === 0) return { ok: false, errorClass: "invalid_input", error: "criterion_evidence must serialize to a non-empty JSON object" };
+      criterionSnapshot = parsed as unknown as CriterionEvidenceChain;
     }
     // One request id per (operation, call): settlement replays are SEA-Forge's to recognise, not ours to cache.
     const requestId = `settle:${operationId}:${randomUUID()}`;
     let response: unknown;
     try {
-      response = await exchange(this.options.socketPath, { verb: "authority_settle", operation_id: operationId, request_id: requestId, actor: this.actor, ...(criterionEvidence !== undefined ? { criterion_evidence: criterionEvidence } : {}) }, this.timeoutMs, this.maxBytes);
+      response = await exchange(this.options.socketPath, { verb: "authority_settle", operation_id: operationId, request_id: requestId, actor: this.actor, ...(criterionSnapshot !== undefined ? { criterion_evidence: criterionSnapshot } : {}) }, this.timeoutMs, this.maxBytes);
     } catch (error) {
       return { ok: false, errorClass: "unreachable", error: error instanceof Error ? error.message : String(error) };
     }

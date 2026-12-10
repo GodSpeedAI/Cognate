@@ -165,6 +165,28 @@ describe("SeaForgeAuthority", () => {
     expect(seen).toHaveLength(0);
   });
 
+  test("criterion evidence that serializes away or to an empty object fails closed before sending", async () => {
+    const { path, seen } = fake((request) => settleReply(request, { criterion_decision: criterionDecision }));
+    const authority = new SeaForgeAuthority({ socketPath: path });
+    for (const bad of [{ toJSON: () => undefined }, { foo: undefined }]) {
+      expect(await authority.settle("op-1", WORLD, bad as never)).toMatchObject({ ok: false, errorClass: "invalid_input" });
+    }
+    expect(seen).toHaveLength(0);
+  });
+
+  test("settle sends the serialized snapshot, not the caller's live object", async () => {
+    const { path, seen } = fake((request) => settleReply(request, { criterion_decision: criterionDecision }));
+    const authority = new SeaForgeAuthority({ socketPath: path });
+    const chain = criterionChain();
+    const pending = authority.settle("op-1", WORLD, chain as never);
+    // Mutate the caller's object after the call starts but before the socket writes.
+    chain.check = "failed";
+    (chain.operation_receipts as string[]).push("receipt:evil");
+    const receipt = await pending;
+    expect(receipt).toMatchObject({ ok: true, criterionDecision: { kind: "decision", decision: criterionDecision } });
+    expect(seen[0]!.criterion_evidence).toEqual(criterionChain());
+  });
+
   test("the request is a complete authority_request for this operation", () => {
     const { envelope, operationId } = buildAuthorityRequest(action, WORLD, new Date("2026-10-04T12:00:00.123Z"));
     expect(envelope.envelope_kind).toBe("authority_request");
