@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.18.0...cognate-events-v0.19.0) (2026-12-10)
+
+
+### Features
+
+* **cge:** execution-contract epoch and event-standing cutover (Q50/Q51) ([#128](https://github.com/GodSpeedAI/Cognate/issues/128)) ([f225ec1](https://github.com/GodSpeedAI/Cognate/commit/f225ec1475b765442089d3253a41b48ed305da54))
+
 ## [0.18.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.17.0...cognate-events-v0.18.0) (2026-12-10)
 
 

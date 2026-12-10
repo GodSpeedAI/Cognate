@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.19.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.18.0...cognate-runtime-bun-v0.19.0) (2026-12-10)
+
+
+### Features
+
+* **cge:** execution-contract epoch and event-standing cutover (Q50/Q51) ([#128](https://github.com/GodSpeedAI/Cognate/issues/128)) ([f225ec1](https://github.com/GodSpeedAI/Cognate/commit/f225ec1475b765442089d3253a41b48ed305da54))
+* **execution,runtime:** read-only verifier exec and criterion decision client ([#215](https://github.com/GodSpeedAI/Cognate/issues/215) prerequisites) ([#126](https://github.com/GodSpeedAI/Cognate/issues/126)) ([848120a](https://github.com/GodSpeedAI/Cognate/commit/848120ad2b9ebadd6894b376b05fe9c44b38f362))
+
 ## [0.18.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.17.0...cognate-runtime-bun-v0.18.0) (2026-12-10)
 
 

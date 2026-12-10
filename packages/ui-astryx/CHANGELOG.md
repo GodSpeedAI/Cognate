@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-ui-astryx-v0.18.0...cognate-ui-astryx-v0.19.0) (2026-12-10)
+
+
+### Miscellaneous Chores
+
+* **cognate-ui-astryx:** Synchronize cognate SDK packages versions
+
 ## [0.18.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-ui-astryx-v0.17.0...cognate-ui-astryx-v0.18.0) (2026-12-10)
 
 
