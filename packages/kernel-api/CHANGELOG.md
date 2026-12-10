@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-kernel-api-v0.16.0...cognate-kernel-api-v0.17.0) (2026-12-10)
+
+
+### Features
+
+* owner-qualified reference selector, shared surface contract and containment showing ([#201](https://github.com/GodSpeedAI/Cognate/issues/201)) ([#121](https://github.com/GodSpeedAI/Cognate/issues/121)) ([a4ec745](https://github.com/GodSpeedAI/Cognate/commit/a4ec745239a9d1e21c29184a9fc5519eb69ec5c2))
+
 ## [0.16.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-kernel-api-v0.15.0...cognate-kernel-api-v0.16.0) (2026-12-09)
 
 
