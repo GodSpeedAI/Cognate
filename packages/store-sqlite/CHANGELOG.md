@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-store-sqlite-v0.17.0...cognate-store-sqlite-v0.18.0) (2026-12-10)
+
+
+### Features
+
+* **runtime:** bind the approved criterion into the governed run ([#214](https://github.com/GodSpeedAI/Cognate/issues/214)) ([#124](https://github.com/GodSpeedAI/Cognate/issues/124)) ([31283a0](https://github.com/GodSpeedAI/Cognate/commit/31283a087cb3912d8ea2633f70dcbc9246c8264c))
+
 ## [0.17.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-store-sqlite-v0.16.0...cognate-store-sqlite-v0.17.0) (2026-12-10)
 
 
