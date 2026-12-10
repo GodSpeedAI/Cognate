@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.16.0...cognate-runtime-bun-v0.17.0) (2026-12-10)
+
+
+### Features
+
+* **slp:** runtime admission — startup probe, continuation wiring and fold admission ([#123](https://github.com/GodSpeedAI/Cognate/issues/123)) ([5edff9c](https://github.com/GodSpeedAI/Cognate/commit/5edff9cc8be4e14cd3deafabced7c15ee411628d))
+
 ## [0.16.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.15.0...cognate-runtime-bun-v0.16.0) (2026-12-09)
 
 
