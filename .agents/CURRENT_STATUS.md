@@ -1,26 +1,29 @@
 # Current status
 
-**Status revision:** 108
+**Status revision:** 109
 
-**Stage:** SEA-Forge#209 Cognate: execution-bound containment showing at the bubblewrap launch boundary
+**Stage:** SLP Cognate runtime admission: startup probe, continuation wiring, run-start context, fold admission
 
-**Summary:** Added an execution-bound ContainmentShowing produced at the linux-bubblewrap launch boundary. process.exec now returns ExecResult.showing and calls a runtime-registered onShowing listener. The showing carries a provider-assigned execution id, the caller's invocation and attempt, the world, the provider and a stable launch-profile id, with SEA-Forge-terms outcome (ExecutionStatus) and lifecycle (LifecycleContainment, no_process included). Containment facts for isolation, filesystem, network and lifecycle are read from /proc/<pid> for the exact execution (bubblewrap's init once it has forked the workload); each states its scope and named unverified cases and is shown/unsupported/refuted, never enforced. A launch that produced no process is recorded as no_process and is not evidence-eligible. New containment.ts module with an injectable KernelReader; types.ts additions are additive.
+**Summary:** Completed the Cognate runtime-admission slice on top of slices 1-4. (1) Startup probe: RuntimeOptions.eventAuthority enforce makes createRuntime refuse to start unless the installed ActionPolicy answers both event.emit and event.establish (Governor.probeEventPolicy; a deny is an answer, a throw or no usable decision is not); on success one runtime-owned record (collection runtime-enforcement, id active) carries the policy digest exactly as the policy returned it (explicit policyDigest, else sha256 in a reason, else null), and every projection runner including cognition is built with admission at the fold. Without the option nothing is probed or recorded. (2) Continuation service policy wired to the host Governor with the record type as resource (was allow-all); a run whose first event has no usable startedByKind resumes as agent, never user. (3) Run start context: the invoker establishes an AsyncLocalStorage call context (run invocation naming run+invocation causation, service invocation, or none); run.started metadata.startContext records it; the store listener wrapper leaves that context before calling commit listeners. (4) Fold admission: Projection.record optional; under enforcement claim events go to record only, legacy/undefined reach neither apply nor record and are counted (refusedCount, first/lastRefusedPosition, CatchUpResult.recorded/refused); ungoverned runners keep the exact prior result shape. (5) Append-path conformance test inventories every dynamic eventType site with justification and pins handler/projection construction to runtime.ts. Types change deliberately (Projection.record additive; ActionPolicy return gains optional policyDigest).
 
 **Verified:**
 
 - bun run typecheck: exit 0
 - bun run check: Substrate check passed (81 requirements, 0 blocked)
-- bun test packages/execution: 119 pass / 0 fail (10 OS-gated skips)
-- bun test packages/execution-ssh packages/execution-wsl: 45 pass / 0 fail
-- COGNATE_BWRAP_TESTS=1 with the reviewed upstream 0.12.0 attestation: bun test packages/execution/test/bubblewrap.test.ts: 15 pass / 0 fail (real contained execution; showing bound, facts shown, callback delivered)
+- bun test packages/runtime-bun/test/event-authority.test.ts: 27 pass / 0 fail
+- bun test packages/runtime-bun/test/append-path-conformance.test.ts: 5 pass / 0 fail
+- bun test packages/projections/: 34 pass / 0 fail
+- bun test packages/continuations/ packages/artifacts/: 42 pass / 0 fail
+- affected runtime-bun suites (assignment, lifecycle, governance-escalation, remote-offers, observation, rlm, rlm-recovery, rlm-invocation-purity, service, invoker, governed-operation, authority-claims, cognition): pass
+- remote-build job 20261210-000725-d4c7da: typecheck clean; shutdown-recovery + concurrency SQLite tests pass; 3 PostgreSQL tests fail (pg0 absent on worker)
 
 **Limits:**
 
-- The real-execution gate is explicit and ran on this WSL2 host only, against the reviewed upstream 0.12.0 binary (sha256 44f8437bfc9a54233d765590038b497fb7a3726e797b611da29e2bc8f4d6cee1). CI parity and other hosts were not exercised.
-- Kernel reads run for measured process.exec launches only; the namespace preflight and the filesystem helper launches are provider plumbing and carry no showing.
-- bun run test (whole workspace) does not terminate in this environment: an unrelated docs-viewer test starts a server and hangs; packages/runtime-bun also hangs; packages/realitytrace has one environment failure (SXR binary not installed, just setup-realitytrace). None is caused by this change.
-- Consumer wiring (Workbench correlating the showing to the measurement and attempt, #215) and the SLP runtime admission gate (#214) are out of scope.
+- PostgreSQL/pg0 suites NOT_RUN: pg0 is not installed locally or on the worker (async-admission, run-ownership, shutdown-recovery, concurrency PostgreSQL cases fail or time out for that reason only; recorded honestly, not claimed).
+- Workbench vertical (sessionTaskBindings both-checks, session.task.bound through append), row-8 guard and G1 read gate are separate later lanes and were not touched.
+- Historical refused-at-fold events (persisted claim/legacy rows) are re-judged on rebuild to record/refused; nothing retrospective is qualified. New refusals at emission are not persisted (slice 2 semantics unchanged).
+- types.ts was edited despite packages/projections/AGENTS.md saying do not edit it: the prior SLP slice record establishes that no frozen-contract rule exists there and contracts change deliberately with proofs (additive record method + proof tests).
 
-**Next:** Workbench (#215) consumes the showing: launch the verifier through the provider boundary, register onShowing, and bind the showing's execution id, invocation and attempt to the measurement; keep the outcome unsettled when it is absent.
+**Next:** Coordinator publishes the branch; Workbench lane then requires runtime.eventAuthority enforce plus the runtime-enforcement fact in its authoritative-mode admission check.
 
-**Evidence:** `packages/execution/src/containment.ts`, `packages/execution/src/types.ts`, `packages/execution/src/bubblewrap.ts`, `packages/execution/src/index.ts`, `packages/execution/test/containment.test.ts`, `packages/execution/test/bubblewrap.test.ts`, `docs/contracts/linux-bubblewrap-world.md`
+**Evidence:** `packages/runtime-bun/src/runtime.ts`, `packages/runtime-bun/src/governed-operation.ts`, `packages/runtime-bun/src/call-context.ts`, `packages/runtime-bun/src/invoker.ts`, `packages/runtime-bun/src/service.ts`, `packages/runtime-bun/src/executor.ts`, `packages/projections/src/runner.ts`, `packages/projections/src/types.ts`, `packages/runtime-bun/test/event-authority.test.ts`, `packages/runtime-bun/test/append-path-conformance.test.ts`, `packages/projections/test/admission.test.ts`

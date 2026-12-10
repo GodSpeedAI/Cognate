@@ -5,6 +5,13 @@ export interface ProjectionRunnerOptions {
   /** Events read and committed per batch (default 256). */
   readonly batchSize?: number;
   /**
+   * `enforce`: admission at the fold. A `claim`-standing event goes to the projection's `record` (evidence
+   * only) and never to `apply`; a refused event — `legacy`, or `undefined` (no authority context) — reaches
+   * neither and is counted, while the checkpoint still advances past it. Absent: every event is applied
+   * exactly as before, with its standing handed to `apply`.
+   */
+  readonly enforcement?: "enforce";
+  /**
    * Override how each event's standing is derived. The default already reads the canonical source: the `standing`
    * the runtime wrote into the event's metadata when it decided the append, so a host needs no callback at all.
    * Provide this only to interpret events recorded before that field existed.
@@ -36,7 +43,7 @@ interface Waiter {
 }
 
 type BatchResult =
-  | { readonly status: "ok"; readonly position: number; readonly applied: number }
+  | { readonly status: "ok"; readonly position: number; readonly applied: number; readonly recorded: number; readonly refused: number }
   | { readonly status: "error"; readonly position: number; readonly error: Failure }
   | { readonly status: "conflict" };
 
@@ -45,6 +52,11 @@ export class ProjectionRunner {
   private readonly projection: Projection;
   private readonly batchSize: number;
   private readonly standing?: (event: StoredEvent) => Standing;
+  /** True when this runner was built with admission at the fold (`enforcement: "enforce"`). */
+  readonly enforcesAdmission: boolean;
+  private refusedTotal = 0;
+  private firstRefused: number | undefined;
+  private lastRefused: number | undefined;
 
   /** Serializes every run (manual catchUp/retry/rebuild and live-triggered runs) so they never overlap. */
   private queue: Promise<unknown> = Promise.resolve();
@@ -57,6 +69,22 @@ export class ProjectionRunner {
     this.projection = projection;
     this.batchSize = options.batchSize ?? 256;
     this.standing = options.standing;
+    this.enforcesAdmission = options.enforcement === "enforce";
+  }
+
+  /** Refused events counted since construction (or the last rebuild): neither `apply` nor `record` saw them. */
+  get refusedCount(): number {
+    return this.refusedTotal;
+  }
+
+  /** Store position of the first refused event counted, when any. */
+  get firstRefusedPosition(): number | undefined {
+    return this.firstRefused;
+  }
+
+  /** Store position of the most recent refused event counted, when any. */
+  get lastRefusedPosition(): number | undefined {
+    return this.lastRefused;
   }
 
   /** Apply every event after the checkpoint; stop at the first failure without advancing past it. */
@@ -73,6 +101,9 @@ export class ProjectionRunner {
   rebuild(): Promise<CatchUpResult> {
     return this.enqueue(async () => {
       await this.store.resetProjection(this.projection.name);
+      this.refusedTotal = 0;
+      this.firstRefused = undefined;
+      this.lastRefused = undefined;
       return this.runOnce();
     });
   }
@@ -146,6 +177,8 @@ export class ProjectionRunner {
 
     let position = checkpoint?.position ?? 0;
     let applied = 0;
+    let recorded = 0;
+    let refused = 0;
     for (;;) {
       const events = await this.store.readAll({ afterPosition: position, limit: this.batchSize });
       if (events.length === 0) break;
@@ -161,9 +194,15 @@ export class ProjectionRunner {
       }
       position = result.position;
       applied += result.applied;
+      recorded += result.recorded;
+      refused += result.refused;
       if (events.length < this.batchSize) break;
     }
-    return { status: "ok", position, applied };
+    // Admission counts ride along only on an enforcement-required runner: an ungoverned consumer's result
+    // is exactly the shape it always received.
+    return this.enforcesAdmission
+      ? { status: "ok", position, applied, recorded, refused }
+      : { status: "ok", position, applied };
   }
 
   /** Applies events in order, building writes and state locally, then commits the whole batch (and checkpoint) atomically. */
@@ -175,6 +214,8 @@ export class ProjectionRunner {
     const writes: { key: string; value: Json | null }[] = [];
     let position = fromPosition;
     let applied = 0;
+    let recordedCount = 0;
+    let refusedCount = 0;
     let failure: Failure | undefined;
 
     for (const event of events) {
@@ -183,6 +224,31 @@ export class ProjectionRunner {
         // neither yields a standing, so an event recorded before the field existed is applied exactly as before and
         // the enforcement option never changes the shape of that call.
         const standing = this.standing ? this.standing(event) : recordedStanding(event);
+        // Admission at the fold (enforcement-required runners only): a claim is evidence, never establishment,
+        // so it goes to `record` alone; a refused event — legacy, or no authority context at all — reaches
+        // neither and is counted. The checkpoint still advances past both: they stay in the log as evidence
+        // of the attempt, counted here, and never stall the fold.
+        if (this.enforcesAdmission && (standing === undefined || standing === "legacy")) {
+          refusedCount++;
+          this.refusedTotal++;
+          this.firstRefused ??= event.position;
+          this.lastRefused = event.position;
+          position = event.position;
+          continue;
+        }
+        if (this.enforcesAdmission && standing === "claim") {
+          if (this.projection.record) {
+            const recordedWrites = await this.projection.record(event, stateReader, standing);
+            for (const write of recordedWrites) {
+              if (write.value === null) localState.delete(write.key);
+              else localState.set(write.key, write.value);
+              writes.push({ key: write.key, value: write.value });
+            }
+            recordedCount++;
+          }
+          position = event.position;
+          continue;
+        }
         const eventWrites = standing
           ? await this.projection.apply(event, stateReader, standing)
           : await this.projection.apply(event, stateReader);
@@ -221,6 +287,6 @@ export class ProjectionRunner {
       await this.store.failProjection(this.projection.name, failure);
       return { status: "error", position, error: failure };
     }
-    return { status: "ok", position, applied };
+    return { status: "ok", position, applied, recorded: recordedCount, refused: refusedCount };
   }
 }

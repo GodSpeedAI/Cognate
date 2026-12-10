@@ -10,6 +10,7 @@ import { ProjectionRunner } from "@godspeedai/cognate-projections";
 import { openPostgresStore, resolvePg0Url } from "@godspeedai/cognate-store-postgres";
 import { openSqliteStore } from "@godspeedai/cognate-store-sqlite";
 import { COGNITION_PROJECTION, cognitionProjection, recallFor } from "./cognition.ts";
+import { withoutCallContext } from "./call-context.ts";
 import type { Core } from "./core.ts";
 import { executeOnce, type RunExecutionOwnership } from "./executor.ts";
 import { ExecutionSlots } from "./execution-slots.ts";
@@ -24,6 +25,9 @@ import { RemoteOfferRegistry } from "./remote-offers.ts";
 
 const DELIVERY = { baseMs: 50, maxMs: 5_000, maxAttempts: 10 };
 const TOPICS = [RUN_EXECUTE_TOPIC, "continuation.resume"];
+/** The one runtime-owned record that enforcement is active (written at startup under required enforcement). */
+const ENFORCEMENT_COLLECTION = "runtime-enforcement";
+const ENFORCEMENT_ID = "active";
 
 export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   const capacity=options.execution?.maxConcurrentRuns ?? 1;
@@ -52,6 +56,12 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     let released = false;
     return () => { if (!released) { released = true; admittedDeliveries--; } };
   } };
+  const system: Principal = options.system ?? { id: "system", kind: "system" };
+  const governor = new Governor(options.actions, options.policy, options.governance ?? { mode: "off" });
+  // Startup admission (SLP): a host that requires enforcement gets no runtime at all unless the installed
+  // policy answers both event questions. Probed before the store opens, so a refusal has no side effects.
+  // Without the option nothing is asked and no fact is recorded: an existing consumer is unchanged.
+  const enforcementProbe = options.eventAuthority === "enforce" ? governor.probeEventPolicy() : undefined;
   // The runtime closes only stores it opened itself; an injected store is owned by its creator.
   // (The PostgreSQL store's close() ends its pool and LISTEN connection, so one call covers both.)
   const config = options.store;
@@ -69,15 +79,32 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     const url = await resolvePg0Url(config.postgresPg0);
     store = (await openPostgresStore({ url, schema: config.postgresPg0.schema })).store;
   }
-  const system: Principal = options.system ?? { id: "system", kind: "system" };
-  const governor = new Governor(options.actions, options.policy, options.governance ?? { mode: "off" });
   const invoker = new Invoker(governor);
+  // Commit listeners never inherit the invocation that caused their commit: the store calls listeners
+  // synchronously inside the committing call, which may be a provider handler running under a call
+  // context. Wrap every listener registered from now on so it runs with that context left behind; a
+  // run a listener starts is therefore not attributed to the causing invocation. Restored on close.
+  const committed = store.onCommitted.bind(store);
+  store.onCommitted = (listener) => committed((events) => withoutCallContext(() => listener(events)));
+  const restoreCommittedListeners = (): void => {
+    store.onCommitted = committed;
+  };
   // The kernel is single-tenant by contract; the invoker supplies each call's tenant to the policy.
   const kernel = await createCordisKernel({ tenant: "runtime", principal: system, policy: invoker.policy });
   await invoker.attach(kernel, options.components ?? []);
 
-  // Authorization happens in the service against `actions`; the continuation layer trusts its caller.
-  const continuations = new ContinuationService(store, { policy: { authorize: () => ({ allow: true, reason: "authorized by runtime service" }) }, delivery: DELIVERY, deliveryConcurrency: capacity, deliveryAdmission });
+  // The continuation layer decides on the host's policy too, with the record's type as the resource: the
+  // service door asks about the continuation id, and the layer asks about the kind of wait being transitioned.
+  // Internal transitions (expiry, blocking) carry no actor decision and are unaffected.
+  const continuations = new ContinuationService(store, {
+    policy: {
+      authorize: ({ actor, action, continuation }) =>
+        governor.continuationDecision({ actor, action, tenant: continuation.tenant, type: continuation.type }),
+    },
+    delivery: DELIVERY,
+    deliveryConcurrency: capacity,
+    deliveryAdmission,
+  });
 
   let closed = false;
   const shutdown = new AbortController();
@@ -386,12 +413,14 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     });
   }
 
-  // Projections: user projections, plus the cognitive indexer when cognition is configured.
+  // Projections: user projections, plus the cognitive indexer when cognition is configured. Under required
+  // enforcement every runner is built with admission at the fold, so no projection path escapes the check.
   const runners: ProjectionRunner[] = [];
-  for (const { projection } of options.projections ?? []) runners.push(new ProjectionRunner(store, projection));
+  const runnerOptions = enforcementProbe ? { enforcement: "enforce" as const } : {};
+  for (const { projection } of options.projections ?? []) runners.push(new ProjectionRunner(store, projection, runnerOptions));
   let cognitionRunner: ProjectionRunner | undefined;
   if (options.cognition) {
-    cognitionRunner = new ProjectionRunner(store, cognitionProjection(options.cognition));
+    cognitionRunner = new ProjectionRunner(store, cognitionProjection(options.cognition), runnerOptions);
     runners.push(cognitionRunner);
     if (!options.cognition.persistent) {
       // The index lost its data with the process; never let the checkpoint claim entries it no longer holds.
@@ -399,6 +428,48 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       await cognitionRunner.rebuild();
     }
   }
+  if (enforcementProbe) {
+    // Confirm the check was actually built in, not merely configured: the executor's core carries the
+    // option, the governor answers both event questions, and every runner was built with admission.
+    if (core.eventAuthority !== "enforce") throw new Error("eventAuthority enforcement requires the executor built with the emission check");
+    if (typeof governor.decideEmission !== "function" || typeof governor.decideEstablishment !== "function") {
+      throw new Error("eventAuthority enforcement requires a governor built with the emission and establishment checks");
+    }
+    if (runners.some((runner) => !runner.enforcesAdmission)) {
+      throw new Error("eventAuthority enforcement requires projection runners built with admission at the fold");
+    }
+    // One runtime-owned fact that enforcement is active, carrying the policy digest exactly as the policy
+    // returned it at the probe. A host's authoritative-mode check reads this fact; it does not infer
+    // enforcement from the presence of handlers. One record: a restart under a new digest updates it.
+    for (;;) {
+      const existing = await store.getRecord(ENFORCEMENT_COLLECTION, ENFORCEMENT_ID);
+      const value = {
+        eventAuthority: "enforce" as const,
+        policyDigest: enforcementProbe.policyDigest,
+        emitReason: enforcementProbe.emit.reason,
+        establishReason: enforcementProbe.establish.reason,
+        recordedAt: new Date().toISOString(),
+      };
+      if (
+        existing &&
+        existing.value.policyDigest === value.policyDigest &&
+        existing.value.emitReason === value.emitReason &&
+        existing.value.establishReason === value.establishReason
+      ) {
+        break;
+      }
+      try {
+        await store.commit({
+          appends: [],
+          records: [{ collection: ENFORCEMENT_COLLECTION, id: ENFORCEMENT_ID, expectedVersion: existing?.version ?? 0, value }],
+        });
+        break;
+      } catch (error) {
+        if (!(error instanceof RecordConflictError)) throw error;
+      }
+    }
+  }
+
   for (const runner of runners) {
     if ((await runner.catchUp()).status === "rebuild_required") await runner.rebuild();
     runner.start();
@@ -644,6 +715,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       closed = true;
       shutdown.abort();
       unsubscribeCommits();
+      restoreCommittedListeners();
       clearInterval(timer);
       if (reconcileTimer) clearTimeout(reconcileTimer);
       if (retryWake) clearTimeout(retryWake);

@@ -7,6 +7,7 @@ import { acceptLifecycleEvent, settleTerminalRun, finalizeStoppedRun, APPEND_MAX
 import type { Core } from "./core.ts";
 import { buildControlEvents, controlEnvelope, decide, execute, readParent, Refusal, requestFingerprint, RLM_PROTOCOL, rlmControlStream, structuredKey, type AdmitFacts, type Attempt, type ParentState } from "./rlm-invocation.ts";
 import type { ActionName } from "./governed-operation.ts";
+import { currentCallContext, startContextMetadata } from "./call-context.ts";
 import { assignmentControlStream, foldRun, isTerminal, observationStream, RUN_EXECUTE_TOPIC, RUNS, runStateStream, runStream, threadStateStream, toJson } from "./fold.ts";
 
 const PAGE = 500;
@@ -57,6 +58,10 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       };
 
   async function startRunCore(caller: Parameters<RuntimeService["startRun"]>[0], request: Parameters<RuntimeService["startRun"]>[1], rlmAdmission?: RlmStart): Promise<RunView> {
+      // What was in progress when this start was reached, read from the runtime's own call context at
+      // entry: an invocation from a run names that run and invocation; an invocation through the service
+      // names the capability; outside any invocation, nothing. Recorded on the first event below.
+      const startContext = startContextMetadata(currentCallContext());
       await authorize(caller, "run.start", request.agent);
       const agent = core.agents.get(request.agent);
       if (!agent) throw new ServiceError("not_found", `agent ${request.agent} not found`);
@@ -105,6 +110,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
         // executor stamps on a runtime-origin append. Without it a projection that derives state from `run.started` (a
         // session's assignment binding) has no authority context and must refuse it, which is what the Workbench hit.
         standing: "enforcement",
+        ...(startContext !== undefined ? { startContext } : {}),
         rlmParentHistory: 1,
         ...(rlmAdmission ? { rlmProtocol: RLM_PROTOCOL, rlmParentRunId: rlmAdmission.parentRunId, rlmInvocationId: rlmAdmission.invocationId } : {}),
         ...(caseContext ? { caseContext: { ...caseContext, principal: caller.actor.id } as unknown as Json } : {}),

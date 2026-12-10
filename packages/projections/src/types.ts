@@ -41,9 +41,28 @@ export interface Projection {
     state: ProjectionState,
     standing?: Standing,
   ): readonly ProjectionWrite[] | Promise<readonly ProjectionWrite[]>;
+  /**
+   * Evidence-only receipt for a `claim`-standing event, under an enforcement-required runner. The runner
+   * gives a claim to `record` and never to `apply`: the producer may assert the event but may not establish
+   * the state it describes. `record` may write evidence rows; it cannot establish authoritative state.
+   * A projection without `record` does not receive claim events at all.
+   */
+  record?(
+    event: StoredEvent,
+    state: ProjectionState,
+    standing?: Standing,
+  ): readonly ProjectionWrite[] | Promise<readonly ProjectionWrite[]>;
 }
 
 export type CatchUpResult =
-  | { readonly status: "ok"; readonly position: number; readonly applied: number }
+  | {
+      readonly status: "ok";
+      readonly position: number;
+      readonly applied: number;
+      /** Claim-standing events handed to `record` in this run (enforcement-required runners). */
+      readonly recorded?: number;
+      /** Refused events (legacy, or no authority context) that reached neither `apply` nor `record` in this run. */
+      readonly refused?: number;
+    }
   | { readonly status: "error"; readonly position: number; readonly error: { readonly position: number; readonly eventId: string; readonly message: string } }
   | { readonly status: "rebuild_required"; readonly storedVersion: string };

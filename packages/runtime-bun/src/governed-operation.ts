@@ -7,7 +7,7 @@
 // Only `allow` proceeds. Every other disposition is refused here; later stages add constraint handling and
 // escalation. Nothing outside this file may call `ActionPolicy.authorize` or the user's kernel `Policy`.
 import type { Caller } from "@godspeedai/cognate-runtime-api";
-import type { AuthorizationRequest, Policy, PolicyDecision } from "@godspeedai/cognate-kernel-api";
+import type { AuthorizationRequest, Policy, PolicyDecision, Principal } from "@godspeedai/cognate-kernel-api";
 import type { ActionPolicy } from "./index.ts";
 
 export type GovernanceMode = "sea-forge" | "off";
@@ -190,6 +190,9 @@ export interface CapabilityHooks {
   readonly escalated?: (escalation: GovernanceEscalation) => void;
 }
 
+/** Resource the startup probe asks both event actions about. A probe type no producer emits. */
+const PROBE_RESOURCE = "runtime.enforcement.probe";
+
 /** A run tried to append an event type its recorded producer may not emit. Nothing was committed. */
 export class EventEmissionRefused extends Error {
   override readonly name = "EventEmissionRefused";
@@ -223,7 +226,7 @@ export class Governor {
     readonly caller: Caller;
     readonly eventType: string;
     readonly agent: string;
-  }): { readonly allow: boolean; readonly reason: string } {
+  }): { readonly allow: boolean; readonly reason: string; readonly policyDigest?: string } {
     return this.local.authorize({
       caller: request.caller,
       action: "event.establish",
@@ -242,13 +245,77 @@ export class Governor {
     readonly caller: Caller;
     readonly eventType: string;
     readonly agent: string;
-  }): { readonly allow: boolean; readonly reason: string } {
+  }): { readonly allow: boolean; readonly reason: string; readonly policyDigest?: string } {
     return this.local.authorize({
       caller: request.caller,
       action: "event.emit",
       resource: request.eventType,
       agent: request.agent,
     });
+  }
+
+  /**
+   * The startup probe: ask the installed policy both event questions and require a decision for each.
+   * A deny is an answer — a deny-by-default policy is enforcement working, not enforcement missing — but a
+   * policy that throws on an event action, or returns no usable decision, has not answered, and startup
+   * refuses. The policy digest is taken exactly as the policy returns it: an explicit `policyDigest`, else
+   * a `sha256:<hex>` carried in a decision reason, else null. Two different explicit digests disagree about
+   * which policy is installed, and that refuses startup too.
+   */
+  probeEventPolicy(): {
+    readonly emit: { readonly allow: boolean; readonly reason: string };
+    readonly establish: { readonly allow: boolean; readonly reason: string };
+    readonly policyDigest: string | null;
+  } {
+    const caller: Caller = { actor: { id: "system", kind: "system" }, tenant: "runtime" };
+    const ask = (action: "event.emit" | "event.establish") => {
+      let decision: unknown;
+      try {
+        decision = this.local.authorize({ caller, action, resource: PROBE_RESOURCE });
+      } catch (error) {
+        throw new Error(`${action} probe refused startup: the policy could not answer (${error instanceof Error ? error.message : String(error)})`);
+      }
+      if (!decision || typeof decision !== "object") throw new Error(`${action} probe refused startup: the policy returned no decision`);
+      const { allow, reason, policyDigest } = decision as { allow?: unknown; reason?: unknown; policyDigest?: unknown };
+      if (typeof allow !== "boolean" || typeof reason !== "string") throw new Error(`${action} probe refused startup: the policy returned no usable decision`);
+      if (policyDigest !== undefined && typeof policyDigest !== "string") throw new Error(`${action} probe refused startup: the policy digest is not a string`);
+      return { allow, reason, ...(typeof policyDigest === "string" ? { policyDigest } : {}) };
+    };
+    const emit = ask("event.emit");
+    const establish = ask("event.establish");
+    if (emit.policyDigest !== undefined && establish.policyDigest !== undefined && emit.policyDigest !== establish.policyDigest) {
+      throw new Error("event policy probe refused startup: event.emit and event.establish name different policy digests");
+    }
+    const explicit = emit.policyDigest ?? establish.policyDigest;
+    const policyDigest = explicit ?? emit.reason.match(/sha256:[0-9a-f]{64}/)?.[0] ?? establish.reason.match(/sha256:[0-9a-f]{64}/)?.[0] ?? null;
+    return {
+      emit: { allow: emit.allow, reason: emit.reason },
+      establish: { allow: establish.allow, reason: establish.reason },
+      policyDigest,
+    };
+  }
+
+  /**
+   * Decide one continuation transition for the continuations package, whose policy hook is synchronous.
+   * Decided by the local policy only, like the event decisions: the resource is the record's type, so a host
+   * rule can govern one kind of wait without governing every resume. A policy that throws has not allowed
+   * anything, so the transition is denied rather than propagated as a crash.
+   */
+  continuationDecision(request: {
+    readonly actor: Principal;
+    readonly action: "resume" | "cancel";
+    readonly tenant: string;
+    readonly type: string;
+  }): { readonly allow: boolean; readonly reason: string } {
+    try {
+      return this.local.authorize({
+        caller: { actor: request.actor, tenant: request.tenant },
+        action: request.action === "resume" ? "continuation.resume" : "continuation.cancel",
+        resource: request.type,
+      });
+    } catch (error) {
+      return { allow: false, reason: `continuation policy could not decide: ${error instanceof Error ? error.message : String(error)}` };
+    }
   }
 
   /** Decide one operation. Never throws for a refusal; throws only on programmer error. */

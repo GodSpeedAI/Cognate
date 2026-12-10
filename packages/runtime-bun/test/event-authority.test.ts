@@ -3,7 +3,9 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Component } from "@godspeedai/cognate-kernel-api";
 import { type AgentDefinition, type Assignment, type Caller, formatAssignmentId } from "@godspeedai/cognate-runtime-api";
+import { createMemoryStore } from "@godspeedai/cognate-store-memory";
 import { type ActionPolicy, createRuntime } from "../src/index.ts";
 import { runStream } from "../src/fold.ts";
 
@@ -55,8 +57,9 @@ describe("producer authority at the emission seam", () => {
   test("the decision is made against the principal the runtime recorded, not one the payload claims", async () => {
     const seen: string[] = [];
     await runOnce({ eventAuthority: "enforce" }, { seen });
-    // Exactly the agent-origin emit: the runtime's own terminal is not sent to the policy at all.
-    expect(seen).toEqual(["operator-1|agent.echo|workbench.task.created"]);
+    // The startup probe (system caller, probe resource) plus exactly the agent-origin emit: the runtime's
+    // own terminal is not sent to the policy at all.
+    expect(seen).toEqual(["system|-|runtime.enforcement.probe", "operator-1|agent.echo|workbench.task.created"]);
   });
 
   test("without the option nothing is decided, so an ungoverned consumer is unchanged", async () => {
@@ -346,5 +349,290 @@ describe("the run's scope is declared at start and cannot be moved afterwards (S
     expect(scopeOfRun(first)).toBe(scopeOfRun(second));
     expect(scopeOfRun(first)).not.toBe("session-42");
     expect(scopeOfRun(declared)).toBe("session-42");
+  });
+});
+
+describe("the continuation layer decides on the host policy, with the record's type (SLP)", () => {
+  const waiting: AgentDefinition[] = [
+    {
+      id: "agent.waiter",
+      version: "1",
+      run: async (_input, ctx) => {
+        const input = await ctx.waitFor("approval", { type: "human-approval", condition: { kind: "human_approval" }, payload: {} });
+        return { input };
+      },
+    },
+  ];
+
+  test("a resume the host policy refuses for the record's type does not transition, even though the service door allows it", async () => {
+    // The service authorizes with the continuation id as resource; the layer must additionally decide with
+    // the record's type. Refusing only the type-shaped request isolates the layer's own decision.
+    const runtime = await createRuntime({
+      store: ":memory:",
+      agents: waiting,
+      policy,
+      actions: {
+        authorize: ({ action, resource }) =>
+          action === "continuation.resume" && resource === "human-approval"
+            ? { allow: false, reason: "this type resumes only under its own rule" }
+            : { allow: true, reason: "allowed" },
+      },
+    });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.waiter", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const continuationId = `${view.runId}.wait.approval`;
+      await expect(
+        runtime.service.resolveContinuation(caller, { continuationId, action: "resume", idempotencyKey: "r1", input: { approved: true } }),
+      ).rejects.toMatchObject({ code: "permission_denied" });
+      const records = await runtime.service.listContinuations(caller, { runId: view.runId });
+      expect(records.map((r) => r.status)).toEqual(["OPEN"]);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("a resume the host policy allows for the record's type still transitions", async () => {
+    const runtime = await createRuntime({ store: ":memory:", agents: waiting, policy, actions: actions() });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.waiter", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const continuationId = `${view.runId}.wait.approval`;
+      const outcome = await runtime.service.resolveContinuation(caller, { continuationId, action: "resume", idempotencyKey: "r1", input: { approved: true } });
+      expect(outcome.outcome).toBe("transitioned");
+      await runtime.idle();
+      expect((await runtime.service.getRun(caller, { runId: view.runId })).status).toBe("completed");
+    } finally {
+      await runtime.close();
+    }
+  });
+});
+
+describe("a run with no recorded startedByKind never resumes as user (SLP)", () => {
+  test("the rebuilt actor is not a user principal when the first event carries no kind", async () => {
+    const echoKind: AgentDefinition[] = [
+      { id: "agent.kind-echo", version: "1", run: async (_input, ctx) => ({ actorKind: ctx.actor.kind, actorId: ctx.actor.id }) },
+    ];
+    const runtime = await createRuntime({ store: ":memory:", agents: echoKind, policy, actions: actions() });
+    try {
+      // A legacy first event: startedBy present, startedByKind absent (written before the field existed).
+      const runId = "legacy-run-1";
+      const startedAt = new Date().toISOString();
+      await runtime.store.commit({
+        appends: [
+          {
+            streamId: runStream(runId),
+            expectedVersion: 0,
+            events: [
+              {
+                eventId: crypto.randomUUID(),
+                eventType: "run.started",
+                schemaVersion: 1,
+                occurredAt: startedAt,
+                tenant: "t",
+                correlationId: "legacy-corr",
+                causationId: null,
+                runId,
+                scopeId: "root",
+                payload: { input: {} },
+                metadata: { agent: "agent.kind-echo", agentVersion: "1", startedBy: "legacy-op", standing: "enforcement" },
+              },
+            ],
+          },
+        ],
+        records: [{ collection: "runs", id: runId, expectedVersion: 0, value: { tenant: "t", agent: "agent.kind-echo", correlationId: "legacy-corr", startedBy: "legacy-op", scopeId: "root" } }],
+        outbox: [{ id: `run.execute:${runId}`, topic: "run.execute", payload: { runId } }],
+      });
+      await runtime.idle();
+      const view = await runtime.service.getRun(caller, { runId });
+      expect(view.status).toBe("completed");
+      expect(view.output).toMatchObject({ actorId: "legacy-op" });
+      expect((view.output as { actorKind: string }).actorKind).not.toBe("user");
+    } finally {
+      await runtime.close();
+    }
+  });
+});
+
+describe("startup admission: enforcement required means the policy must answer, and the fact is recorded (SLP)", () => {
+  const digestPolicy = (digest: string): ActionPolicy => ({
+    authorize: ({ action }) =>
+      action === "event.emit" || action === "event.establish"
+        ? { allow: true, reason: `allowed under ${digest}`, policyDigest: digest }
+        : { allow: true, reason: "allowed" },
+  });
+
+  test("a policy that cannot answer event.emit refuses startup under enforcement, and starts fine without it", async () => {
+    const throwing: ActionPolicy = {
+      authorize: ({ action }) => {
+        if (action === "event.emit") throw new Error("unknown action");
+        return { allow: true, reason: "allowed" };
+      },
+    };
+    await expect(createRuntime({ store: ":memory:", agents, policy, actions: throwing, eventAuthority: "enforce" })).rejects.toThrow(/event\.emit/);
+    const off = await createRuntime({ store: ":memory:", agents, policy, actions: throwing });
+    try {
+      expect(off.eventAuthority).toBe("off");
+      expect(await off.store.getRecord("runtime-enforcement", "active")).toBeUndefined();
+    } finally {
+      await off.close();
+    }
+  });
+
+  test("a policy returning no decision for event.establish refuses startup under enforcement", async () => {
+    const silent = {
+      authorize: ({ action }: { action: string }) => (action === "event.establish" ? (undefined as never) : { allow: true, reason: "allowed" }),
+    } as unknown as ActionPolicy;
+    await expect(createRuntime({ store: ":memory:", agents, policy, actions: silent, eventAuthority: "enforce" })).rejects.toThrow(/event\.establish/);
+  });
+
+  test("answering both actions starts the runtime and records one fact carrying the policy digest", async () => {
+    const digest = `sha256:${"a".repeat(64)}`;
+    const runtime = await createRuntime({ store: ":memory:", agents, policy, actions: digestPolicy(digest), eventAuthority: "enforce" });
+    try {
+      expect(runtime.eventAuthority).toBe("enforce");
+      const fact = await runtime.store.getRecord("runtime-enforcement", "active");
+      expect(fact?.value).toMatchObject({ eventAuthority: "enforce", policyDigest: digest });
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("a deny answer is still an answer: deny-by-default starts, with enforcement recorded", async () => {
+    const denyAll: ActionPolicy = { authorize: () => ({ allow: false, reason: "no rule matched" }) };
+    // run.start is denied too, so no run can start; what is proven here is only that startup accepted the answers.
+    const runtime = await createRuntime({ store: ":memory:", agents, policy, actions: denyAll, eventAuthority: "enforce" });
+    try {
+      const fact = await runtime.store.getRecord("runtime-enforcement", "active");
+      expect(fact?.value).toMatchObject({ eventAuthority: "enforce", policyDigest: null });
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("the recorded fact is one record: a restart under a new digest updates it in place", async () => {
+    const store = createMemoryStore();
+    const first = await createRuntime({ store: { store }, agents, policy, actions: digestPolicy(`sha256:${"a".repeat(64)}`), eventAuthority: "enforce" });
+    await first.close();
+    const second = await createRuntime({ store: { store }, agents, policy, actions: digestPolicy(`sha256:${"b".repeat(64)}`), eventAuthority: "enforce" });
+    try {
+      const fact = await store.getRecord("runtime-enforcement", "active");
+      expect(fact?.value).toMatchObject({ policyDigest: `sha256:${"b".repeat(64)}` });
+      const all = await store.listRecords("runtime-enforcement");
+      expect(all).toHaveLength(1);
+    } finally {
+      await second.close();
+    }
+  });
+});
+
+describe("run start context: the first event records what was in progress (SLP)", () => {
+  const inner: AgentDefinition[] = [{ id: "agent.inner", version: "1", run: async () => ({ ok: true }) }];
+  const outer: AgentDefinition[] = [
+    {
+      id: "agent.outer",
+      version: "1",
+      run: async (_input, ctx) => ctx.invoke("recorder.start", { key: "inner-from-run" }),
+    },
+  ];
+  const systemCaller: Caller = { actor: { id: "system", kind: "system" }, tenant: "t" };
+
+  /** A capability whose handler starts a run, as a recording seam does. The runtime is bound after creation. */
+  function harness() {
+    let ref: { service: { startRun: (c: Caller, r: never) => Promise<{ runId: string }> } } | undefined;
+    const component: Component = {
+      id: "recorder",
+      provides: [{ id: "recorder.start", version: "1" }],
+      activate: (fiber) =>
+        fiber.provide({ id: "recorder.start", version: "1" }, async (input, ctx) => {
+          const key = (input as { key: string }).key;
+          const view = await ref!.service.startRun({ actor: { id: "system", kind: "system" }, tenant: ctx.tenant ?? "t" }, { agent: "agent.inner", input: {}, idempotencyKey: key } as never);
+          return { runId: view.runId };
+        }),
+    };
+    return {
+      component,
+      bind: (r: typeof ref) => {
+        ref = r;
+      },
+    };
+  }
+
+  async function startContextOf(store: { readStream: (s: string) => Promise<readonly { metadata?: unknown }[]> }, runId: string) {
+    const events = await store.readStream(runStream(runId));
+    return (events[0]?.metadata as { startContext?: Record<string, unknown> } | null | undefined)?.startContext;
+  }
+
+  test("a run started inside an invocation from a run names the run and the invocation", async () => {
+    const { component, bind } = harness();
+    const runtime = await createRuntime({ store: ":memory:", agents: [...outer, ...inner], policy, actions: actions(), components: [component] });
+    bind(runtime as never);
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.outer", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      const innerRunId = ((await runtime.service.getRun(caller, { runId: view.runId })).output as { runId: string }).runId;
+      const outerStarted = (await runtime.store.readStream(runStream(view.runId)))[0]!;
+      expect(await startContextOf(runtime.store, innerRunId)).toMatchObject({
+        kind: "run-invocation",
+        runId: view.runId,
+        capability: "recorder.start",
+        causationId: outerStarted.eventId,
+      });
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("a run started inside an invocation through the service names the invocation, and no run", async () => {
+    const { component, bind } = harness();
+    const runtime = await createRuntime({ store: ":memory:", agents: inner, policy, actions: actions(), components: [component] });
+    bind(runtime as never);
+    try {
+      const result = (await runtime.service.invoke(caller, { capability: "recorder.start", input: { key: "inner-via-service" } })) as { runId: string };
+      await runtime.idle();
+      const context = await startContextOf(runtime.store, result.runId);
+      expect(context).toMatchObject({ kind: "service-invocation", capability: "recorder.start" });
+      expect(context?.runId).toBeUndefined();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("a run started outside any invocation records no start context", async () => {
+    const runtime = await createRuntime({ store: ":memory:", agents: inner, policy, actions: actions() });
+    try {
+      const view = await runtime.service.startRun(caller, { agent: "agent.inner", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      expect(await startContextOf(runtime.store, view.runId)).toBeUndefined();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("a commit listener never inherits the invocation that caused the commit", async () => {
+    const { component, bind } = harness();
+    const runtime = await createRuntime({ store: ":memory:", agents: [...outer, ...inner], policy, actions: actions(), components: [component] });
+    bind(runtime as never);
+    try {
+      let fired = false;
+      let bRun: Promise<{ runId: string }> | undefined;
+      runtime.store.onCommitted((events) => {
+        for (const e of events) {
+          if (fired || e.eventType !== "run.started") continue;
+          const metadata = e.metadata as { startContext?: unknown } | null;
+          if (!metadata?.startContext) continue;
+          fired = true;
+          bRun = runtime.service.startRun(systemCaller, { agent: "agent.inner", input: {}, idempotencyKey: "listener-b" });
+        }
+      });
+      const view = await runtime.service.startRun(caller, { agent: "agent.outer", input: {}, idempotencyKey: "k" });
+      await runtime.idle();
+      expect(fired).toBe(true);
+      const b = await bRun!;
+      await runtime.idle();
+      expect(await startContextOf(runtime.store, b.runId)).toBeUndefined();
+    } finally {
+      await runtime.close();
+    }
   });
 });
