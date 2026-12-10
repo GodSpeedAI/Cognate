@@ -4,6 +4,7 @@ import type { Json } from "@godspeedai/cognate-events";
 import { type InvocationResult, isUnavailable } from "@godspeedai/cognate-kernel-api";
 import { type AuthorityClaims, type GovernanceEscalation, type Governor, parseTimeoutSeconds } from "./governed-operation.ts";
 import type { Component, ComponentHandle, InvocationContext, InvocationFailure, Kernel, Policy, PolicyDecision, SemanticRef } from "@godspeedai/cognate-kernel-api";
+import { runInCallContext } from "./call-context.ts";
 import { messageOf, toJson } from "./fold.ts";
 
 export interface InvocationOutcome {
@@ -106,7 +107,19 @@ export class Invoker {
         }, milliseconds);
       };
     });
-    const invocation = this.slots.run(slot, () => lease.invoke(request.input, { ...request.context, tenant: request.tenant, signal: controller.signal }));
+    // The call context is the runtime's own record of what was in progress for the provider: a run that its
+    // handler starts names this invocation in its first event. Established here, at dispatch, from the
+    // runtime's context for the call — never from anything the provider or a caller asserts.
+    const callContext = request.context.runId !== undefined
+      ? {
+          kind: "run-invocation" as const,
+          capability: request.capability,
+          runId: request.context.runId,
+          ...(request.context.causationId !== undefined ? { causationId: request.context.causationId } : {}),
+          correlationId: request.context.correlationId,
+        }
+      : { kind: "service-invocation" as const, capability: request.capability, correlationId: request.context.correlationId };
+    const invocation = runInCallContext(callContext, () => this.slots.run(slot, () => lease.invoke(request.input, { ...request.context, tenant: request.tenant, signal: controller.signal })));
     invocation.catch(() => {});
     const result = await Promise.race([invocation, governedDeadline]).finally(() => clearTimeout(timer));
     const provider = this.providerOf(lease.providerId, request.capability);

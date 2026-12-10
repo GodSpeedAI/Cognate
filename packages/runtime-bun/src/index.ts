@@ -19,7 +19,7 @@ export interface ActionPolicy {
   authorize(request: { readonly caller: Caller; readonly action: "run.start" | "run.cancel" | "continuation.resume" | "continuation.cancel" | "run.state.update" | "thread.state.read" | "thread.state.update" | "observation.record" | "remote.offer.publish" | "remote.offer.list" | "remote.offer.revoke" | "remote.offer.invoke" | "assignment.interrupt" | "assignment.resume" | "assignment.spend" | "event.emit" | "event.establish"; readonly resource: string;
     /** The agent that appended, for an emission decision: a fact the caller cannot hold about itself. */
     readonly agent?: string;
-  }): { readonly allow: boolean; readonly reason: string };
+  }): { readonly allow: boolean; readonly reason: string; /** The installed policy's own digest, when it carries one; recorded with the enforcement fact at startup. */ readonly policyDigest?: string };
 }
 
 export interface CognitionOptions {

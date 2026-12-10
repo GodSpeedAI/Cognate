@@ -59,10 +59,13 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
   const started = events[0]!;
   // The principal the runtime recorded for this run, folded from its first committed event. This is the one
   // identity the agent cannot supply: `append` seals every event with it, and producer authority is decided
-  // against it rather than against anything a payload or a caller claims.
+  // against it rather than against anything a payload or a caller claims. A first event with no usable kind
+  // (recorded before the field existed, or carrying a kind this runtime does not know) never resumes as a
+  // user: unknown provenance does not become human authority, so it resumes as an agent.
+  const recordedKind = field<string>(meta(started), "startedByKind");
   const recordedActor: Principal = {
     id: view.startedBy,
-    kind: (field<string>(meta(started), "startedByKind") ?? "user") as Principal["kind"],
+    kind: (recordedKind === "user" || recordedKind === "agent" || recordedKind === "service" || recordedKind === "system" ? recordedKind : "agent") as Principal["kind"],
   };
   // An interrupted assignment is paused: nothing runs until `resumeAssignment` records the resume (WP-23).
   const bound = assignmentOf(started) !== undefined;
