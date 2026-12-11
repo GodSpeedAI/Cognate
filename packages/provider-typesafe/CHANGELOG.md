@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-typesafe-v0.20.0...cognate-provider-typesafe-v0.21.0) (2026-12-11)
+
+
+### Miscellaneous Chores
+
+* **cognate-provider-typesafe:** Synchronize cognate SDK packages versions
+
 ## [0.20.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-typesafe-v0.19.0...cognate-provider-typesafe-v0.20.0) (2026-12-11)
 
 
