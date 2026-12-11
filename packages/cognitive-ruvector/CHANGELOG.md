@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-cognitive-ruvector-v0.19.0...cognate-cognitive-ruvector-v0.20.0) (2026-12-11)
+
+
+### Miscellaneous Chores
+
+* **cognate-cognitive-ruvector:** Synchronize cognate SDK packages versions
+
 ## [0.19.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-cognitive-ruvector-v0.18.0...cognate-cognitive-ruvector-v0.19.0) (2026-12-10)
 
 
