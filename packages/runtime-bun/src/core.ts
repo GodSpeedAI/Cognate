@@ -3,7 +3,7 @@ import type { ArtifactService } from "@godspeedai/cognate-artifacts";
 import type { ContinuationService } from "@godspeedai/cognate-continuations";
 import type { DurableStore, Json, OutboxIntent } from "@godspeedai/cognate-events";
 import type { Kernel, Principal } from "@godspeedai/cognate-kernel-api";
-import type { AgentDefinition } from "@godspeedai/cognate-runtime-api";
+import type { AgentDefinition, AssignmentAdmission } from "@godspeedai/cognate-runtime-api";
 import type { Invoker } from "./invoker.ts";
 import type { Governor } from "./governed-operation.ts";
 import type { PendingEvent } from "./index.ts";
@@ -33,6 +33,10 @@ export interface Core {
   readonly outboxFor: (event: PendingEvent) => readonly OutboxIntent[];
   /** Trusted admitted-state resolver for approved criterion bindings (RuntimeOptions.criterionBindingResolver). */
   readonly criterionBindingResolver?: CriterionBindingResolver;
+  /** Trusted SEA assignment admission for assigned starts (RuntimeOptions.seaAssignmentAdmission, #120): when an
+   * assigned start carries `assignmentLinkId`, startRunCore re-verifies it here and synthesizes `verified_assignment`
+   * before the binding freeze. Absent: an assigned start is refused fail-closed. */
+  readonly seaAssignmentAdmission?: AssignmentAdmission;
   /** Abort controllers of executions in progress, by run id (cancellation aborts `RunContext.signal`). */
   readonly controllers: Map<string, AbortController>;
   /** Stops cooperative execution without cancelling its durable objective. */

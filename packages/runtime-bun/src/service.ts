@@ -2,12 +2,12 @@
 import { randomUUID } from "node:crypto";
 import type { ContinuationRecord, TransitionOutcome } from "@godspeedai/cognate-continuations";
 import { CommitDeadlineError, ConcurrencyError, fingerprint, IdempotencyMismatchError, readProjectionSnapshot, RecordConflictError, type CommitRequest, type Json, type StoredEvent } from "@godspeedai/cognate-events";
-import { applyStateUpdate, AssignmentRefusedError, caseContextIssues, type Caller, spendOf, validateAssignment, type ContinuationView, foldState, type ObservationInput, type ObservationView, RLM_AGENT_ID, type RunView, type RuntimeService, ServiceError, type ServiceErrorCode, StatePatchError } from "@godspeedai/cognate-runtime-api";
+import { applyStateUpdate, AssignmentRefusedError, caseContextIssues, type Caller, spendOf, synthesizeVerifiedAssignment, validateAssignment, verifiedAssignmentMatches, type ContinuationView, foldState, type ObservationInput, type ObservationView, RLM_AGENT_ID, type RunView, type RuntimeService, ServiceError, type ServiceErrorCode, StatePatchError } from "@godspeedai/cognate-runtime-api";
 import { acceptLifecycleEvent, settleTerminalRun, finalizeStoppedRun, APPEND_MAX_ATTEMPTS, appendBackoffMs, assignmentMetadata, ASSIGNMENTS, foldAssignment, lifecycleEvent, readLifecycle } from "./assignment.ts";
 import type { Core } from "./core.ts";
 import { buildControlEvents, controlEnvelope, decide, execute, readParent, Refusal, requestFingerprint, RLM_PROTOCOL, rlmControlStream, structuredKey, type AdmitFacts, type Attempt, type ParentState } from "./rlm-invocation.ts";
 import type { ActionName, GovernedResult } from "./governed-operation.ts";
-import { approvedFieldsEqual, canonicalApprovedBinding, validateAdmissionBinding, type AdmissionBinding, type ApprovedCriterionBinding } from "./criterion-binding.ts";
+import { approvedFieldsEqual, canonicalApprovedBinding, validateAdmissionBinding, type AdmissionBinding, type ApprovedCriterionBinding, type RecordRef } from "./criterion-binding.ts";
 import { currentCallContext, startContextMetadata } from "./call-context.ts";
 import { assignmentControlStream, foldRun, isTerminal, observationStream, RUN_EXECUTE_TOPIC, RUNS, runStateStream, runStream, threadStateStream, toJson } from "./fold.ts";
 
@@ -89,6 +89,30 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
         const issues = caseContextIssues(caseContext);
         if (issues.length) throw new ServiceError("invalid_argument", `invalid caseContext: ${issues.join("; ")}`);
       }
+      // WP-23 runtime admission (#120, R2/R3): an assigned start (`assignmentLinkId` present) is
+      // re-verified here, in the runtime composition, against SEA before any binding is frozen —
+      // regardless of correlation. The ref is rebuilt from the validated assignment/caseContext and
+      // the claimed link id; the verified delegation must name this caller, tenant, link and an
+      // unexpired link whose expiry is exactly the claimed `linkExpiresAt`. On success the
+      // `verified_assignment` RecordRef is synthesized from the served binding (R1) — never from
+      // the payload — and merged into the host resolver's approved parts below. Without a
+      // configured verifier the claim is unverified and the start is refused fail-closed.
+      let verifiedAssignment: RecordRef | undefined;
+      if (request.assignmentLinkId !== undefined && !rlmAdmission) {
+        const deny = () => new ServiceError("permission_denied", "assignment admission denied");
+        if (!core.seaAssignmentAdmission || !assignment || !caseContext) throw deny();
+        const ref = { caseId: assignment.case_id, assignmentId: assignment.assignment_id, episodeRef: assignment.episode_ref, linkId: request.assignmentLinkId };
+        let verified: Awaited<ReturnType<NonNullable<Core["seaAssignmentAdmission"]>["verify"]>>;
+        try {
+          verified = await core.seaAssignmentAdmission.verify(caller, ref);
+        } catch {
+          throw deny();
+        }
+        if (!verifiedAssignmentMatches(ref, caller, verified, Date.now()) || verified.expiresAt !== request.linkExpiresAt) throw deny();
+        const synthesized = synthesizeVerifiedAssignment(verified);
+        if (!synthesized) throw deny();
+        verifiedAssignment = synthesized;
+      }
       const rlmDecision = rlmAdmission
         ? decide(
             rlmAdmission.state,
@@ -118,6 +142,16 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
           throw new ServiceError("unavailable", `criterion binding could not be resolved from admitted state: ${error instanceof Error ? error.message : String(error)}`);
         }
         if (!approvedBinding && caseContext) throw new ServiceError("failed_precondition", "admission_binding_missing: no approved criterion binding in admitted state for this managed start; the start is refused");
+        if (approvedBinding && verifiedAssignment) {
+          // Runtime-composed approved parts (#120): the host resolver supplies the criterion parts;
+          // the runtime stamps `verified_assignment` from its own SEA verification. A host-supplied
+          // ref that disagrees is a claim against the runtime's fact and refuses fail-closed.
+          const host = approvedBinding.verified_assignment;
+          if (host && (host.owner !== verifiedAssignment.owner || host.kind !== verifiedAssignment.kind || host.identity !== verifiedAssignment.identity || host.revision !== verifiedAssignment.revision)) {
+            throw new ServiceError("failed_precondition", "admission_binding_mismatch: the host resolver's verified_assignment disagrees with the runtime-verified SEA binding");
+          }
+          approvedBinding = { ...approvedBinding, verified_assignment: verifiedAssignment };
+        }
         if (approvedBinding) {
           admissionBinding = { ...approvedBinding, invocation_id: runId, attempt_id: `attempt-${runId}` };
           const defect = validateAdmissionBinding(admissionBinding);
@@ -140,14 +174,18 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       // store cannot answer the probe rather than silently skipping the guard.
       const legacyRunStartScope = `${caller.tenant}:${caller.actor.id}:run.start`;
       const epochRunStartScope = `${caller.tenant}:${caller.actor.id}:run.start.v2`;
-      const runStartScope = approvedBinding ? epochRunStartScope : legacyRunStartScope;
-      const otherRunStartScope = approvedBinding ? legacyRunStartScope : epochRunStartScope;
+      // Bound for epoch (#120 R4): an approved binding OR a runtime-verified assignment commits
+      // under epoch-v2; the fingerprint below carries `assignmentLinkId` and, when merged, the
+      // canonical approved binding including `verified_assignment`.
+      const boundForEpoch = approvedBinding !== undefined || verifiedAssignment !== undefined;
+      const runStartScope = boundForEpoch ? epochRunStartScope : legacyRunStartScope;
+      const otherRunStartScope = boundForEpoch ? legacyRunStartScope : epochRunStartScope;
       if (!store.getIdempotency) {
         throw new ServiceError("failed_precondition", `legacy_idempotency_replay_rejected: the store does not implement getIdempotency, so the run.start epoch guard cannot be applied; refusing fail-closed across the epoch boundary (Q50)`);
       }
       const crossEpoch = await store.getIdempotency(otherRunStartScope, request.idempotencyKey);
       if (crossEpoch) {
-        throw new ServiceError("failed_precondition", `legacy_idempotency_replay_rejected: idempotency key ${request.idempotencyKey} already has a ${approvedBinding ? "pre-epoch" : "epoch-v2"} run.start record under scope ${otherRunStartScope}; bound starts commit under run.start.v2 and unbound starts under run.start, and a replay across the epoch boundary is never reinterpreted as a new execution — use a new idempotency key`);
+        throw new ServiceError("failed_precondition", `legacy_idempotency_replay_rejected: idempotency key ${request.idempotencyKey} already has a ${boundForEpoch ? "pre-epoch" : "epoch-v2"} run.start record under scope ${otherRunStartScope}; bound starts commit under run.start.v2 and unbound starts under run.start, and a replay across the epoch boundary is never reinterpreted as a new execution — use a new idempotency key`);
       }
       // The run's scope: the identifier its events, memory and artifacts are scoped to, established here from the
       // caller's declaration and recorded with the run. Omitted, it is the runtime's own scope, which is exactly
@@ -170,7 +208,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
         // it appends, so no in-run claim can move it.
         ...(admissionBinding ? { admissionBinding: (startDecision.criterionBinding ?? admissionBinding) as unknown as Json } : {}),
         // The brief is content: it goes in the erasable `run.started` payload, never metadata (see assignmentOf).
-        ...(assignment ? { assignment: (({ brief: _brief, ...binding }) => binding)(assignment) as unknown as Json, ...(request.linkExpiresAt !== undefined ? { linkExpiresAt: request.linkExpiresAt } : {}), ...(request.assignmentLinkId !== undefined ? { assignmentLinkId: request.assignmentLinkId } : {}) } : {}),
+        ...(assignment ? { assignment: (({ brief: _brief, ...binding }) => binding)(assignment) as unknown as Json, ...(request.linkExpiresAt !== undefined ? { linkExpiresAt: request.linkExpiresAt } : {}), ...(request.assignmentLinkId !== undefined ? { assignmentLinkId: request.assignmentLinkId } : {}), ...(verifiedAssignment ? { verifiedAssignment: verifiedAssignment as unknown as Json } : {}) } : {}),
       };
       // Pre-assign the id so the outbox hook can derive intents that commit atomically with the event (same path as executor events).
       const startedEvent = {
@@ -201,7 +239,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
               occurredAt: payload.at,
               causationId: i === 0 ? startedId : ids[0]!,
               payload: payload as unknown as Json,
-              metadata: { ...(caseContext ? { caseContext: startedMetadata.caseContext } : {}), ...(admissionBinding ? { admissionBinding: (startDecision.criterionBinding ?? admissionBinding) as unknown as Json } : {}), ...assignmentMetadata(payload.event), standing: "enforcement" },
+              metadata: { ...(caseContext ? { caseContext: startedMetadata.caseContext } : {}), ...(admissionBinding ? { admissionBinding: (startDecision.criterionBinding ?? admissionBinding) as unknown as Json } : {}), ...(request.assignmentLinkId !== undefined ? { assignmentLinkId: request.assignmentLinkId } : {}), ...(verifiedAssignment ? { verifiedAssignment: verifiedAssignment as unknown as Json } : {}), ...assignmentMetadata(payload.event), standing: "enforcement" },
             }));
           })()
         : [];
@@ -216,7 +254,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
             scope: runStartScope,
             key: request.idempotencyKey,
             // `state` is part of the fingerprint: reusing a key with a different seed is a different request.
-            fingerprint: fingerprint({ agent: request.agent, input: request.input, correlationId: request.correlationId ?? null, state: request.state ?? null, ...(request.caseContext ? { caseContext: request.caseContext as unknown as Json } : {}), ...(assignment ? { assignment: assignment as unknown as Json, linkExpiresAt: request.linkExpiresAt ?? null } : {}), ...(request.assignmentLinkId !== undefined ? { assignmentLinkId: request.assignmentLinkId } : {}), ...(approvedBinding ? { admissionBinding: canonicalApprovedBinding(approvedBinding) as unknown as Json } : {}) }),
+            fingerprint: fingerprint({ agent: request.agent, input: request.input, correlationId: request.correlationId ?? null, state: request.state ?? null, ...(request.caseContext ? { caseContext: request.caseContext as unknown as Json } : {}), ...(assignment ? { assignment: assignment as unknown as Json, linkExpiresAt: request.linkExpiresAt ?? null } : {}), ...(request.assignmentLinkId !== undefined ? { assignmentLinkId: request.assignmentLinkId } : {}), ...(approvedBinding ? { admissionBinding: canonicalApprovedBinding(approvedBinding) as unknown as Json } : {}), ...(verifiedAssignment && !approvedBinding ? { verifiedAssignment: verifiedAssignment as unknown as Json } : {}) }),
           },
           appends: [
             {
@@ -250,7 +288,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
                         payload: { snapshot: request.state },
                         // Seeded in the start commit by the runtime on the validated caller's behalf:
                         // enforcement standing, and the bound run's frozen binding when there is one.
-                        metadata: { source: "caller", actor: caller.actor.id, ...(admissionBinding ? { admissionBinding: (startDecision.criterionBinding ?? admissionBinding) as unknown as Json } : {}), standing: "enforcement" },
+                        metadata: { source: "caller", actor: caller.actor.id, ...(admissionBinding ? { admissionBinding: (startDecision.criterionBinding ?? admissionBinding) as unknown as Json } : {}), ...(verifiedAssignment ? { verifiedAssignment: verifiedAssignment as unknown as Json } : {}), standing: "enforcement" },
                       },
                     ],
                   },

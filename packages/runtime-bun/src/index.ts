@@ -2,7 +2,7 @@ import type { CognitiveIndex, Embedder, IndexDocument } from "@godspeedai/cognat
 import type { DurableStore, Json, NewEvent, OutboxIntent, StoredEvent } from "@godspeedai/cognate-events";
 import type { Component, Kernel, Policy, Principal } from "@godspeedai/cognate-kernel-api";
 import type { Projection } from "@godspeedai/cognate-projections";
-import type { AgentDefinition, AssignmentService, Caller, RuntimeService, RunView } from "@godspeedai/cognate-runtime-api";
+import type { AgentDefinition, AssignmentAdmission, AssignmentService, Caller, RuntimeService, RunView } from "@godspeedai/cognate-runtime-api";
 import type { GovernanceOptions } from "./governed-operation.ts";
 import type { CriterionBindingResolver } from "./criterion-binding.ts";
 import { startRuntime } from "./runtime.ts";
@@ -79,6 +79,18 @@ export interface RuntimeOptions {
    * admission (wp23) is the host resolver's input, not a second mechanism here.
    */
   readonly criterionBindingResolver?: CriterionBindingResolver;
+  /**
+   * Trusted SEA assignment admission for assigned starts (#120, WP-23). When a start carries
+   * `assignmentLinkId`, the runtime re-verifies the exact link against SEA (`assignment_binding_get`,
+   * via this port) before the criterion binding is frozen, and synthesizes `verified_assignment`
+   * from the served binding (identity = Case Assignment id, revision = `binding_digest`) — never
+   * from the request payload. The synthesized ref is merged into the host resolver's approved
+   * parts (a host-supplied `verified_assignment` that disagrees is refused). A start carrying
+   * `assignmentLinkId` without this port configured is refused fail-closed. With no
+   * `criterionBindingResolver`, a verified assignment alone admits the start (standalone posture)
+   * and freezes `verifiedAssignment` on `run.started` outside any admission binding.
+   */
+  readonly seaAssignmentAdmission?: AssignmentAdmission;
   readonly agents: readonly AgentDefinition[];
   /** Capability-providing components mounted in the root scope. */
   readonly components?: readonly Component[];

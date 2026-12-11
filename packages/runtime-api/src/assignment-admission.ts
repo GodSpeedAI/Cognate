@@ -3,10 +3,29 @@ import type { Json } from "@godspeedai/cognate-events";
 import type { Assignment } from "./assignment.ts";
 import type { Caller, CaseContext, SeaAssignmentRef } from "./types.ts";
 
+/**
+ * The `verified_assignment` RecordRef synthesized from a verified SEA binding read (#120, R1):
+ * `owner` is the issuing namespace (`sea-forge`, per the frozen admission-binding vectors),
+ * `kind` is `case_assignment`, `identity` is the Case Assignment id and `revision` is the
+ * binding's `binding_digest` — both verbatim from the SEA `assignment_binding_get` answer,
+ * never from a client payload. SEA's joined read carries no `owner` member, so the owner is
+ * the fixed issuer namespace, not a read field.
+ */
+export interface VerifiedAssignmentRef {
+  readonly owner: string;
+  readonly kind: string;
+  readonly identity: string;
+  readonly revision: string;
+}
+
 export interface VerifiedAssignmentDelegation extends SeaAssignmentRef {
   readonly tenant: string;
   readonly delegate: Caller["actor"];
   readonly expiresAt: string;
+  /** SHA-256 hex digest of the SEA binding record (`binding_digest`), when the provider serves it. */
+  readonly bindingDigest?: string;
+  /** The synthesized `verified_assignment` RecordRef, when the provider serves it. */
+  readonly verifiedAssignment?: VerifiedAssignmentRef;
 }
 
 export interface ResolvedAssignment {
@@ -27,6 +46,22 @@ export interface AssignmentAdmission {
   readonly verify: (caller: Caller, ref: SeaAssignmentRef) => Promise<VerifiedAssignmentDelegation | undefined>;
   /** Resolve the exact link to authoritative assignment, context, run target and agent input. */
   readonly lookup: (caller: Caller, ref: SeaAssignmentRef) => Promise<ResolvedAssignment | undefined>;
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/**
+ * Synthesize the `verified_assignment` RecordRef from a verified delegation (R1): identity and
+ * revision are taken verbatim from the delegation SEA served (the Case Assignment id and the
+ * binding digest), never from a client payload. A provider-supplied ref that disagrees with the
+ * synthesis, or a missing/malformed digest, yields undefined — the caller refuses fail-closed.
+ */
+export function synthesizeVerifiedAssignment(verified: VerifiedAssignmentDelegation | undefined): VerifiedAssignmentRef | undefined {
+  if (!verified || !verified.bindingDigest || !SHA256_HEX.test(verified.bindingDigest)) return undefined;
+  const synthesized: VerifiedAssignmentRef = { owner: "sea-forge", kind: "case_assignment", identity: verified.assignmentId, revision: verified.bindingDigest };
+  const supplied = verified.verifiedAssignment;
+  if (supplied && (supplied.owner !== synthesized.owner || supplied.kind !== synthesized.kind || supplied.identity !== synthesized.identity || supplied.revision !== synthesized.revision)) return undefined;
+  return synthesized;
 }
 
 export function validAssignmentRef(ref: SeaAssignmentRef): boolean {
