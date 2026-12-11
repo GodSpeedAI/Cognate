@@ -19,7 +19,11 @@ interface ServedBinding {
   readonly link: { readonly link_id: string; readonly delegate: string; readonly delegator: string; readonly expires_at: string };
   readonly world_ref: string;
   readonly episode_kind: "evaluated" | "exploratory";
+  /** SHA-256 over the binding's members: the `verified_assignment` revision verbatim (R1). */
+  readonly binding_digest: string;
 }
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 export interface SeaAdmissionOptions {
   /** Unix-socket path of the SEA cell's SFWP channel. */
@@ -115,7 +119,8 @@ export function seaAssignmentAdmission(options: SeaAdmissionOptions): Assignment
       typeof served.link !== "object" || served.link === null ||
       typeof served.link.delegate !== "string" || typeof served.link.expires_at !== "string" ||
       typeof served.world_ref !== "string" ||
-      (served.episode_kind !== "evaluated" && served.episode_kind !== "exploratory")
+      (served.episode_kind !== "evaluated" && served.episode_kind !== "exploratory") ||
+      typeof served.binding_digest !== "string" || !SHA256_HEX.test(served.binding_digest)
     ) {
       return undefined;
     }
@@ -143,6 +148,8 @@ export function seaAssignmentAdmission(options: SeaAdmissionOptions): Assignment
         tenant: caller.tenant,
         delegate: { id: served.link.delegate, kind: "agent" as const },
         expiresAt: served.link.expires_at,
+        bindingDigest: served.binding_digest,
+        verifiedAssignment: { owner: "sea-forge", kind: "case_assignment", identity: ref.assignmentId, revision: served.binding_digest },
       };
     },
     async lookup(caller, ref) {
@@ -167,4 +174,36 @@ export function seaAssignmentAdmission(options: SeaAdmissionOptions): Assignment
       };
     },
   };
+}
+
+/** Env names mirroring `governanceFromEnv` (runtime-bun `governance-env.ts`): same socket and actor variables. */
+export const ENV_SEA_ASSIGNMENT_SOCKET = "COGNATE_SEA_FORGE_SOCKET";
+export const ENV_SEA_ASSIGNMENT_ACTOR = "COGNATE_SEA_FORGE_ACTOR";
+export const ENV_SEA_ASSIGNMENT_SEMANTIC_REF = "COGNATE_SEMANTIC_REF";
+
+/**
+ * Build the production provider from the environment (the standalone composition root's wiring,
+ * #120 R8 Cognate half). No socket set: `undefined` — assigned starts then fail closed, exactly
+ * as when no admission is configured. A socket set without a semantic ref is a misconfiguration
+ * and throws rather than guessing. The principal defaults as in `governanceFromEnv`
+ * (`cognate-service`/`service`); it must name an actor SEA entitles to read the binding (the
+ * link's delegate or delegator).
+ */
+export function seaAssignmentAdmissionFromEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  options: { readonly semanticRef?: string; readonly role?: string; readonly tenantOf?: SeaAdmissionOptions["tenantOf"]; readonly deadlineMs?: number } = {},
+): AssignmentAdmission | undefined {
+  const endpoint = env[ENV_SEA_ASSIGNMENT_SOCKET]?.trim();
+  if (!endpoint) return undefined;
+  const semanticRef = options.semanticRef ?? env[ENV_SEA_ASSIGNMENT_SEMANTIC_REF]?.trim();
+  if (!semanticRef) throw new Error(`${ENV_SEA_ASSIGNMENT_SEMANTIC_REF} (or options.semanticRef) is required when ${ENV_SEA_ASSIGNMENT_SOCKET} is set for SEA assignment admission; refusing to guess`);
+  const actorId = env[ENV_SEA_ASSIGNMENT_ACTOR]?.trim() || "cognate-service";
+  return seaAssignmentAdmission({
+    endpoint,
+    principal: { actorId, role: "service" },
+    semanticRef,
+    ...(options.role ? { role: options.role } : {}),
+    ...(options.tenantOf ? { tenantOf: options.tenantOf } : {}),
+    ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+  });
 }

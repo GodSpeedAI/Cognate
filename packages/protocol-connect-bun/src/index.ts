@@ -7,7 +7,7 @@ import { createConnectTransport } from "@connectrpc/connect-web";
 import { registerRuntimeService } from "@godspeedai/cognate-protocol-connect";
 import type { AssignmentAdmission, Caller, RuntimeService } from "@godspeedai/cognate-runtime-api";
 
-export { seaAssignmentAdmission } from "./sea-admission.ts";
+export { seaAssignmentAdmission, seaAssignmentAdmissionFromEnv, ENV_SEA_ASSIGNMENT_SOCKET, ENV_SEA_ASSIGNMENT_ACTOR, ENV_SEA_ASSIGNMENT_SEMANTIC_REF } from "./sea-admission.ts";
 export type { SeaAdmissionOptions } from "./sea-admission.ts";
 
 export interface ServeOptions {

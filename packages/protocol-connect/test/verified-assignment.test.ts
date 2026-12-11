@@ -72,11 +72,14 @@ test("verified Connect start reaches the real assignment lifecycle", async () =>
   const actual = parsed.value;
   const actualRef = { linkId: "link-original", caseId: actual.case_id, assignmentId: actual.assignment_id, episodeRef: actual.episode_ref };
   const actualContext = { worldRef: `world:fde-sop@sha256:${"a".repeat(64)}`, semanticRef: "fde-sop.work::Task", caseId: actual.case_id, planItemId: actual.step_id, role: "executor", kind: "evaluated" as const };
-  const runtime = await createRuntime({ store: ":memory:", agents: [{ id: "agent.quick", version: "1", run: async () => ({ done: true }) }], policy: { authorize: () => ({ allow: true, policyId: "test", reason: "ok" }) }, actions: { authorize: () => ({ allow: true, reason: "ok" }) } });
-  const transport = createRouterTransport((router) => registerRuntimeService(router, runtime.service, { authenticate: devTokenAuthenticator, maxJsonDepth: 32, assignmentAdmission: {
-    verify: async () => ({ ...actualRef, tenant: caller.tenant, delegate: caller.actor, expiresAt: verified.expiresAt }),
+  // One admission serves both seams (#120 R2): the protocol layer resolves the payload; the
+  // runtime re-verifies in startRunCore and freezes the synthesized `verified_assignment`.
+  const admission = {
+    verify: async () => ({ ...actualRef, tenant: caller.tenant, delegate: caller.actor, expiresAt: verified.expiresAt, bindingDigest: "d".repeat(64), verifiedAssignment: { owner: "sea-forge", kind: "case_assignment", identity: actualRef.assignmentId, revision: "d".repeat(64) } }),
     lookup: async () => ({ assignment: actual, caseContext: actualContext, agent: "agent.quick", input: { brief: fixture.default.brief } }),
-  } }));
+  };
+  const runtime = await createRuntime({ store: ":memory:", agents: [{ id: "agent.quick", version: "1", run: async () => ({ done: true }) }], policy: { authorize: () => ({ allow: true, policyId: "test", reason: "ok" }) }, actions: { authorize: () => ({ allow: true, reason: "ok" }) }, seaAssignmentAdmission: admission });
+  const transport = createRouterTransport((router) => registerRuntimeService(router, runtime.service, { authenticate: devTokenAuthenticator, maxJsonDepth: 32, assignmentAdmission: admission }));
   try {
     const remote = createRemoteRuntimeService(transport, devToken);
     const run = await remote.startRun(caller, { agent: "caller-chosen", input: { brief: "forged" }, idempotencyKey: "real", assignmentRef: actualRef });
@@ -84,7 +87,9 @@ test("verified Connect start reaches the real assignment lifecycle", async () =>
     expect(view.assignment).toEqual(actual);
     const events = [];
     for await (const event of runtime.service.events(caller, { runId: run.runId })) events.push(event);
-    expect(events[0]?.metadata).toMatchObject({ assignmentLinkId: actualRef.linkId });
+    expect(events[0]?.metadata).toMatchObject({ assignmentLinkId: actualRef.linkId, verifiedAssignment: { owner: "sea-forge", kind: "case_assignment", identity: actualRef.assignmentId, revision: "d".repeat(64) } });
+    // No correlation was supplied on the wire: the runtime generated one (R3, no proto change).
+    expect(run.correlationId).toBeTruthy();
     expect(run.agent).toBe("agent.quick");
     expect(run.input).toEqual({ brief: fixture.default.brief });
     expect(view.events.slice(0, 2).map((event) => event.event)).toEqual(["issued", "started"]);

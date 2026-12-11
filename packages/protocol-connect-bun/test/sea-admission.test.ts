@@ -84,6 +84,8 @@ describe("seaAssignmentAdmission", () => {
     expect(verified).toMatchObject({
       linkId: ref.linkId, caseId: ref.caseId, assignmentId: ref.assignmentId, episodeRef,
       tenant: "case-0001", delegate, expiresAt: "2099-01-01T00:00:00Z",
+      bindingDigest: "ab".repeat(32),
+      verifiedAssignment: { owner: "sea-forge", kind: "case_assignment", identity: ref.assignmentId, revision: "ab".repeat(32) },
     });
 
     const resolved = await admission.lookup(caller, ref);

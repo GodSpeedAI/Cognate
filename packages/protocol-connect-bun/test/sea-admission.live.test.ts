@@ -114,16 +114,20 @@ describe.skipIf(!LIVE)("joined WP-23 journey: assigned starts admitted from a li
         return { recorded: true };
       },
     };
+    // One provider instance serves both seams: the protocol layer resolves the payload, and the
+    // runtime re-verifies in startRunCore before freezing `verified_assignment` (#120 R2).
+    const admission = seaAssignmentAdmission({ endpoint: cell.socket, principal: cell.principal, semanticRef });
     runtime = await createRuntime({
       store: ":memory:",
       policy: { authorize: () => ({ allow: true, policyId: "p", reason: "ok" }) },
       actions: { authorize: () => ({ allow: true, reason: "ok" }) },
       agents: [agent],
+      seaAssignmentAdmission: admission,
     });
     server = serveRuntime({
       service: runtime.service,
       authenticate,
-      assignmentAdmission: seaAssignmentAdmission({ endpoint: cell.socket, principal: cell.principal, semanticRef }),
+      assignmentAdmission: admission,
     });
     remote = createRemoteRuntimeService(connectTransport(server.url), bearer);
   });
