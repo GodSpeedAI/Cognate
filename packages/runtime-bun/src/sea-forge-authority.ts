@@ -545,8 +545,134 @@ export type CriterionDecisionResult =
   | { readonly kind: "decision"; readonly decision: CriterionDecisionReport }
   | { readonly kind: "refused"; readonly refusal: CriterionDecisionRefusalReport };
 
+/** Why one predeclared comparison opportunity is excluded from a frozen rule's usable inputs (SEA-Forge wire terms). */
+export type ComparisonExclusionReason = "refused" | "failed" | "incomplete" | "inconclusive" | "missing_pair" | "budget_exhausted" | "ineligible";
+
+/** One recorded exclusion: the opportunity, its declared unit, the reason and a bounded detail. */
+export interface ComparisonExclusion {
+  readonly opportunity: string;
+  readonly unit: string;
+  readonly reason: ComparisonExclusionReason;
+  readonly detail: string;
+}
+
+/** The frozen rule and its approved parameters, tagged `rule` exactly as SEA-Forge's `Rule` serde spells it. */
+export type ExperimentRule =
+  | { readonly rule: "paired_noninferiority"; readonly margin: number; readonly level: number; readonly seed: number; readonly resamples: number; readonly min_tasks: number }
+  | { readonly rule: "static_ratio"; readonly max: number }
+  | { readonly rule: "regression_majority"; readonly min_passes: number; readonly repeats: number }
+  | { readonly rule: "reference_match"; readonly source_sha256: string }
+  | { readonly rule: "fields_present"; readonly required: readonly string[] }
+  | { readonly rule: "human_judgment"; readonly reviewer: string };
+
+/** The frozen experiment declaration (SEA-Forge's `ExperimentDeclaration`, wire names verbatim). */
+export interface ExperimentDeclaration {
+  readonly version: string;
+  readonly comparison: RecordRef;
+  readonly task: RecordRef;
+  readonly contract: RecordRef;
+  readonly baseline: string;
+  readonly intervention: string;
+  readonly scoring_command: string;
+  readonly repeats: number;
+  readonly allocation: string;
+  readonly eligibility: string;
+  readonly rule: ExperimentRule;
+  readonly observable_property: string;
+  readonly comparison_conditions: readonly string[];
+  readonly budget: number;
+  readonly independent_unit: string;
+}
+
+/** One arm pair's result for one paired task; `null` is a missing round. */
+export interface PairedResult {
+  readonly task_id: string;
+  readonly baseline_passed: boolean | null;
+  readonly candidate_passed: boolean | null;
+}
+
+/** One regression task's recorded rounds. */
+export interface RegressionTask {
+  readonly task_id: string;
+  readonly passes: number | null;
+  readonly repeats: number | null;
+}
+
+/** A rule decision in SEA-Forge's wire terms: a bare disposition, or an `unresolved` naming what was missing. */
+export type ComparisonRuleDecision =
+  | "supported"
+  | "contradicted"
+  | { readonly unresolved: { readonly missing: readonly string[] } };
+
+/** A declared reviewer's judgment, as an input to the `human_judgment` rule. */
+export interface HumanJudgment {
+  readonly reviewer: string;
+  readonly decision: ComparisonRuleDecision;
+}
+
+/** The linked inputs a frozen rule evaluates, tagged `kind` exactly as SEA-Forge's `ComparisonInputs` serde spells each variant. */
+export type ComparisonInputs =
+  | { readonly kind: "paired"; readonly pairs: readonly PairedResult[] }
+  | { readonly kind: "static"; readonly baseline: number | null; readonly candidate: number | null }
+  | { readonly kind: "regression"; readonly tasks: readonly RegressionTask[] }
+  | { readonly kind: "reference"; readonly quote: string | null; readonly document_utf8: string | null }
+  | { readonly kind: "fields"; readonly document: unknown }
+  | { readonly kind: "human"; readonly judgment: HumanJudgment | null };
+
+/**
+ * The comparison evidence presented with a settle call (SEA-Forge#228), mirroring SEA-Forge's frozen
+ * `ComparisonRequest` serde field names exactly: the frozen declaration, its pinned digest, the
+ * criterion digest bound at allow, the linked rule inputs, any recorded exclusions and the lineage
+ * to the settled rounds. SEA-Forge judges it against the criterion admitted at allow and the frozen
+ * declaration; Cognate sends it verbatim and does not pre-judge digests, links or rule inputs —
+ * SEA-Forge's own refusal is surfaced instead. Fields SEA-Forge's serde defaults may be omitted.
+ */
+export interface ComparisonEvidenceChain {
+  readonly declaration: ExperimentDeclaration;
+  readonly declaration_digest: ClaimedDigest;
+  readonly criterion_digest: ClaimedDigest;
+  readonly inputs: ComparisonInputs;
+  readonly budget_exhausted?: boolean;
+  readonly exclusions?: readonly ComparisonExclusion[];
+  readonly lineage?: readonly RecordRef[];
+  readonly eligible?: boolean;
+}
+
+/** The accounting outcome of one comparison, in SEA-Forge's wire terms. */
+export type ComparisonOutcome = "supported" | "contradicted" | "unresolved" | "refused" | "failed" | "incomplete" | "inconclusive" | "ineligible";
+
+/** SEA-Forge's comparison settlement as returned alongside a settlement receipt (the route's wire projection, field names verbatim). */
+export interface ComparisonSettlementReport {
+  readonly version: string;
+  readonly settlement_id: string;
+  readonly comparison: RecordRef;
+  readonly rule: string;
+  readonly outcome: ComparisonOutcome;
+  readonly eligible: boolean;
+  readonly decision: ComparisonRuleDecision;
+  readonly independent_unit: string;
+  readonly lineage: readonly RecordRef[];
+  readonly exclusions: readonly ComparisonExclusion[];
+  readonly unresolved: readonly string[];
+}
+
+/** SEA-Forge's refusal to record a comparison settlement, returned alongside the unchanged receipt. */
+export interface ComparisonSettlementRefusalReport {
+  readonly error: string;
+  readonly error_class: string;
+  readonly no_side_effect?: boolean;
+}
+
+/**
+ * The comparison outcome of a settle call, when SEA-Forge reported one. Absent on the receipt means
+ * no settlement was reported (none was requested, or the field was malformed) — never a fabricated one.
+ */
+export type ComparisonSettlementResult =
+  | { readonly kind: "settlement"; readonly settlement: ComparisonSettlementReport }
+  | { readonly kind: "refused"; readonly refusal: ComparisonSettlementRefusalReport };
+
 export type SettlementReceipt =
-  | { readonly ok: true; readonly peerVerified: false; readonly status: "settled" | "unsettled" | "rejected"; readonly final: boolean; readonly replayed: boolean; readonly envelope: Obj; readonly ledgerEntry: string; readonly criterionDecision?: CriterionDecisionResult }
+  | { readonly ok: true; readonly peerVerified: false; readonly status: "settled" | "unsettled" | "rejected"; readonly final: boolean; readonly replayed: boolean; readonly envelope: Obj; readonly ledgerEntry: string; readonly criterionDecision?: CriterionDecisionResult; readonly comparisonSettlement?: ComparisonSettlementResult }
   | { readonly ok: false; readonly errorClass: string; readonly error: string };
 
 const CRITERION_OUTCOMES: ReadonlySet<string> = new Set(["accepted", "contradicted", "inconclusive", "failed", "refused"]);
@@ -593,6 +719,78 @@ const parseCriterionDecision = (response: Obj): CriterionDecisionResult | undefi
   return { kind: "refused", refusal: { error, error_class: errorClass, ...(raw.no_side_effect !== undefined ? { no_side_effect: raw.no_side_effect } : {}) } };
 };
 
+const COMPARISON_OUTCOMES: ReadonlySet<string> = new Set(["supported", "contradicted", "unresolved", "refused", "failed", "incomplete", "inconclusive", "ineligible"]);
+const COMPARISON_EXCLUSION_REASONS: ReadonlySet<string> = new Set(["refused", "failed", "incomplete", "inconclusive", "missing_pair", "budget_exhausted", "ineligible"]);
+
+/** Read one rule decision off the wire; anything that is not a bare disposition or a well-formed `unresolved` is no decision at all. */
+const parseComparisonRuleDecision = (value: unknown): ComparisonRuleDecision | undefined => {
+  if (value === "supported" || value === "contradicted") return value;
+  if (!isObj(value) || Object.keys(value).length !== 1 || !isObj(value.unresolved)) return undefined;
+  const missing = strings(value.unresolved.missing);
+  return missing ? { unresolved: { missing } } : undefined;
+};
+
+const parseComparisonExclusion = (value: unknown): ComparisonExclusion | undefined => {
+  if (!isObj(value)) return undefined;
+  const opportunity = str(value.opportunity);
+  const unit = str(value.unit);
+  const reason = str(value.reason);
+  if (!opportunity || !unit || !reason || !COMPARISON_EXCLUSION_REASONS.has(reason) || typeof value.detail !== "string") return undefined;
+  return { opportunity, unit, reason: reason as ComparisonExclusionReason, detail: value.detail };
+};
+
+/**
+ * Read SEA-Forge's optional comparison fields off a settlement response. A settlement and a refusal in
+ * the same response, or any malformed field, reads as no settlement reported — the receipt stands on
+ * its own and no settlement is ever fabricated from a defective field.
+ */
+const parseComparisonSettlement = (response: Obj): ComparisonSettlementResult | undefined => {
+  const hasSettlement = "comparison_settlement" in response;
+  const hasRefusal = "comparison_settlement_refused" in response;
+  if (hasSettlement === hasRefusal) return undefined;
+  if (hasSettlement) {
+    const raw = response.comparison_settlement;
+    if (!isObj(raw)) return undefined;
+    const version = str(raw.version);
+    const settlementId = str(raw.settlement_id);
+    const comparison = wireRef(raw.comparison);
+    const rule = str(raw.rule);
+    const outcome = str(raw.outcome);
+    const decision = parseComparisonRuleDecision(raw.decision);
+    const independentUnit = str(raw.independent_unit);
+    if (!version || !settlementId || !comparison || !rule || !outcome || !COMPARISON_OUTCOMES.has(outcome) || typeof raw.eligible !== "boolean" || !decision || !independentUnit) return undefined;
+    if (!Array.isArray(raw.lineage) || !Array.isArray(raw.exclusions)) return undefined;
+    const lineage = raw.lineage.map(wireRef);
+    if (lineage.some((ref) => ref === undefined)) return undefined;
+    const exclusions = raw.exclusions.map(parseComparisonExclusion);
+    if (exclusions.some((exclusion) => exclusion === undefined)) return undefined;
+    const unresolved = strings(raw.unresolved);
+    if (!unresolved) return undefined;
+    return {
+      kind: "settlement",
+      settlement: {
+        version,
+        settlement_id: settlementId,
+        comparison,
+        rule,
+        outcome: outcome as ComparisonOutcome,
+        eligible: raw.eligible,
+        decision,
+        independent_unit: independentUnit,
+        lineage: lineage as RecordRef[],
+        exclusions: exclusions as ComparisonExclusion[],
+        unresolved,
+      },
+    };
+  }
+  const raw = response.comparison_settlement_refused;
+  if (!isObj(raw)) return undefined;
+  const error = str(raw.error);
+  const errorClass = str(raw.error_class);
+  if (!error || !errorClass || (raw.no_side_effect !== undefined && typeof raw.no_side_effect !== "boolean")) return undefined;
+  return { kind: "refused", refusal: { error, error_class: errorClass, ...(raw.no_side_effect !== undefined ? { no_side_effect: raw.no_side_effect } : {}) } };
+};
+
 /** Accept a settlement response only if it is demonstrably the settlement of this operation in this world. */
 export function interpretSettlement(response: unknown, operationId: string, worldRef: string): SettlementReceipt {
   const refuse = (error: string): SettlementReceipt => ({ ok: false, errorClass: "invalid_settlement", error });
@@ -616,7 +814,8 @@ export function interpretSettlement(response: unknown, operationId: string, worl
   if (status !== "unsettled" && !response.final) return refuse("settled or rejected settlement must be final");
   if (typeof response.ledger_entry !== "string" || response.ledger_entry.trim().length === 0) return refuse("settlement has no ledger entry");
   const criterionDecision = parseCriterionDecision(response);
-  return { ok: true, peerVerified: false, status, final: response.final, replayed: response.replayed === true, envelope, ledgerEntry: response.ledger_entry, ...(criterionDecision ? { criterionDecision } : {}) };
+  const comparisonSettlement = parseComparisonSettlement(response);
+  return { ok: true, peerVerified: false, status, final: response.final, replayed: response.replayed === true, envelope, ledgerEntry: response.ledger_entry, ...(criterionDecision ? { criterionDecision } : {}), ...(comparisonSettlement ? { comparisonSettlement } : {}) };
 }
 
 /**
@@ -963,9 +1162,13 @@ export class SeaForgeAuthority implements GovernanceAuthority {
    * settlement_packet for this operation and world; anything else is refused. `unsettled` is a normal answer.
    * When `criterionEvidence` is given its serialized snapshot is sent as `criterion_evidence`; SEA-Forge's separate
    * criterion decision (or its refusal) then rides the receipt as the additive `criterionDecision` field,
-   * absent when SEA-Forge reported none.
+   * absent when SEA-Forge reported none. `comparisonEvidence` is the same seam for the frozen experiment
+   * comparison (SEA-Forge#228): its serialized snapshot is sent as `comparison_evidence`, and SEA-Forge's
+   * comparison settlement (or its refusal) rides the receipt as the additive `comparisonSettlement` field,
+   * absent when SEA-Forge reported none. The two evidences are independent on SEA-Forge's route — either or
+   * both may be presented in one call.
    */
-  async settle(operationId: string, worldRef: string, criterionEvidence?: CriterionEvidenceChain): Promise<SettlementReceipt> {
+  async settle(operationId: string, worldRef: string, criterionEvidence?: CriterionEvidenceChain, comparisonEvidence?: ComparisonEvidenceChain): Promise<SettlementReceipt> {
     // Fail closed before sending, on the SERIALIZED form: SEA-Forge judges the chain itself, but a
     // value whose serialization is absent, empty, an array or a primitive (`{toJSON(){return undefined}}`,
     // `{foo: undefined}` → `{}`) is a caller defect, never a request hoping for a refusal. The parsed
@@ -981,11 +1184,24 @@ export class SeaForgeAuthority implements GovernanceAuthority {
       if (!isObj(parsed) || Object.keys(parsed).length === 0) return { ok: false, errorClass: "invalid_input", error: "criterion_evidence must serialize to a non-empty JSON object" };
       criterionSnapshot = parsed as unknown as CriterionEvidenceChain;
     }
+    // The comparison evidence fails closed exactly as the criterion evidence does, on its SERIALIZED
+    // form, and the parsed snapshot — not the caller's live object — is what is sent.
+    let comparisonSnapshot: ComparisonEvidenceChain | undefined;
+    if (comparisonEvidence !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(JSON.stringify(comparisonEvidence));
+      } catch {
+        return { ok: false, errorClass: "invalid_input", error: "comparison_evidence must serialize to a non-empty JSON object" };
+      }
+      if (!isObj(parsed) || Object.keys(parsed).length === 0) return { ok: false, errorClass: "invalid_input", error: "comparison_evidence must serialize to a non-empty JSON object" };
+      comparisonSnapshot = parsed as unknown as ComparisonEvidenceChain;
+    }
     // One request id per (operation, call): settlement replays are SEA-Forge's to recognise, not ours to cache.
     const requestId = `settle:${operationId}:${randomUUID()}`;
     let response: unknown;
     try {
-      response = await exchange(this.options.socketPath, { verb: "authority_settle", operation_id: operationId, request_id: requestId, actor: this.actor, ...(criterionSnapshot !== undefined ? { criterion_evidence: criterionSnapshot } : {}) }, this.timeoutMs, this.maxBytes);
+      response = await exchange(this.options.socketPath, { verb: "authority_settle", operation_id: operationId, request_id: requestId, actor: this.actor, ...(criterionSnapshot !== undefined ? { criterion_evidence: criterionSnapshot } : {}), ...(comparisonSnapshot !== undefined ? { comparison_evidence: comparisonSnapshot } : {}) }, this.timeoutMs, this.maxBytes);
     } catch (error) {
       return { ok: false, errorClass: "unreachable", error: error instanceof Error ? error.message : String(error) };
     }

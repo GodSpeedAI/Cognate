@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildAuthorityRequest, buildSettleReceiptRelayRequest, buildTransitionRequest, createRuntime, type AuthorityRequestEnvelope, type GovernedOperation, interpretDecision, LIST_RESPONSE_LIMIT, parseApprovalStanding, SeaForgeAuthority } from "../src/index.ts";
+import { buildAuthorityRequest, buildSettleReceiptRelayRequest, buildTransitionRequest, createRuntime, type AuthorityRequestEnvelope, type ComparisonEvidenceChain, type ComparisonSettlementReport, type ComparisonSettlementResult, type GovernedOperation, interpretDecision, LIST_RESPONSE_LIMIT, parseApprovalStanding, SeaForgeAuthority } from "../src/index.ts";
 import * as packageRoot from "../src/index.ts";
 
 const WORLD = `world:demo@sha256:${"a".repeat(64)}`;
@@ -130,6 +130,49 @@ describe("SeaForgeAuthority", () => {
     observation: { owner: "realitytrace", kind: "observation", identity: "obs:1", revision: "rev-1" },
   };
 
+  /** The frozen comparison request shape SEA-Forge's `ComparisonRequest` serde expects (wire names verbatim, SEA-Forge#228). */
+  const comparisonEvidence = (): Obj => ({
+    declaration: {
+      version: "cge.experiment-declaration.v1",
+      comparison: { owner: "sea-forge", kind: "comparison", identity: "comparison:loop-1", revision: "rev-1" },
+      task: { owner: "cognate-workbench", kind: "task", identity: "task:loop-1", revision: "rev-1" },
+      contract: { owner: "cognate-workbench", kind: "contract", identity: "contract:loop-1", revision: "rev-1" },
+      baseline: "baseline:agent@rev-1",
+      intervention: "candidate:agent@rev-2",
+      scoring_command: "just score",
+      repeats: 3,
+      allocation: "interleaved",
+      eligibility: "one eligible predeclared comparison per capability unit",
+      rule: { rule: "fields_present", required: ["claim_id", "outcome"] },
+      observable_property: "task pass rate",
+      comparison_conditions: ["same frozen harness", "held-out tasks"],
+      budget: 120,
+      independent_unit: "task-family:config-migrate",
+    },
+    declaration_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "d".repeat(64), source: { owner: "sea-forge", kind: "experiment_declaration", identity: "comparison:loop-1", revision: "rev-1" } },
+    criterion_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "a".repeat(64), source: { owner: "cognate-workbench", kind: "approved_criterion_snapshot", identity: "crit:loop-1", revision: "rev-1" } },
+    inputs: { kind: "fields", document: { claim_id: "C1", outcome: "accepted" } },
+    budget_exhausted: false,
+    exclusions: [{ opportunity: "t9", unit: "task-family:config-migrate", reason: "refused", detail: "authority refused the round" }],
+    lineage: [{ owner: "sea-forge", kind: "criterion_decision", identity: "criterion-decision:crit:loop-1:attempt-op-1", revision: "rev-1" }],
+    eligible: true,
+  });
+
+  /** SEA-Forge's `comparison_settlement` route projection (cep_authority.rs record_comparison_settlement), wire names verbatim. */
+  const comparisonSettlement = {
+    version: "cge.comparison-settlement.v1",
+    settlement_id: "comparison-settlement:comparison:loop-1",
+    comparison: { owner: "sea-forge", kind: "comparison", identity: "comparison:loop-1", revision: "rev-1" },
+    rule: "fields_present",
+    outcome: "supported",
+    eligible: true,
+    decision: "supported",
+    independent_unit: "task-family:config-migrate",
+    lineage: [{ owner: "sea-forge", kind: "criterion_decision", identity: "criterion-decision:crit:loop-1:attempt-op-1", revision: "rev-1" }],
+    exclusions: [{ opportunity: "t9", unit: "task-family:config-migrate", reason: "refused", detail: "authority refused the round" }],
+    unresolved: [] as string[],
+  };
+
   test("settle sends criterion evidence verbatim and surfaces the criterion decision", async () => {
     const { path, seen } = fake((request) => settleReply(request, { criterion_decision: criterionDecision }));
     const chain = criterionChain();
@@ -186,6 +229,158 @@ describe("SeaForgeAuthority", () => {
     const receipt = await pending;
     expect(receipt).toMatchObject({ ok: true, criterionDecision: { kind: "decision", decision: criterionDecision } });
     expect(seen[0]!.criterion_evidence).toEqual(criterionChain());
+  });
+
+  test("settle sends comparison evidence verbatim as comparison_evidence and surfaces the comparison settlement", async () => {
+    const { path, seen } = fake((request) => settleReply(request, { comparison_settlement: comparisonSettlement }));
+    const evidence = comparisonEvidence();
+    const typed: ComparisonEvidenceChain = evidence as never;
+    void typed;
+    const receipt = await new SeaForgeAuthority({ socketPath: path }).settle("op-1", WORLD, undefined, evidence as never);
+    expect(receipt).toMatchObject({ ok: true, peerVerified: false, status: "settled", comparisonSettlement: { kind: "settlement", settlement: comparisonSettlement } });
+    const asResult: ComparisonSettlementResult | undefined = receipt.ok ? receipt.comparisonSettlement : undefined;
+    expect(asResult).toMatchObject({ kind: "settlement" });
+    const asReport: ComparisonSettlementReport | undefined = asResult?.kind === "settlement" ? asResult.settlement : undefined;
+    expect(asReport?.settlement_id).toBe("comparison-settlement:comparison:loop-1");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.verb).toBe("authority_settle");
+    expect(seen[0]!.comparison_evidence).toEqual(evidence);
+    expect("criterion_evidence" in seen[0]!).toBe(false);
+  });
+
+  test("settle surfaces a comparison settlement refusal without changing the receipt", async () => {
+    const refusal = { error: "criterion_digest_mismatch: not the criterion bound at allow", error_class: "comparison_settlement_refused" };
+    const { path, seen } = fake((request) => settleReply(request, { comparison_settlement_refused: refusal }));
+    const receipt = await new SeaForgeAuthority({ socketPath: path }).settle("op-1", WORLD, undefined, comparisonEvidence() as never);
+    expect(receipt).toMatchObject({ ok: true, peerVerified: false, status: "settled", comparisonSettlement: { kind: "refused", refusal } });
+    expect("criterionDecision" in receipt).toBe(false);
+    expect(seen[0]!.comparison_evidence).toEqual(comparisonEvidence());
+  });
+
+  test("settle presents criterion and comparison evidence together, as SEA-Forge processes both independently", async () => {
+    const { path, seen } = fake((request) => settleReply(request, { criterion_decision: criterionDecision, comparison_settlement: comparisonSettlement }));
+    const receipt = await new SeaForgeAuthority({ socketPath: path }).settle("op-1", WORLD, criterionChain() as never, comparisonEvidence() as never);
+    expect(receipt).toMatchObject({ ok: true, criterionDecision: { kind: "decision", decision: criterionDecision }, comparisonSettlement: { kind: "settlement", settlement: comparisonSettlement } });
+    expect(seen[0]!.criterion_evidence).toEqual(criterionChain());
+    expect(seen[0]!.comparison_evidence).toEqual(comparisonEvidence());
+  });
+
+  test("a settle without comparison evidence sends no comparison_evidence key and returns the legacy shape", async () => {
+    const { path, seen } = fake((request) => settleReply(request));
+    const receipt = await new SeaForgeAuthority({ socketPath: path }).settle("op-1", WORLD);
+    expect(receipt.ok).toBe(true);
+    expect("comparisonSettlement" in receipt).toBe(false);
+    expect(seen[0]!.verb).toBe("authority_settle");
+    expect("comparison_evidence" in seen[0]!).toBe(false);
+    expect("criterion_evidence" in seen[0]!).toBe(false);
+  });
+
+  test("malformed comparison evidence fails closed before anything is sent", async () => {
+    const { path, seen } = fake((request) => settleReply(request, { comparison_settlement: comparisonSettlement }));
+    const authority = new SeaForgeAuthority({ socketPath: path });
+    for (const bad of [{}, [], null, "chain", 42]) {
+      expect(await authority.settle("op-1", WORLD, undefined, bad as never)).toMatchObject({ ok: false, errorClass: "invalid_input" });
+    }
+    // A valid criterion chain does not rescue a malformed comparison: still nothing sent.
+    expect(await authority.settle("op-1", WORLD, criterionChain() as never, {} as never)).toMatchObject({ ok: false, errorClass: "invalid_input" });
+    expect(seen).toHaveLength(0);
+  });
+
+  test("comparison evidence that serializes away or to an empty object fails closed before sending", async () => {
+    const { path, seen } = fake((request) => settleReply(request, { comparison_settlement: comparisonSettlement }));
+    const authority = new SeaForgeAuthority({ socketPath: path });
+    for (const bad of [{ toJSON: () => undefined }, { foo: undefined }]) {
+      expect(await authority.settle("op-1", WORLD, undefined, bad as never)).toMatchObject({ ok: false, errorClass: "invalid_input" });
+    }
+    expect(seen).toHaveLength(0);
+  });
+
+  test("settle sends the comparison serialized snapshot, not the caller's live object", async () => {
+    const { path, seen } = fake((request) => settleReply(request, { comparison_settlement: comparisonSettlement }));
+    const authority = new SeaForgeAuthority({ socketPath: path });
+    const evidence = comparisonEvidence();
+    const pending = authority.settle("op-1", WORLD, undefined, evidence as never);
+    // Mutate the caller's object after the call starts but before the socket writes.
+    evidence.declaration.baseline = "baseline:evil@rev-9";
+    evidence.inputs.document.outcome = "contradicted";
+    (evidence.lineage as Obj[]).push({ owner: "sea-forge", kind: "criterion_decision", identity: "evil", revision: "rev-9" });
+    (evidence.exclusions as Obj[]).push({ opportunity: "evil", unit: "evil", reason: "refused", detail: "evil" });
+    const receipt = await pending;
+    expect(receipt).toMatchObject({ ok: true, comparisonSettlement: { kind: "settlement", settlement: comparisonSettlement } });
+    expect(seen[0]!.comparison_evidence).toEqual(comparisonEvidence());
+  });
+
+  test("a malformed comparison settlement in the response degrades to no comparisonSettlement; the receipt stands", async () => {
+    for (const badSettlement of [
+      { ...comparisonSettlement, outcome: "bogus" },
+      { ...comparisonSettlement, decision: "bogus" },
+      { ...comparisonSettlement, decision: { unresolved: { missing: "outcome" } } },
+      { ...comparisonSettlement, comparison: { owner: "sea-forge" } },
+      { ...comparisonSettlement, lineage: [{ owner: "sea-forge" }] },
+      { ...comparisonSettlement, exclusions: [{ opportunity: "t9", unit: "u", reason: "bogus", detail: "d" }] },
+      { ...comparisonSettlement, eligible: "yes" },
+      "not-an-object",
+    ]) {
+      const { path } = fake((request) => settleReply(request, { comparison_settlement: badSettlement }));
+      const receipt = await new SeaForgeAuthority({ socketPath: path }).settle("op-1", WORLD, undefined, comparisonEvidence() as never);
+      expect(receipt.ok).toBe(true);
+      expect("comparisonSettlement" in receipt).toBe(false);
+    }
+    // Both fields at once, or a malformed refusal, likewise report nothing rather than fabricating.
+    for (const extra of [
+      { comparison_settlement: comparisonSettlement, comparison_settlement_refused: { error: "x", error_class: "comparison_settlement_refused" } },
+      { comparison_settlement_refused: { error: "x" } },
+      { comparison_settlement_refused: "nope" },
+    ]) {
+      const { path } = fake((request) => settleReply(request, extra));
+      const receipt = await new SeaForgeAuthority({ socketPath: path }).settle("op-1", WORLD, undefined, comparisonEvidence() as never);
+      expect(receipt.ok).toBe(true);
+      expect("comparisonSettlement" in receipt).toBe(false);
+    }
+  });
+
+  test("comparison settlement preserves settled/unsettled/rejected receipt interpretation and top-level refusals", async () => {
+    const refusal = { error: "comparison evidence is malformed", error_class: "comparison_settlement_refused" };
+    const replyFor = (status: string, final: boolean) => (request: Obj): string => JSON.stringify({
+      ok: true,
+      status,
+      final,
+      replayed: false,
+      ledger_entry: "01ENTRY",
+      envelope: {
+        envelope_kind: "settlement_packet",
+        envelope_id: `env-settlement-${request.operation_id}`,
+        cep_version: "1.0.0",
+        envelope_version: "1.0",
+        created_at: "2026-01-01T00:00:00Z",
+        created_by: "sea-forge-authority",
+        scope: { world_ref: WORLD },
+        extensions: {
+          "cep.profile": { profile_id: "godspeed.settlement_packet", profile_version: "1.0.0" },
+          "godspeed.settlement_packet": { operation_id: request.operation_id, overall_status: status, final },
+        },
+      },
+      comparison_settlement_refused: refusal,
+    });
+    for (const [status, final] of [["settled", true], ["unsettled", false], ["rejected", true]] as const) {
+      const { path } = fake(replyFor(status, final));
+      const receipt = await new SeaForgeAuthority({ socketPath: path }).settle("op-1", WORLD, undefined, comparisonEvidence() as never);
+      expect(receipt).toMatchObject({ ok: true, status, final, comparisonSettlement: { kind: "refused", refusal } });
+    }
+    // A top-level refusal (the deny-shaped answer) is surfaced unchanged, never upgraded by a comparison field.
+    const denied = fake(() => JSON.stringify({ ok: false, error_class: "comparison_settlement_refused", error: "no admitted criterion" }));
+    const deniedReceipt = await new SeaForgeAuthority({ socketPath: denied.path }).settle("op-1", WORLD, undefined, comparisonEvidence() as never);
+    expect(deniedReceipt).toMatchObject({ ok: false, errorClass: "comparison_settlement_refused", error: "no admitted criterion" });
+  });
+
+  test("package-root export: settle takes four arguments and comparison types are importable from the root", () => {
+    expect(SeaForgeAuthority.prototype.settle.length).toBe(4);
+    expect(typeof (packageRoot.SeaForgeAuthority.prototype.settle as unknown)).toBe("function");
+    // Compile-time surface: the comparison evidence/result types imported from the package root above.
+    const evidence: ComparisonEvidenceChain | undefined = undefined;
+    const result: ComparisonSettlementResult | undefined = undefined;
+    const report: ComparisonSettlementReport | undefined = undefined;
+    expect([evidence, result, report]).toEqual([undefined, undefined, undefined]);
   });
 
   test("the request is a complete authority_request for this operation", () => {
