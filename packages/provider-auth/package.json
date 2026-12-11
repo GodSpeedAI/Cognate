@@ -1,6 +1,6 @@
 {
   "name": "@godspeedai/cognate-provider-auth",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "description": "Ephemeral credential-source and usage authorization boundary for model providers.",
   "type": "module",
   "license": "Apache-2.0",

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-cli-v0.21.0...cognate-cli-v0.22.0) (2026-12-11)
+
+
+### Miscellaneous Chores
+
+* **cognate-cli:** Synchronize cognate SDK packages versions
+
 ## [0.21.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-cli-v0.20.0...cognate-cli-v0.21.0) (2026-12-11)
 
 
