@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildAuthorityRequest, buildSettleReceiptRelayRequest, buildTransitionRequest, createRuntime, type GovernedOperation, interpretDecision, LIST_RESPONSE_LIMIT, parseApprovalStanding, SeaForgeAuthority } from "../src/index.ts";
+import { buildAuthorityRequest, buildSettleReceiptRelayRequest, buildTransitionRequest, createRuntime, type AuthorityRequestEnvelope, type GovernedOperation, interpretDecision, LIST_RESPONSE_LIMIT, parseApprovalStanding, SeaForgeAuthority } from "../src/index.ts";
+import * as packageRoot from "../src/index.ts";
 
 const WORLD = `world:demo@sha256:${"a".repeat(64)}`;
 const alice = { tenant: "tenant-a", actor: { id: "alice", kind: "user" as const } };
@@ -445,6 +446,110 @@ describe("SeaForgeAuthority", () => {
       const { path } = fake(() => JSON.stringify({ ok: false, error_class: "cep_authority_internal" }));
       expect(await new SeaForgeAuthority({ socketPath: path }).listTransitions()).toEqual([]);
       expect(await new SeaForgeAuthority({ socketPath: join(tmpdir(), "no-such.sock"), timeoutMs: 200 }).listTransitions()).toEqual([]);
+    });
+  });
+
+  // Generic typed authority-request send (SEA-Forge#221): a consumer that must shape an
+  // `authority_request` envelope `decide()` cannot build (e.g. the criterion-admission mint
+  // typed `library_activate`/`global`) sends it through the SDK — verb and principal stamped
+  // by the SDK — and reads the same `GovernanceDecision` `decide()` returns.
+  describe("requestDecision (generic authority-request send, SEA-Forge#221)", () => {
+    /** A mint-shaped envelope: built by the SDK builder, then typed as a consumer would. */
+    const mintSent = () => {
+      const sent = buildAuthorityRequest(action, WORLD);
+      const ext = (sent.envelope.extensions as Obj)["godspeed.authority_request"] as Obj;
+      ext.operation_type = "library_activate";
+      ext.scope = "global";
+      ext.claims = { criterion: "crit:config-parses" };
+      ext.custom_marker = "verbatim";
+      return sent;
+    };
+    const asEnvelope = (sent: ReturnType<typeof mintSent>): AuthorityRequestEnvelope => sent.envelope as AuthorityRequestEnvelope;
+
+    test("package-root export: SeaForgeAuthority exposes requestDecision and the envelope type is importable", () => {
+      expect(typeof SeaForgeAuthority.prototype.requestDecision).toBe("function");
+      expect(typeof (packageRoot.SeaForgeAuthority.prototype as Obj).requestDecision).toBe("function");
+      // Compile-time surface: `AuthorityRequestEnvelope` imported from the package root above.
+      const envelope: AuthorityRequestEnvelope | undefined = undefined;
+      expect(envelope).toBeUndefined();
+    });
+
+    test("sends verb authority_request stamped with the SDK actor and the envelope verbatim, without mutating it", async () => {
+      const { path, seen } = fake((request) => JSON.stringify(decisionFor(request, "escalate", { approval_id: "apr-x", approval_expires_at: "2099-01-01T00:00:00Z" })));
+      const sent = mintSent();
+      const before = structuredClone(sent.envelope);
+      const actor = { actor_id: "svc-wire", role: "service" };
+      const decision = await new SeaForgeAuthority({ socketPath: path, actor }).requestDecision(asEnvelope(sent));
+      expect(decision.disposition).toBe("escalate");
+      expect(seen).toHaveLength(1);
+      expect(seen[0]!.verb).toBe("authority_request");
+      expect(seen[0]!.actor).toEqual(actor);
+      expect(seen[0]!.request_id).toBe(sent.operationId);
+      expect(seen[0]!.envelope).toEqual(before);
+      expect(seen[0]!.envelope.extensions["godspeed.authority_request"]).toMatchObject({ operation_type: "library_activate", scope: "global", claims: { criterion: "crit:config-parses" }, custom_marker: "verbatim", operation_id: sent.operationId });
+      expect(sent.envelope).toEqual(before);
+    });
+
+    test("an escalation is interpreted exactly as decide interprets it (approvalId and expiry surfaced)", async () => {
+      const { path } = fake((request) => JSON.stringify(decisionFor(request, "escalate", { approval_id: `apr-${request.envelope.extensions["godspeed.authority_request"].operation_id}`, approval_expires_at: "2099-01-01T00:00:00Z" })));
+      const sent = mintSent();
+      const decision = await new SeaForgeAuthority({ socketPath: path }).requestDecision(asEnvelope(sent));
+      expect(decision).toMatchObject({ disposition: "escalate", escalation: { approvalId: `apr-${sent.operationId}`, expiresAt: Date.parse("2099-01-01T00:00:00Z") } });
+      expect(decision.ledgerEntry).toBe("01ENTRY");
+    });
+
+    test("allow and deny pass through unchanged", async () => {
+      for (const d of ["allow", "deny"] as const) {
+        const { path } = fake((request) => JSON.stringify(decisionFor(request, d)));
+        const sent = mintSent();
+        const decision = await new SeaForgeAuthority({ socketPath: path }).requestDecision(asEnvelope(sent));
+        expect(decision.disposition).toBe(d);
+        if (d === "allow") expect(decision).toMatchObject({ decisionRef: "01ENTRY", ledgerEntry: "01ENTRY" });
+      }
+    });
+
+    test("a transport failure is a typed unknown decision, never a throw or a fallback allow", async () => {
+      const unreachable = await new SeaForgeAuthority({ socketPath: join(tmpdir(), "cg-no-such.sock"), timeoutMs: 200 }).requestDecision(asEnvelope(mintSent()));
+      expect(unreachable.disposition).toBe("unknown");
+      expect(unreachable.reason).toContain("sea-forge unreachable");
+      const hungUp = fake(() => null);
+      const decision = await new SeaForgeAuthority({ socketPath: hungUp.path, timeoutMs: 200 }).requestDecision(asEnvelope(mintSent()));
+      expect(decision.disposition).toBe("unknown");
+      expect(decision.reason).toContain("sea-forge unreachable");
+    });
+
+    test("an envelope that cannot name its operation or world is refused before anything is sent", async () => {
+      const { path, seen } = fake((request) => JSON.stringify(decisionFor(request, "allow")));
+      const authority = new SeaForgeAuthority({ socketPath: path });
+      const good = structuredClone(mintSent().envelope) as Obj;
+      const variants: Obj[] = [
+        {},
+        { ...structuredClone(good), envelope_id: "" },
+        { ...structuredClone(good), envelope_kind: "evidence_packet" },
+        (() => { const e = structuredClone(good); delete e.scope.world_ref; return e; })(),
+        (() => { const e = structuredClone(good); delete e.extensions["godspeed.authority_request"].operation_id; return e; })(),
+      ];
+      for (const bad of variants) {
+        const decision = await authority.requestDecision(bad as AuthorityRequestEnvelope);
+        expect(decision.disposition, JSON.stringify(bad).slice(0, 80)).toBe("unknown");
+      }
+      for (const bad of [null, "envelope", []]) {
+        const decision = await authority.requestDecision(bad as never);
+        expect(decision.disposition).toBe("unknown");
+      }
+      expect(seen).toEqual([]);
+    });
+
+    test("an approval_id carried in the extension binds the decision exactly as decide's approval does", async () => {
+      const withApproval = () => {
+        const sent = mintSent();
+        ((sent.envelope.extensions as Obj)["godspeed.authority_request"] as Obj).approval_id = "apr-bound";
+        return sent;
+      };
+      const matching = fake((request) => JSON.stringify(decisionFor(request, "allow", { approval_id: "apr-bound", approval_used: true })));
+      expect((await new SeaForgeAuthority({ socketPath: matching.path }).requestDecision(asEnvelope(withApproval()))).disposition).toBe("allow");
+      const other = fake((request) => JSON.stringify(decisionFor(request, "allow", { approval_id: "apr-other", approval_used: true })));
+      expect((await new SeaForgeAuthority({ socketPath: other.path }).requestDecision(asEnvelope(withApproval()))).disposition).toBe("unknown");
     });
   });
 });
