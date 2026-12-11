@@ -6,3 +6,4 @@ export { applyJsonPatch, applyStateUpdate, foldState, StatePatchError } from "./
 export type { JsonPatchOp, StateUpdate } from "./state.ts";
 export * from "./assignment.ts";
 export * from "./rlm.ts";
+export * from "./assignment-admission.ts";

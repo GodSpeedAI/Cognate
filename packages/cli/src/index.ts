@@ -294,6 +294,7 @@ export async function dev(options: { readonly dir: string; readonly port: number
   let components: string[];
   let agUi: ((request: Request) => Promise<Response>) | undefined;
   let runtimeService: RuntimeService;
+  let assignmentAdmission: import("@godspeedai/cognate-runtime-api").AssignmentAdmission | undefined;
   let closeApp: () => Promise<void>;
 
   if (config.profile === "copilot") {
@@ -317,12 +318,16 @@ export async function dev(options: { readonly dir: string; readonly port: number
     agents = [LOOP_AGENT];
     components = harnessRegistry.map((entry) => entry.name);
     runtimeService = harness.runtime.service;
+    assignmentAdmission = harness.seaAssignmentAdmission;
     closeApp = () => harness.close();
   }
 
   const { serveRuntime, devTokenAuthenticator } = await import("@godspeedai/cognate-protocol-connect-bun");
-  // Dev-only auth: `Bearer <tenant>:<principalId>` (see devTokenAuthenticator); never for production use.
-  const internal = serveRuntime({ service: runtimeService, authenticate: devTokenAuthenticator, port: 0, hostname: "127.0.0.1" });
+  // Dev-only auth (see devTokenAuthenticator): `Bearer <tenant>:<principalId>` for users and
+  // `Bearer agent:<tenant>:<principalId>` for agent principals such as an assignment delegate;
+  // never for production use. The agent form lets a delegate caller pass transport authentication
+  // without weakening the SEA provider's delegate check (#129).
+  const internal = serveRuntime({ service: runtimeService, authenticate: devTokenAuthenticator, port: 0, hostname: "127.0.0.1", ...(assignmentAdmission ? { assignmentAdmission } : {}) });
 
   let bundleJs: string | undefined;
   let cssPaths: readonly string[] = [];

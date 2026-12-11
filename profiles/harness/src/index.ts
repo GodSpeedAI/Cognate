@@ -5,7 +5,8 @@ import { isUnavailable, rulePolicy } from "@godspeedai/cognate-kernel-api";
 import type { Component, ComponentHandle, Policy } from "@godspeedai/cognate-kernel-api";
 import { defineProfile } from "@godspeedai/cognate-profile";
 import type { ComponentEntry, ProfileDefinition } from "@godspeedai/cognate-profile";
-import type { AgentDefinition, Caller, RunContext } from "@godspeedai/cognate-runtime-api";
+import type { AgentDefinition, AssignmentAdmission, Caller, RunContext } from "@godspeedai/cognate-runtime-api";
+import { seaAssignmentAdmissionFromEnv } from "@godspeedai/cognate-protocol-connect-bun";
 import { createRuntime, type GovernanceOptions, governanceFromEnv } from "@godspeedai/cognate-runtime-bun";
 import type { ActionPolicy, Runtime } from "@godspeedai/cognate-runtime-bun";
 
@@ -172,10 +173,22 @@ export interface HarnessOptions {
    * `COGNATE_SEA_FORGE_SOCKET`, `COGNATE_WORLD_REF`); with nothing set it is `off` (local policy only).
    */
   readonly governance?: GovernanceOptions;
+  /**
+   * SEA assignment admission for assigned starts (#120). Default: built from the environment
+   * (`COGNATE_SEA_FORGE_SOCKET` + `COGNATE_SEA_FORGE_ACTOR` + `COGNATE_SEMANTIC_REF`, the same
+   * socket/actor precedents as `governanceFromEnv`) via `seaAssignmentAdmissionFromEnv`; the env
+   * wiring is independently opt-in (socket AND `COGNATE_SEMANTIC_REF`), so a governance-only env
+   * starts with no admission and assigned starts fail closed. Pass `false` to disable env wiring
+   * explicitly. The composed admission is exposed
+   * on the returned `Harness` so a serving composition can pass the same instance to the wire.
+   */
+  readonly seaAssignmentAdmission?: AssignmentAdmission | false;
 }
 
 export interface Harness {
   readonly runtime: Runtime;
+  /** The SEA assignment admission composed for this harness, when env/options wired one (#120). */
+  readonly seaAssignmentAdmission?: AssignmentAdmission;
   /** Handle of the built-in `storage.kv` component (dispose/remount it to exercise §35). */
   readonly storage: ComponentHandle;
   /** Mount a component in the harness root scope (providers, tools, skills). */
@@ -325,7 +338,8 @@ export async function createHarness(options: HarnessOptions): Promise<Harness> {
   const policy: Policy = rulePolicy("harness-allow-all", [() => ({ allow: true, policyId: "harness-allow-all", reason: "harness policy allows all invocations by default (spec §29.2)" })]);
   const actions: ActionPolicy = { authorize: () => ({ allow: true, reason: "harness actions policy allows system and default users (spec §29.2)" }) };
 
-  const runtime = await createRuntime({ store: options.store, policy, actions, governance: options.governance ?? governanceFromEnv(process.env), agents: [loopAgent, ...(options.agents ?? [])] });
+  const seaAssignmentAdmission = options.seaAssignmentAdmission === false ? undefined : (options.seaAssignmentAdmission ?? seaAssignmentAdmissionFromEnv(process.env));
+  const runtime = await createRuntime({ store: options.store, policy, actions, governance: options.governance ?? governanceFromEnv(process.env), ...(seaAssignmentAdmission ? { seaAssignmentAdmission } : {}), agents: [loopAgent, ...(options.agents ?? [])] });
 
   async function mount(component: Component): Promise<ComponentHandle> {
     const handle = await runtime.kernel.mount(withToolRegistry(component));
@@ -378,7 +392,7 @@ export async function createHarness(options: HarnessOptions): Promise<Harness> {
     await runtime.close();
   }
 
-  return { runtime, storage: storageHandle, mount, send, session, schedule, close };
+  return { runtime, ...(seaAssignmentAdmission ? { seaAssignmentAdmission } : {}), storage: storageHandle, mount, send, session, schedule, close };
 }
 
 /**

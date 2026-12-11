@@ -1,17 +1,17 @@
 // WP-23: a run opened from an assignment carries its id, episode, brief and budget; spend is tracked per currency;
 // interruption and resume are recorded under the same id; a spend above a numeric limit stops the run with
 // ASSIGNMENT_BUDGET_EXCEEDED; a run with no assignment behaves exactly as before.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StoredEvent } from "@godspeedai/cognate-events";
-import { type AgentDefinition, type Assignment, type AssignmentCode, AssignmentRefusedError, type AssignmentView, type CaseContext, type Caller, formatAssignmentId, runAssignmentLifecycle, ServiceError, validateAssignmentEvent } from "@godspeedai/cognate-runtime-api";
+import { openSqliteStore } from "@godspeedai/cognate-store-sqlite";
+import { type AgentDefinition, type Assignment, type AssignmentCode, AssignmentRefusedError, type AssignmentAdmission, type AssignmentView, type CaseContext, type Caller, formatAssignmentId, runAssignmentLifecycle, ServiceError, validateAssignmentEvent } from "@godspeedai/cognate-runtime-api";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { ConcurrencyError } from "@godspeedai/cognate-events";
-import { openSqliteStore } from "@godspeedai/cognate-store-sqlite";
 import { APPEND_MAX_ATTEMPTS, appendBackoffMs } from "../src/assignment.ts";
-import { type ActionPolicy, createRuntime, type Runtime } from "../src/index.ts";
+import { type ActionPolicy, createRuntime, type GovernanceAuthority, type GovernedOperation, type Runtime } from "../src/index.ts";
 
 const FIXTURES = join(import.meta.dir, "..", "..", "runtime-api", "test", "fixtures", "assignment");
 const fixture = (...p: string[]) => JSON.parse(readFileSync(join(FIXTURES, ...p), "utf8"));
@@ -71,6 +71,20 @@ async function open(actions: ActionPolicy = { authorize: () => ({ allow: true, r
     outboxFor: (event) => (seen.push(event.eventType), []),
   });
   return { rt: runtime, seen };
+}
+/** Runtime with a fake SEA verifier for the picked WP-23 link tests (current seam: RuntimeOptions.seaAssignmentAdmission). */
+async function openAssigned(expiresAt = "2099-01-01T00:00:00Z", actions: ActionPolicy = { authorize: () => ({ allow: true, reason: "ok" }) }) {
+  runtime = await createRuntime({
+    store: ":memory:",
+    agents,
+    policy: { authorize: () => ({ allow: true, policyId: "test", reason: "ok" }) },
+    actions,
+    seaAssignmentAdmission: {
+      verify: async (caller, ref) => ({ ...ref, tenant: caller.tenant, delegate: caller.actor, expiresAt, bindingDigest: "b".repeat(64), verifiedAssignment: { owner: "sea-forge", kind: "case_assignment", identity: ref.assignmentId, revision: "b".repeat(64) } }),
+      lookup: async () => undefined,
+    },
+  });
+  return { rt: runtime };
 }
 const eventsOf = async (rt: Runtime, runId: string) => {
   const out: StoredEvent[] = [];
@@ -478,4 +492,207 @@ describe("control append under stream contention (DEBT-033)", () => {
     for (let i = 0; i < APPEND_MAX_ATTEMPTS - 1; i++) total += appendBackoffMs(i, () => 1);
     expect(total).toBeLessThan(500);
   });
+});
+
+test("verified link is recorded, bound into idempotency, and expired links cannot commit", async () => {
+  const { rt } = await openAssigned();
+  const assignment = assignmentFor(41);
+  const request = { agent: "agent.quick", input: {}, idempotencyKey: "link-proof", caseContext: contextFor(assignment), assignment, assignmentLinkId: "link-one", linkExpiresAt: "2099-01-01T00:00:00Z" };
+  const run = await rt.service.startRun(alice, request);
+  const events = await eventsOf(rt, run.runId);
+  expect(events[0]!.metadata).toMatchObject({ assignmentLinkId: "link-one" });
+  expect((await rt.service.startRun(alice, request)).runId).toBe(run.runId);
+  await expect(rt.service.startRun(alice, { ...request, assignmentLinkId: "link-two" })).rejects.toMatchObject({ code: "already_exists" });
+  await expect(rt.service.startRun(alice, { ...request, idempotencyKey: "expired", assignment: assignmentFor(42), caseContext: contextFor(assignmentFor(42)), linkExpiresAt: "2000-01-01T00:00:00Z" })).rejects.toMatchObject({ code: "permission_denied" });
+  await expect(rt.service.startRun(alice, { ...request, idempotencyKey: "missing", linkExpiresAt: undefined })).rejects.toMatchObject({ code: "permission_denied" });
+});
+
+test("a verified link expiring during authorization cannot start", async () => {
+  const now = Date.now();
+  const expiry = now + 50;
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  try {
+    const { rt } = await openAssigned(new Date(expiry).toISOString(), { authorize: () => {
+      clock.mockReturnValue(expiry);
+      return { allow: true, reason: "ok" };
+    } });
+    const assignment = assignmentFor(43);
+    await expect(rt.service.startRun(alice, { agent: "agent.quick", input: {}, idempotencyKey: "expires-in-auth", caseContext: contextFor(assignment), assignment, assignmentLinkId: "link", linkExpiresAt: new Date(expiry).toISOString() })).rejects.toMatchObject({ code: "permission_denied" });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test("a legacy store without deadline support can only start ordinary runs", async () => {
+  const { commitBefore: _deadline, ...store } = openSqliteStore({ path: ":memory:" });
+  const rt = await createRuntime({
+    store: { store },
+    agents,
+    policy: { authorize: () => ({ allow: true, policyId: "test", reason: "ok" }) },
+    actions: { authorize: () => ({ allow: true, reason: "ok" }) },
+    seaAssignmentAdmission: {
+      verify: async (caller, ref) => ({ ...ref, tenant: caller.tenant, delegate: caller.actor, expiresAt: "2099-01-01T00:00:00Z", bindingDigest: "b".repeat(64) }),
+      lookup: async () => undefined,
+    },
+  });
+  try {
+    const assignment = assignmentFor(44);
+    const request = { agent: "agent.quick", input: {}, idempotencyKey: "no-guard" };
+    await expect(rt.service.startRun(alice, {
+      ...request, caseContext: contextFor(assignment), assignment,
+      assignmentLinkId: "link", linkExpiresAt: "2099-01-01T00:00:00Z",
+    })).rejects.toMatchObject({ code: "permission_denied" });
+    expect(await store.readAll()).toHaveLength(0);
+    expect(await store.listOutbox()).toHaveLength(0);
+    expect((await rt.service.startRun(alice, request)).runId).toBeTruthy();
+  } finally {
+    await rt.close();
+    await store.close();
+  }
+});
+
+// WP-23 (#120): runtime-side verified-assignment admission in startRunCore.
+describe("verified assignment admission (WP-23)", () => {
+  const DIGEST = "b".repeat(64);
+  const EXPIRES = "2099-01-01T00:00:00Z";
+  const delegate: Caller = { actor: { id: "agent.quick", kind: "agent" }, tenant: "t" };
+  const WORLD_REF = `world:demo@sha256:${"a".repeat(64)}`;
+  type Obj = Record<string, any>;
+  const approved = (over: Obj = {}) => ({
+    version: "cge.admission-binding.v1",
+    workspace: { owner: "sea-forge", kind: "workspace", identity: "workspace:demo", revision: "rev-1" },
+    task: { owner: "cognate-workbench", kind: "task", identity: "task:config-migrate", revision: "rev-1" },
+    criterion: { owner: "cognate-workbench", kind: "criterion", identity: "crit:config-parses", revision: "rev-1" },
+    approval_ref: "apr-123",
+    criterion_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "a".repeat(64), source: { owner: "cognate-workbench", kind: "approved_criterion_snapshot", identity: "crit:config-parses", revision: "rev-1" } },
+    instrument_digest: { algorithm: "sha256", encoding: "jcs-nfc-v1", sha256: "c".repeat(64), source: { owner: "cognate-workbench", kind: "instrument", identity: "instrument:json-check", revision: "rev-1" } },
+    governing_context: "ctx:mode-governed",
+    ...over,
+  });
+  const fakeAdmission = (over: Obj = {}): AssignmentAdmission => ({
+    verify: async (caller, ref) => ({ tenant: caller.tenant, delegate: caller.actor, expiresAt: EXPIRES, bindingDigest: DIGEST, verifiedAssignment: { owner: "sea-forge", kind: "case_assignment", identity: ref.assignmentId, revision: DIGEST }, ...ref, ...over }),
+    lookup: async () => undefined,
+  });
+  async function openAdmitted(opts: { admission?: AssignmentAdmission; resolver?: unknown; echoAuthority?: boolean } = {}) {
+    const seen: GovernedOperation[] = [];
+    const authority: GovernanceAuthority = { decide: async (op) => { seen.push(op); const b = (op as Obj).admissionBinding; return b ? { disposition: "allow", reason: "granted", criterionBinding: { ...b, principal: "cognate-service" } } as never : { disposition: "allow", reason: "granted" }; } };
+    runtime = await createRuntime({
+      store: ":memory:", agents,
+      policy: { authorize: () => ({ allow: true, policyId: "test", reason: "ok" }) },
+      actions: { authorize: () => ({ allow: true, reason: "ok" }) },
+      ...(opts.echoAuthority ? { governance: { mode: "sea-forge" as const, worldRef: WORLD_REF, authority } } : {}),
+      ...(opts.admission ? { seaAssignmentAdmission: opts.admission } : {}),
+      ...(opts.resolver !== undefined ? { criterionBindingResolver: opts.resolver as never } : {}),
+    });
+    return { rt: runtime, seen };
+  }
+  const assignedStart = (rt: Runtime, k: number, key: string, over: Obj = {}) => {
+    const a = assignmentFor(k);
+    return rt.service.startRun(delegate, { agent: "agent.quick", input: {}, idempotencyKey: key, caseContext: contextFor(a), assignment: a, assignmentLinkId: `link-${k}`, linkExpiresAt: EXPIRES, ...over });
+  };
+
+  test("runtime-synthesized verified_assignment is frozen on run.started and survives the authority echo", async () => {
+    const { rt, seen } = await openAdmitted({ admission: fakeAdmission(), resolver: async () => approved(), echoAuthority: true });
+    const a = assignmentFor(51);
+    const run = await assignedStart(rt, 51, "wp23-echo");
+    const events = await eventsOf(rt, run.runId);
+    const started = events[0]!.metadata as Obj;
+    const want = { owner: "sea-forge", kind: "case_assignment", identity: a.assignment_id, revision: DIGEST };
+    expect(started.admissionBinding.verified_assignment).toEqual(want);
+    expect(started.admissionBinding.principal).toBe("cognate-service");
+    expect(started).toMatchObject({ assignmentLinkId: "link-51", linkExpiresAt: EXPIRES, verifiedAssignment: want });
+    const startOp = seen.find((o) => o.kind === "action" && o.action === "run.start") as Obj;
+    expect(startOp.admissionBinding.verified_assignment).toEqual(want);
+  });
+
+  test("a host verified_assignment that disagrees with the runtime synthesis is refused and starts nothing", async () => {
+    const { rt } = await openAdmitted({ admission: fakeAdmission(), resolver: async () => approved({ verified_assignment: { owner: "sea-forge", kind: "case_assignment", identity: assignmentFor(52).assignment_id, revision: "c".repeat(64) } }) });
+    await expect(assignedStart(rt, 52, "wp23-host-mismatch")).rejects.toMatchObject({ code: "failed_precondition" });
+    expect(await rt.service.listRuns(delegate, {})).toHaveLength(0);
+  });
+
+  test("assigned replay returns the same run retaining the link binding; a cross-epoch same-key start is refused", async () => {
+    const { rt } = await openAdmitted({ admission: fakeAdmission() });
+    const first = await assignedStart(rt, 53, "wp23-epoch");
+    const again = await assignedStart(rt, 53, "wp23-epoch");
+    expect(again.runId).toBe(first.runId);
+    const events = await eventsOf(rt, first.runId);
+    expect(events[0]!.metadata).toMatchObject({ assignmentLinkId: "link-53", linkExpiresAt: EXPIRES });
+    // A plain (legacy-scope) start under the assigned key crosses the epoch boundary: refused, never reinterpreted.
+    await expect(rt.service.startRun(delegate, { agent: "agent.quick", input: {}, idempotencyKey: "wp23-epoch" })).rejects.toMatchObject({ code: "failed_precondition" });
+    // And the reverse order: a legacy key cannot be replayed as an assigned (epoch-v2) start.
+    await rt.service.startRun(delegate, { agent: "agent.quick", input: {}, idempotencyKey: "wp23-legacy" });
+    await expect(assignedStart(rt, 54, "wp23-legacy")).rejects.toMatchObject({ code: "failed_precondition" });
+  });
+
+  test("no-resolver standalone: verified assignment alone admits and freezes verifiedAssignment without an admissionBinding", async () => {
+    const { rt } = await openAdmitted({ admission: fakeAdmission() });
+    const run = await assignedStart(rt, 55, "wp23-standalone");
+    const events = await eventsOf(rt, run.runId);
+    const started = events[0]!.metadata as Obj;
+    expect(started.admissionBinding).toBeUndefined();
+    expect(started.verifiedAssignment).toEqual({ owner: "sea-forge", kind: "case_assignment", identity: assignmentFor(55).assignment_id, revision: DIGEST });
+  });
+
+  test("a configured resolver that returns nothing still refuses a managed assigned start (fail closed)", async () => {
+    const { rt } = await openAdmitted({ admission: fakeAdmission(), resolver: async () => undefined });
+    await expect(assignedStart(rt, 56, "wp23-resolver-empty")).rejects.toMatchObject({ code: "failed_precondition" });
+    expect(await rt.service.listRuns(delegate, {})).toHaveLength(0);
+  });
+
+  test("expired, superseded and delegate-mismatched verifications, and a missing verifier, are refused", async () => {
+    const past = "2000-01-01T00:00:00Z";
+    { const { rt } = await openAdmitted({ admission: fakeAdmission({ expiresAt: past }) });
+      await expect(assignedStart(rt, 57, "wp23-expired", { linkExpiresAt: past })).rejects.toMatchObject({ code: "permission_denied" }); }
+    { const { rt } = await openAdmitted({ admission: fakeAdmission({ linkId: "link-superseded" }) });
+      await expect(assignedStart(rt, 58, "wp23-superseded")).rejects.toMatchObject({ code: "permission_denied" }); }
+    { const { rt } = await openAdmitted({ admission: fakeAdmission({ delegate: { id: "mallory", kind: "agent" } }) });
+      await expect(assignedStart(rt, 59, "wp23-wrong-delegate")).rejects.toMatchObject({ code: "permission_denied" }); }
+    { const { rt } = await openAdmitted({});
+      await expect(assignedStart(rt, 60, "wp23-no-verifier")).rejects.toMatchObject({ code: "permission_denied" });
+      expect(await rt.service.listRuns(delegate, {})).toHaveLength(0); }
+  });
+  test("overlapping ordinary and assigned starts under one key commit exactly one run across epochs (#129)", async () => {
+    const inner = openSqliteStore({ path: ":memory:" });
+    let arrived = 0;
+    let release!: () => void;
+    const barrier = new Promise<void>((r) => (release = r));
+    const safeguard = setTimeout(() => release(), 5_000);
+    const store = new Proxy(inner, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (prop !== "getIdempotency") return typeof value === "function" ? value.bind(target) : value;
+        return async (scope: string, key: string) => {
+          if (key === "wp23-race" && (scope.endsWith(":run.start") || scope.endsWith(":run.start.v2"))) {
+            arrived++;
+            if (arrived === 2) release();
+            await barrier;
+          }
+          return (value as (s: string, k: string) => Promise<unknown>).call(target, scope, key);
+        };
+      },
+    });
+    runtime = await createRuntime({
+      store: { store }, agents,
+      policy: { authorize: () => ({ allow: true, policyId: "test", reason: "ok" }) },
+      actions: { authorize: () => ({ allow: true, reason: "ok" }) },
+      seaAssignmentAdmission: fakeAdmission(),
+    });
+    try {
+      const results = await Promise.allSettled([
+        assignedStart(runtime, 61, "wp23-race"),
+        runtime.service.startRun(delegate, { agent: "agent.quick", input: {}, idempotencyKey: "wp23-race" }),
+      ]);
+      clearTimeout(safeguard);
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0]!.reason).toMatchObject({ code: "failed_precondition" });
+      expect(await runtime.service.listRuns(delegate, {})).toHaveLength(1);
+    } finally {
+      clearTimeout(safeguard);
+    }
+  });
+
 });

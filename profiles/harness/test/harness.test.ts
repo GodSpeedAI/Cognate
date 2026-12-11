@@ -205,3 +205,26 @@ async function waitForStatus(runtime: Runtime, runId: string, status: string) {
   }
   throw new Error(`run ${runId} never reached ${status}`);
 }
+
+describe("governance-only env does not force assignment admission (#129)", () => {
+  const ENV_KEYS = ["COGNATE_GOVERNANCE", "COGNATE_SEA_FORGE_SOCKET", "COGNATE_WORLD_REF", "COGNATE_SEMANTIC_REF", "COGNATE_SEA_FORGE_ACTOR"] as const;
+  let saved: Record<string, string | undefined>;
+  let localH: Harness | undefined;
+  const set = (vars: Record<string, string | undefined>) => { for (const k of ENV_KEYS) { const v = vars[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; } };
+  afterEach(async () => { await localH?.close(); localH = undefined; if (saved) set(saved); saved = undefined as never; });
+  test("sea-forge governance env without a semantic ref starts with no admission provider", async () => {
+    saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    set({ COGNATE_GOVERNANCE: "sea-forge", COGNATE_SEA_FORGE_SOCKET: "/tmp/cognate-harness-test.sock", COGNATE_WORLD_REF: `world:demo@sha256:${"a".repeat(64)}`, COGNATE_SEMANTIC_REF: undefined, COGNATE_SEA_FORGE_ACTOR: undefined });
+    localH = await createHarness({ store: ":memory:", caller: alice });
+    expect(localH.seaAssignmentAdmission).toBeUndefined();
+  });
+  test("a semantic ref completes the env wiring; explicit false disables it", async () => {
+    saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    set({ COGNATE_GOVERNANCE: "sea-forge", COGNATE_SEA_FORGE_SOCKET: "/tmp/cognate-harness-test.sock", COGNATE_WORLD_REF: `world:demo@sha256:${"a".repeat(64)}`, COGNATE_SEMANTIC_REF: "fde-sop.work::Task", COGNATE_SEA_FORGE_ACTOR: undefined });
+    localH = await createHarness({ store: ":memory:", caller: alice });
+    expect(localH.seaAssignmentAdmission).toBeDefined();
+    await localH.close(); localH = undefined;
+    localH = await createHarness({ store: ":memory:", caller: alice, seaAssignmentAdmission: false });
+    expect(localH.seaAssignmentAdmission).toBeUndefined();
+  });
+});

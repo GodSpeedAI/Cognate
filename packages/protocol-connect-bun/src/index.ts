@@ -5,11 +5,15 @@ import type { ConnectRouter, ConnectRouterOptions, Transport } from "@connectrpc
 import { createFetchHandler } from "@connectrpc/connect/protocol";
 import { createConnectTransport } from "@connectrpc/connect-web";
 import { registerRuntimeService } from "@godspeedai/cognate-protocol-connect";
-import type { Caller, RuntimeService } from "@godspeedai/cognate-runtime-api";
+import type { AssignmentAdmission, Caller, RuntimeService } from "@godspeedai/cognate-runtime-api";
+
+export { seaAssignmentAdmission, seaAssignmentAdmissionFromEnv, ENV_SEA_ASSIGNMENT_SOCKET, ENV_SEA_ASSIGNMENT_ACTOR, ENV_SEA_ASSIGNMENT_SEMANTIC_REF } from "./sea-admission.ts";
+export type { SeaAdmissionOptions } from "./sea-admission.ts";
 
 export interface ServeOptions {
   readonly service: RuntimeService;
   readonly authenticate: (headers: Headers) => Caller | undefined | Promise<Caller | undefined>;
+  readonly assignmentAdmission?: AssignmentAdmission;
   readonly port?: number;
   readonly hostname?: string;
   readonly limits?: {
@@ -57,7 +61,7 @@ export function serveRuntime(options: ServeOptions): RuntimeServer {
 
   const connectFetch = createConnectFetchHandler({
     routes(router) {
-      registerRuntimeService(router, options.service, { authenticate: options.authenticate, maxJsonDepth });
+      registerRuntimeService(router, options.service, { authenticate: options.authenticate, maxJsonDepth, assignmentAdmission: options.assignmentAdmission });
     },
   });
 
@@ -108,10 +112,21 @@ export function connectTransport(baseUrl: string, options?: { readonly useBinary
   return createConnectTransport({ baseUrl, useBinaryFormat: options?.useBinaryFormat ?? false, fetch: fetchNoCache });
 }
 
-/** Test/dev authenticator: `Bearer <tenant>:<principalId>`. Not for production use. */
+/**
+ * Test/dev authenticator: `Bearer <tenant>:<principalId>` (a user principal) or
+ * `Bearer agent:<tenant>:<principalId>` (an agent principal, e.g. an assignment delegate the
+ * SEA admission provider requires to be kind "agent"). Not for production use: identity stays
+ * in transport authentication, never in the request payload (#129).
+ */
 export function devTokenAuthenticator(headers: Headers): Caller | undefined {
-  const match = /^Bearer ([^:\s]+):([^:\s]+)$/.exec(headers.get("authorization") ?? "");
+  const authorization = headers.get("authorization") ?? "";
+  const agent = /^Bearer agent:([^:\s]+):([^:\s]+)$/.exec(authorization);
+  if (agent) return { tenant: agent[1]!, actor: { id: agent[2]!, kind: "agent" } };
+  const match = /^Bearer ([^:\s]+):([^:\s]+)$/.exec(authorization);
   return match ? { tenant: match[1]!, actor: { id: match[2]!, kind: "user" } } : undefined;
 }
 
 export const devToken = (caller: Caller): string => `${caller.tenant}:${caller.actor.id}`;
+
+/** Dev token for an agent principal (`agent:<tenant>:<principalId>`), counterpart of `devToken`. */
+export const devAgentToken = (caller: Caller): string => `agent:${caller.tenant}:${caller.actor.id}`;

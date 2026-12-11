@@ -1,7 +1,7 @@
 {
   "name": "@godspeedai/cognate-profile-harness",
   "version": "0.19.0",
-  "description": "Harness reference profile: model providers, tool registry, agent loop, sessions, storage, skills, scheduler, sandbox, replaceable services, subagents (spec §29.2). No kernel additions.",
+  "description": "Harness reference profile: model providers, tool registry, agent loop, sessions, storage, skills, scheduler, sandbox, replaceable services, subagents (spec \u00a729.2). No kernel additions.",
   "type": "module",
   "license": "Apache-2.0",
   "repository": {
@@ -28,7 +28,8 @@
     "@godspeedai/cognate-profile": "workspace:*",
     "@godspeedai/cognate-provider-openai-compatible": "workspace:*",
     "@godspeedai/cognate-runtime-api": "workspace:*",
-    "@godspeedai/cognate-runtime-bun": "workspace:*"
+    "@godspeedai/cognate-runtime-bun": "workspace:*",
+    "@godspeedai/cognate-protocol-connect-bun": "workspace:*"
   },
   "devDependencies": {
     "@godspeedai/cognate-provider-local": "workspace:*"

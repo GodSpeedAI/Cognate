@@ -257,6 +257,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     recall: recallFor(store, options.cognition),
     outboxFor: options.outboxFor ?? (() => []),
     criterionBindingResolver: options.criterionBindingResolver,
+    seaAssignmentAdmission: options.seaAssignmentAdmission,
     controllers: executionControllers,
     shutdownSignal: shutdown.signal,
     remoteOffers: new RemoteOfferRegistry(),

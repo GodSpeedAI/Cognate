@@ -45,5 +45,5 @@ if (available) storeConformance(
       },
     };
   },
-  { persistent: true, fencedOutbox: true },
+  { persistent: true, fencedOutbox: true, commitBefore: true },
 );
