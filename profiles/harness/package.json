@@ -1,7 +1,7 @@
 {
   "name": "@godspeedai/cognate-profile-harness",
-  "version": "0.19.0",
-  "description": "Harness reference profile: model providers, tool registry, agent loop, sessions, storage, skills, scheduler, sandbox, replaceable services, subagents (spec \u00a729.2). No kernel additions.",
+  "version": "0.20.0",
+  "description": "Harness reference profile: model providers, tool registry, agent loop, sessions, storage, skills, scheduler, sandbox, replaceable services, subagents (spec §29.2). No kernel additions.",
   "type": "module",
   "license": "Apache-2.0",
   "repository": {

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-store-memory-v0.19.0...cognate-store-memory-v0.20.0) (2026-12-11)
+
+
+### Features
+
+* **runtime:** WP-23 verified-assignment admission at run start ([#120](https://github.com/GodSpeedAI/Cognate/issues/120)) ([#129](https://github.com/GodSpeedAI/Cognate/issues/129)) ([2c6782e](https://github.com/GodSpeedAI/Cognate/commit/2c6782e6f98b5715d8415afe08e25e9a8ae0f9c8))
+
 ## [0.19.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-store-memory-v0.18.0...cognate-store-memory-v0.19.0) (2026-12-10)
 
 
