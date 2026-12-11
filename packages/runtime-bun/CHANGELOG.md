@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.21.0...cognate-runtime-bun-v0.22.0) (2026-12-11)
+
+
+### Features
+
+* **runtime:** comparison evidence seam on SeaForgeAuthority.settle (SEA-Forge[#229](https://github.com/GodSpeedAI/Cognate/issues/229)) ([#133](https://github.com/GodSpeedAI/Cognate/issues/133)) ([c6bb55c](https://github.com/GodSpeedAI/Cognate/commit/c6bb55cfafef9497a34e563d7608985cb0e0e623))
+
 ## [0.21.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.20.0...cognate-runtime-bun-v0.21.0) (2026-12-11)
 
 
