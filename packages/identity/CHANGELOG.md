@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-identity-v0.20.0...cognate-identity-v0.21.0) (2026-12-11)
+
+
+### Miscellaneous Chores
+
+* **cognate-identity:** Synchronize cognate SDK packages versions
+
 ## [0.20.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-identity-v0.19.0...cognate-identity-v0.20.0) (2026-12-11)
 
 

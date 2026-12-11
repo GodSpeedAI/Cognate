@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.20.0...cognate-runtime-bun-v0.21.0) (2026-12-11)
+
+
+### Features
+
+* **runtime:** generic typed authority-request send on SeaForgeAuthority ([#221](https://github.com/GodSpeedAI/Cognate/issues/221)) ([#131](https://github.com/GodSpeedAI/Cognate/issues/131)) ([57f6ffc](https://github.com/GodSpeedAI/Cognate/commit/57f6ffc7f40b35ef7220a732c2e28c6fbe2f55a1))
+
 ## [0.20.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.19.0...cognate-runtime-bun-v0.20.0) (2026-12-11)
 
 
