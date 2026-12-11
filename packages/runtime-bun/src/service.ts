@@ -13,6 +13,9 @@ import { assignmentControlStream, foldRun, isTerminal, observationStream, RUN_EX
 
 const PAGE = 500;
 
+/** Records collection holding the atomic run.start epoch guard (one row per caller+idempotency key). */
+const RUN_START_GUARD = "run-start-keys";
+
 export function createService(core: Core, publicProjections: ReadonlySet<string>): {
   readonly service: RuntimeService;
   readonly startRlmChild: (parentRunId: string, invocationId: string) => Promise<RunView>;
@@ -180,6 +183,15 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       const boundForEpoch = approvedBinding !== undefined || verifiedAssignment !== undefined;
       const runStartScope = boundForEpoch ? epochRunStartScope : legacyRunStartScope;
       const otherRunStartScope = boundForEpoch ? legacyRunStartScope : epochRunStartScope;
+      // Atomic cross-epoch guard (#129): the existence probe above is check-then-commit, so two
+      // overlapping starts under one key (one per epoch) could both read absence and both commit.
+      // The commit below therefore also CAS-writes this guard record (expectedVersion 0) in the
+      // SAME transaction for every public start: the loser of the race fails the CAS, its whole
+      // commit rolls back (no run, no outbox), and the catch maps it to the same typed refusal.
+      // A same-scope replay never reaches the CAS — every store replays the idempotency record
+      // first — so sequential behaviour and fingerprints are unchanged. RLM child starts keep
+      // their structured unique keys and carry no guard record.
+      const runStartGuardId = `${encodeURIComponent(caller.tenant)}/${encodeURIComponent(caller.actor.id)}/${encodeURIComponent(request.idempotencyKey)}`;
       if (!store.getIdempotency) {
         throw new ServiceError("failed_precondition", `legacy_idempotency_replay_rejected: the store does not implement getIdempotency, so the run.start epoch guard cannot be applied; refusing fail-closed across the epoch boundary (Q50)`);
       }
@@ -296,6 +308,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
               : []),
           ],
           records: [
+            ...(rlmAdmission ? [] : [{ collection: RUN_START_GUARD, id: runStartGuardId, expectedVersion: 0, value: { tenant: caller.tenant, actorId: caller.actor.id, scope: runStartScope } }]),
             { collection: RUNS, id: runId, expectedVersion: 0, value: { tenant: caller.tenant, agent: agent.id, correlationId, startedBy: caller.actor.id, scopeId } },
             // One run per assignment id (README section 11: a k already issued is ASSIGNMENT_ID_INVALID); a resume
             // uses resumeAssignment on the run, it does not start another one.
@@ -320,6 +333,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
           throw new ServiceError("failed_precondition", `agent.rlm start lost a compare-and-set: the control stream changed while it was starting (${error.message})`);
         }
         if (error instanceof CommitDeadlineError) throw new ServiceError("permission_denied", "assignment admission denied");
+        if (error instanceof RecordConflictError && error.collection === RUN_START_GUARD && error.id === runStartGuardId) throw new ServiceError("failed_precondition", `legacy_idempotency_replay_rejected: idempotency key ${request.idempotencyKey} was concurrently claimed by a ${boundForEpoch ? "pre-epoch" : "epoch-v2"} run.start under scope ${otherRunStartScope}; bound starts commit under run.start.v2 and unbound starts under run.start, and a replay across the epoch boundary is never reinterpreted as a new execution — use a new idempotency key`);
         if (assignment && error instanceof RecordConflictError) throw new AssignmentRefusedError("ASSIGNMENT_ID_INVALID", `${assignment.assignment_id} was already issued to a run; resume it, or take a new k`);
         throw error;
       }

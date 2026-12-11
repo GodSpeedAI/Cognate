@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createRouterTransport } from "@connectrpc/connect";
 import { registerRuntimeService, createRemoteRuntimeService } from "@godspeedai/cognate-protocol-connect";
-import { seaAssignmentAdmission } from "../src/index.ts";
+import { seaAssignmentAdmission, seaAssignmentAdmissionFromEnv } from "../src/index.ts";
 
 // A real unix-socket SFWP stub: one NDJSON request per connection, like the SEA cell's channel.
 function sfwpStub(answer: (request: any) => unknown): { socket: string; requests: any[]; stop: () => Promise<void> } {
@@ -194,5 +194,56 @@ describe("seaAssignmentAdmission", () => {
     await expect(deniedRemote.startRun(caller, { agent: "a", input: null, idempotencyKey: "k2", assignmentRef: ref }))
       .rejects.toMatchObject({ code: "permission_denied", message: "assignment admission denied" });
     expect(starts).toHaveLength(1);
+  });
+});
+
+describe("seaAssignmentAdmission transport deadlines (§129 coderabbit)", () => {
+  test("a silent SEA socket is closed when the read deadline expires", async () => {
+    const path = `${import.meta.dir}/.sfwp-hang-${crypto.randomUUID()}.sock`;
+    let markClosed!: () => void;
+    const closed = new Promise<void>((r) => (markClosed = r));
+    const server = Bun.listen({
+      unix: path,
+      socket: {
+        data() { /* never reply */ },
+        close() { markClosed(); },
+      },
+    });
+    servers.push({ stop: async () => await server.stop(true) });
+    const admission = seaAssignmentAdmission({ endpoint: path, principal: { actorId: "operator_local", role: "operator" }, semanticRef: "fde-sop.work::Task", deadlineMs: 200 });
+    expect(await admission.verify(caller, ref)).toBeUndefined();
+    const seen = await Promise.race([closed.then(() => true), Bun.sleep(2_000).then(() => false)]);
+    expect(seen).toBe(true);
+  });
+
+  test("a multibyte character split across chunks survives intact", async () => {
+    const fancy = structuredClone(binding);
+    fancy.binding.assignment.brief.instruction = "Record the café verifier observation.";
+    const path = `${import.meta.dir}/.sfwp-split-${crypto.randomUUID()}.sock`;
+    const server = Bun.listen({
+      unix: path,
+      socket: {
+        async data(socket, data) {
+          void data;
+          const bytes = new TextEncoder().encode(`${JSON.stringify(fancy)}\n`);
+          const cut = bytes.indexOf(0xc3); // first byte of the two-byte é
+          expect(cut).toBeGreaterThan(0);
+          socket.write(bytes.slice(0, cut + 1));
+          await Bun.sleep(25);
+          socket.write(bytes.slice(cut + 1));
+        },
+      },
+    });
+    servers.push({ stop: async () => await server.stop(true) });
+    const admission = seaAssignmentAdmission({ endpoint: path, principal: { actorId: "operator_local", role: "operator" }, semanticRef: "fde-sop.work::Task" });
+    const resolved = await admission.lookup(caller, ref);
+    expect(resolved?.assignment.brief.instruction).toBe("Record the café verifier observation.");
+  });
+
+  test("seaAssignmentAdmissionFromEnv wires only when socket and semantic ref are set (governance-only env stays undefined)", () => {
+    expect(seaAssignmentAdmissionFromEnv({})).toBeUndefined();
+    expect(seaAssignmentAdmissionFromEnv({ COGNATE_SEA_FORGE_SOCKET: "/tmp/x.sock" })).toBeUndefined();
+    expect(seaAssignmentAdmissionFromEnv({ COGNATE_SEA_FORGE_SOCKET: "/tmp/x.sock", COGNATE_SEMANTIC_REF: "fde-sop.work::Task" })).toBeDefined();
+    expect(seaAssignmentAdmissionFromEnv({ COGNATE_SEMANTIC_REF: "fde-sop.work::Task" })).toBeUndefined();
   });
 });

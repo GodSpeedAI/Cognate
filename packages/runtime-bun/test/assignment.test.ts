@@ -652,4 +652,47 @@ describe("verified assignment admission (WP-23)", () => {
       await expect(assignedStart(rt, 60, "wp23-no-verifier")).rejects.toMatchObject({ code: "permission_denied" });
       expect(await rt.service.listRuns(delegate, {})).toHaveLength(0); }
   });
+  test("overlapping ordinary and assigned starts under one key commit exactly one run across epochs (#129)", async () => {
+    const inner = openSqliteStore({ path: ":memory:" });
+    let arrived = 0;
+    let release!: () => void;
+    const barrier = new Promise<void>((r) => (release = r));
+    const safeguard = setTimeout(() => release(), 5_000);
+    const store = new Proxy(inner, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (prop !== "getIdempotency") return typeof value === "function" ? value.bind(target) : value;
+        return async (scope: string, key: string) => {
+          if (key === "wp23-race" && (scope.endsWith(":run.start") || scope.endsWith(":run.start.v2"))) {
+            arrived++;
+            if (arrived === 2) release();
+            await barrier;
+          }
+          return (value as (s: string, k: string) => Promise<unknown>).call(target, scope, key);
+        };
+      },
+    });
+    runtime = await createRuntime({
+      store: { store }, agents,
+      policy: { authorize: () => ({ allow: true, policyId: "test", reason: "ok" }) },
+      actions: { authorize: () => ({ allow: true, reason: "ok" }) },
+      seaAssignmentAdmission: fakeAdmission(),
+    });
+    try {
+      const results = await Promise.allSettled([
+        assignedStart(runtime, 61, "wp23-race"),
+        runtime.service.startRun(delegate, { agent: "agent.quick", input: {}, idempotencyKey: "wp23-race" }),
+      ]);
+      clearTimeout(safeguard);
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0]!.reason).toMatchObject({ code: "failed_precondition" });
+      expect(await runtime.service.listRuns(delegate, {})).toHaveLength(1);
+    } finally {
+      clearTimeout(safeguard);
+    }
+  });
+
 });

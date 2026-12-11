@@ -176,11 +176,13 @@ export interface HarnessOptions {
   /**
    * SEA assignment admission for assigned starts (#120). Default: built from the environment
    * (`COGNATE_SEA_FORGE_SOCKET` + `COGNATE_SEA_FORGE_ACTOR` + `COGNATE_SEMANTIC_REF`, the same
-   * socket/actor precedents as `governanceFromEnv`) via `seaAssignmentAdmissionFromEnv`; unset
-   * socket means no admission and assigned starts fail closed. The composed admission is exposed
+   * socket/actor precedents as `governanceFromEnv`) via `seaAssignmentAdmissionFromEnv`; the env
+   * wiring is independently opt-in (socket AND `COGNATE_SEMANTIC_REF`), so a governance-only env
+   * starts with no admission and assigned starts fail closed. Pass `false` to disable env wiring
+   * explicitly. The composed admission is exposed
    * on the returned `Harness` so a serving composition can pass the same instance to the wire.
    */
-  readonly seaAssignmentAdmission?: AssignmentAdmission;
+  readonly seaAssignmentAdmission?: AssignmentAdmission | false;
 }
 
 export interface Harness {
@@ -336,7 +338,7 @@ export async function createHarness(options: HarnessOptions): Promise<Harness> {
   const policy: Policy = rulePolicy("harness-allow-all", [() => ({ allow: true, policyId: "harness-allow-all", reason: "harness policy allows all invocations by default (spec §29.2)" })]);
   const actions: ActionPolicy = { authorize: () => ({ allow: true, reason: "harness actions policy allows system and default users (spec §29.2)" }) };
 
-  const seaAssignmentAdmission = options.seaAssignmentAdmission ?? seaAssignmentAdmissionFromEnv(process.env);
+  const seaAssignmentAdmission = options.seaAssignmentAdmission === false ? undefined : (options.seaAssignmentAdmission ?? seaAssignmentAdmissionFromEnv(process.env));
   const runtime = await createRuntime({ store: options.store, policy, actions, governance: options.governance ?? governanceFromEnv(process.env), ...(seaAssignmentAdmission ? { seaAssignmentAdmission } : {}), agents: [loopAgent, ...(options.agents ?? [])] });
 
   async function mount(component: Component): Promise<ComponentHandle> {

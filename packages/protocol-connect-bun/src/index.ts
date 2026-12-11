@@ -112,10 +112,21 @@ export function connectTransport(baseUrl: string, options?: { readonly useBinary
   return createConnectTransport({ baseUrl, useBinaryFormat: options?.useBinaryFormat ?? false, fetch: fetchNoCache });
 }
 
-/** Test/dev authenticator: `Bearer <tenant>:<principalId>`. Not for production use. */
+/**
+ * Test/dev authenticator: `Bearer <tenant>:<principalId>` (a user principal) or
+ * `Bearer agent:<tenant>:<principalId>` (an agent principal, e.g. an assignment delegate the
+ * SEA admission provider requires to be kind "agent"). Not for production use: identity stays
+ * in transport authentication, never in the request payload (#129).
+ */
 export function devTokenAuthenticator(headers: Headers): Caller | undefined {
-  const match = /^Bearer ([^:\s]+):([^:\s]+)$/.exec(headers.get("authorization") ?? "");
+  const authorization = headers.get("authorization") ?? "";
+  const agent = /^Bearer agent:([^:\s]+):([^:\s]+)$/.exec(authorization);
+  if (agent) return { tenant: agent[1]!, actor: { id: agent[2]!, kind: "agent" } };
+  const match = /^Bearer ([^:\s]+):([^:\s]+)$/.exec(authorization);
   return match ? { tenant: match[1]!, actor: { id: match[2]!, kind: "user" } } : undefined;
 }
 
 export const devToken = (caller: Caller): string => `${caller.tenant}:${caller.actor.id}`;
+
+/** Dev token for an agent principal (`agent:<tenant>:<principalId>`), counterpart of `devToken`. */
+export const devAgentToken = (caller: Caller): string => `agent:${caller.tenant}:${caller.actor.id}`;

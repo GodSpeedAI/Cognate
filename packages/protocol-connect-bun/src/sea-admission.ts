@@ -47,30 +47,46 @@ export interface SeaAdmissionOptions {
 /** One newline-delimited JSON request/response over a fresh unix socket. */
 function ndjsonRequest(endpoint: string, request: unknown, deadlineMs: number): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    let buffer = "";
+    // Raw bytes accumulate until the newline and decode once: decoding per chunk would corrupt a
+    // multibyte UTF-8 character split across chunk boundaries (#129). Once settled (deadline,
+    // answer or error) the socket is closed and late data is ignored, so a silent peer cannot
+    // retain the connection or grow the buffer after the read has failed.
+    let pending = new Uint8Array(0);
     let settled = false;
-    const finish = (settle: () => void) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        settle();
+    let live: { end(): void } | undefined;
+    const finish = (settle: () => void, close = true) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (close) {
+        try { live?.end(); } catch { /* already gone */ }
       }
+      settle();
     };
     const timer = setTimeout(() => finish(() => reject(new Error("SFWP read deadline exceeded"))), deadlineMs);
     Bun.connect({
       unix: endpoint,
       socket: {
         open(socket) {
+          if (settled) {
+            try { socket.end(); } catch { /* already gone */ }
+            return;
+          }
+          live = socket;
           socket.write(`${JSON.stringify(request)}\n`);
         },
         data(socket, chunk) {
-          buffer += chunk;
-          const end = buffer.indexOf("\n");
+          if (settled) return;
+          const bytes = chunk instanceof Uint8Array ? chunk : new TextEncoder().encode(String(chunk));
+          const merged = new Uint8Array(pending.length + bytes.length);
+          merged.set(pending);
+          merged.set(bytes, pending.length);
+          pending = merged;
+          const end = pending.indexOf(0x0a);
           if (end < 0) return;
-          const line = buffer.slice(0, end);
+          const line = new TextDecoder().decode(pending.slice(0, end));
           finish(() => {
             try {
-              socket.end();
               resolve(JSON.parse(line));
             } catch (error) {
               reject(new Error(`SFWP answer is not JSON: ${String(error)}`));
@@ -78,10 +94,10 @@ function ndjsonRequest(endpoint: string, request: unknown, deadlineMs: number): 
           });
         },
         error(_socket, error) {
-          finish(() => reject(error));
+          finish(() => reject(error), false);
         },
       },
-    }).catch((error) => finish(() => reject(error)));
+    }).catch((error) => finish(() => reject(error), false));
   });
 }
 
@@ -183,9 +199,11 @@ export const ENV_SEA_ASSIGNMENT_SEMANTIC_REF = "COGNATE_SEMANTIC_REF";
 
 /**
  * Build the production provider from the environment (the standalone composition root's wiring,
- * #120 R8 Cognate half). No socket set: `undefined` — assigned starts then fail closed, exactly
- * as when no admission is configured. A socket set without a semantic ref is a misconfiguration
- * and throws rather than guessing. The principal defaults as in `governanceFromEnv`
+ * #120 R8 Cognate half). Admission is independently opt-in: it wires only when BOTH the socket
+ * and a semantic ref are set. A governance-only environment (socket set for `governanceFromEnv`,
+ * no semantic ref) yields `undefined` here and must not break harness startup (#129) — assigned
+ * starts then fail closed, exactly as when no admission is configured. The principal defaults
+ * as in `governanceFromEnv`
  * (`cognate-service`/`service`); it must name an actor SEA entitles to read the binding (the
  * link's delegate or delegator).
  */
@@ -196,7 +214,7 @@ export function seaAssignmentAdmissionFromEnv(
   const endpoint = env[ENV_SEA_ASSIGNMENT_SOCKET]?.trim();
   if (!endpoint) return undefined;
   const semanticRef = options.semanticRef ?? env[ENV_SEA_ASSIGNMENT_SEMANTIC_REF]?.trim();
-  if (!semanticRef) throw new Error(`${ENV_SEA_ASSIGNMENT_SEMANTIC_REF} (or options.semanticRef) is required when ${ENV_SEA_ASSIGNMENT_SOCKET} is set for SEA assignment admission; refusing to guess`);
+  if (!semanticRef) return undefined;
   const actorId = env[ENV_SEA_ASSIGNMENT_ACTOR]?.trim() || "cognate-service";
   return seaAssignmentAdmission({
     endpoint,

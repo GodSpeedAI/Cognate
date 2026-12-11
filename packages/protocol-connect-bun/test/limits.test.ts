@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createRuntime, type Runtime } from "@godspeedai/cognate-runtime-bun";
 import type { AgentDefinition } from "@godspeedai/cognate-runtime-api";
-import { devTokenAuthenticator, serveRuntime, type RuntimeServer } from "../src/index.ts";
+import { devAgentToken, devTokenAuthenticator, serveRuntime, type RuntimeServer } from "../src/index.ts";
 
 const slow: AgentDefinition = { id: "agent.echo", version: "1.0.0", run: async (i) => i };
 let runtime: Runtime;
@@ -76,5 +76,16 @@ describe("protocol limits (§32)", () => {
     const response = await call("StartRun", { agent: "agent.echo", input: { ok: true }, idempotencyKey: "fine" });
     expect(response.status).toBe(200);
     expect(((await response.json()) as { runId: string }).runId).toBeString();
+  });
+});
+
+describe("dev token authenticator kinds", () => {
+  test("agent: prefix represents an agent principal; the plain form stays a user", () => {
+    const agent = devTokenAuthenticator(new Headers({ authorization: "Bearer agent:tenant-a:agent-1" }));
+    expect(agent).toEqual({ tenant: "tenant-a", actor: { id: "agent-1", kind: "agent" } });
+    const user = devTokenAuthenticator(new Headers({ authorization: "Bearer tenant-a:alice" }));
+    expect(user).toEqual({ tenant: "tenant-a", actor: { id: "alice", kind: "user" } });
+    expect(devAgentToken(agent!)).toBe("agent:tenant-a:agent-1");
+    expect(devTokenAuthenticator(new Headers({ authorization: `Bearer ${devAgentToken(agent!)}` }))).toEqual(agent);
   });
 });
