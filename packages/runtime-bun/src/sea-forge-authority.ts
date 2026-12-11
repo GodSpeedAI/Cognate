@@ -184,7 +184,7 @@ export interface AuthorityRequestEnvelope {
 }
 
 /** The CEP `authority_request` envelope for one operation (profile godspeed.authority_request). */
-export function buildAuthorityRequest(operation: GovernedOperation, worldRef: string, now: Date = new Date(), approval?: ApprovalReference, carry?: CarriedWork): { envelope: Obj; operationId: string } {
+export function buildAuthorityRequest(operation: GovernedOperation, worldRef: string, now: Date = new Date(), approval?: ApprovalReference, carry?: CarriedWork): { envelope: AuthorityRequestEnvelope; operationId: string } {
   const binding = operation.admissionBinding;
   if (binding) {
     // The builder puts the wire form on the wire: a binding that SEA-Forge would refuse is a
@@ -192,7 +192,8 @@ export function buildAuthorityRequest(operation: GovernedOperation, worldRef: st
     const defect = validateAdmissionBinding(binding, { requirePrincipal: true });
     if (defect) throw new Error(`admission_binding_invalid: ${defect}`);
   }
-  return buildEnvelope(describe(operation), worldRef, now, approval, carry, binding);
+  const built = buildEnvelope(describe(operation), worldRef, now, approval, carry, binding);
+  return { envelope: built.envelope as AuthorityRequestEnvelope, operationId: built.operationId };
 }
 
 /**
@@ -865,7 +866,9 @@ export class SeaForgeAuthority implements GovernanceAuthority {
    * `godspeed.authority_request` extension, and sends the envelope verbatim over the existing
    * exchange path — extension fields this client does not build (`operation_type`, an
    * extension-level `scope`, `claims`, any other) travel unchanged, and the caller's object is
-   * not mutated. The operation id and world are read from the envelope itself
+   * not mutated: it is snapshotted once (JSON round-trip, wire-identical) before the send, so
+   * a caller mutating it in flight cannot affect interpretation, and an unserializable value
+   * is `unknown` rather than a rejection. The operation id and world are read from the snapshot
    * (`operation_id`, `scope.world_ref`); an `approval_id` in the extension binds the decision
    * exactly as `decide`'s `approval` argument does. An envelope that cannot name its envelope
    * id, operation or world — or is not an `authority_request` — is `unknown` before anything is
@@ -877,16 +880,29 @@ export class SeaForgeAuthority implements GovernanceAuthority {
     if (!isObj(envelope) || !str(envelope.envelope_id) || envelope.envelope_kind !== "authority_request") {
       return unknown("authority_request envelope must carry an envelope_id and envelope_kind authority_request");
     }
-    const scope: Obj = isObj(envelope.scope) ? envelope.scope : {};
+    // Snapshot once, before anything is sent: the exchange below is async, and interpretation
+    // and proof verification re-read the sent envelope after it resolves. Reading the caller's
+    // object there would let an in-flight mutation flip the echo checks (a mutated binding
+    // refuses a valid echo; a removed one skips the check). The JSON round trip is
+    // wire-identical because the exchange sends the envelope as JSON anyway; a value that
+    // cannot serialize (BigInt, a cycle, …) is a typed `unknown`, never a rejection.
+    let snapshot: Obj;
+    try {
+      snapshot = JSON.parse(JSON.stringify(envelope)) as Obj;
+    } catch (error) {
+      return unknown(`authority_request envelope is not serializable: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!isObj(snapshot)) return unknown("authority_request envelope is not serializable to a JSON object");
+    const scope: Obj = isObj(snapshot.scope) ? snapshot.scope : {};
     const worldRef = str(scope.world_ref);
-    const extensions: Obj = isObj(envelope.extensions) ? envelope.extensions : {};
+    const extensions: Obj = isObj(snapshot.extensions) ? snapshot.extensions : {};
     const ext: Obj = isObj(extensions[REQUEST_PROFILE]) ? extensions[REQUEST_PROFILE] : {};
     const operationId = str(ext.operation_id);
     if (!worldRef || !operationId) {
       return unknown("authority_request envelope must name its operation_id and scope.world_ref");
     }
     const approvalId = str(ext.approval_id);
-    const sent: { envelope: Obj; operationId: string } = { envelope: envelope as Obj, operationId };
+    const sent: { envelope: Obj; operationId: string } = { envelope: snapshot, operationId };
     let response: unknown;
     try {
       response = await exchange(this.options.socketPath, { verb: "authority_request", envelope: sent.envelope, request_id: operationId, actor: this.actor }, this.timeoutMs, this.maxBytes);
