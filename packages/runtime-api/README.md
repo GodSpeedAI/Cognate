@@ -66,6 +66,10 @@ const run = await service.startRun(alice, {
 
 Failures are `ServiceError` with a typed `code`: `not_found`, `permission_denied`, `invalid_argument`, `failed_precondition`, `unavailable`, `deadline_exceeded`, `already_exists`, `unauthenticated`, or `resource_exhausted`.
 
+## Trace correlation
+
+`startRun` and `invoke` accept an optional `traceparent` — the W3C trace carrier. In-process callers pass it as that field; no header is needed. (Over Connect, the serving layer extracts the `traceparent` header and threads it into the same field.) When the value has the valid `version-traceid-spanid-flags` shape, its trace-id part is frozen on the run as `traceId` and carried into governed decisions and observations. An absent or malformed `traceparent` is ignored — it never fails the request — and the run behaves exactly as before. `parseTraceparent`, `traceIdFromTraceparent`, and `isTraceId` are exported for validating the value yourself. Trace ids are a separate correlation field; they do not replace or alter correlation ids.
+
 ## Shared state
 
 A run's state is the fold of its `state.changed` events in store position order. This package owns the canonical fold: `applyStateUpdate` applies one update (a full `snapshot` or an RFC 6902 `patch`), `foldState` folds a sequence of events, and both the runtime and the headless client use them — so every reader derives the same state. Applying a patch that does not fit throws `StatePatchError`; while folding agent-emitted events, such a patch is skipped rather than hiding later updates.

@@ -22,7 +22,7 @@ import {
 import type { Json, StoredEvent } from "@godspeedai/cognate-events";
 import type { SemanticRef } from "@godspeedai/cognate-kernel-api";
 import type { AssignmentAdmission, Caller, ContinuationView, JsonPatchOp, RemoteCapabilityOffer, RunView, RuntimeService, ServiceErrorCode, StateUpdate } from "@godspeedai/cognate-runtime-api";
-import { assignmentBindingMatches, validAssignmentRef, verifiedAssignmentMatches, ServiceError } from "@godspeedai/cognate-runtime-api";
+import { assignmentBindingMatches, parseTraceparent, validAssignmentRef, verifiedAssignmentMatches, ServiceError } from "@godspeedai/cognate-runtime-api";
 
 export interface HandlerOptions {
   /** Establish the caller from request headers (e.g. `authorization: Bearer …`); undefined → unauthenticated. */
@@ -358,6 +358,17 @@ async function requireCaller(options: HandlerOptions, context: HandlerContext): 
   return caller;
 }
 
+/**
+ * The W3C `traceparent` header on this request, validated to shape (SEA-Forge#142 S2).
+ * A malformed header yields undefined and is ignored — it never fails the request; a valid
+ * one threads into startRun/invoke as the optional `traceparent` request field, whose
+ * trace-id part the runtime freezes. HandlerContext carries headers, so this is the seam
+ * where the header becomes the transport-independent field.
+ */
+function traceparentOf(context: HandlerContext) {
+  return parseTraceparent(context.requestHeader.get("traceparent"));
+}
+
 /** Register the RuntimeService routes on a Connect router. ServiceError codes map to Connect codes. */
 export function registerRuntimeService(router: ConnectRouter, service: RuntimeService, options: HandlerOptions): void {
   const depth = options.maxJsonDepth;
@@ -365,12 +376,14 @@ export function registerRuntimeService(router: ConnectRouter, service: RuntimeSe
     async startRun(req, context) {
       try {
         const caller = await requireCaller(options, context);
+        const traceparent = traceparentOf(context);
         const run = await withDeadline(context, service.startRun(caller, {
           agent: req.agent,
           input: decodeValue(req.input, depth),
           idempotencyKey: req.idempotencyKey,
           correlationId: req.correlationId,
           state: req.state !== undefined ? decodeValue(req.state, depth) : undefined,
+          ...(traceparent ? { traceparent: traceparent.traceparent } : {}),
         }));
         return runInit(run);
       } catch (e) { throwConnectError(e); }
@@ -395,9 +408,11 @@ export function registerRuntimeService(router: ConnectRouter, service: RuntimeSe
         const verified = await trusted(() => admission.verify(caller, ref));
         if (!verifiedAssignmentMatches(ref, caller, verified, Date.now())) throw deny();
         const binding = { assignment: resolved.assignment, caseContext: resolved.caseContext, linkExpiresAt: verified.expiresAt, assignmentLinkId: verified.linkId, agent: resolved.agent, input: resolved.input };
+        const traceparent = traceparentOf(context);
         const run = await withDeadline(context, service.startRun(caller, {
           ...binding,
           idempotencyKey: req.idempotencyKey,
+          ...(traceparent ? { traceparent: traceparent.traceparent } : {}),
         }));
         return runInit(run);
       } catch (e) { throwConnectError(e); }
@@ -470,9 +485,10 @@ export function registerRuntimeService(router: ConnectRouter, service: RuntimeSe
     async invoke(req, context) {
       try {
         const caller = await requireCaller(options, context);
+        const traceparent = traceparentOf(context);
         const output = await withDeadline(
           context,
-          service.invoke(caller, { capability: req.capability, input: decodeValue(req.input, depth), correlationId: req.correlationId, idempotencyKey: req.idempotencyKey, deadline: toNumber(req.deadline) }),
+          service.invoke(caller, { capability: req.capability, input: decodeValue(req.input, depth), correlationId: req.correlationId, idempotencyKey: req.idempotencyKey, deadline: toNumber(req.deadline), ...(traceparent ? { traceparent: traceparent.traceparent } : {}) }),
         );
         return { output: jsonToValue(output) };
       } catch (e) {
@@ -579,7 +595,12 @@ export function registerRuntimeService(router: ConnectRouter, service: RuntimeSe
 /** A RuntimeService backed by a remote Connect endpoint. `tokenFor` supplies the credential that authenticates a caller. */
 export function createRemoteRuntimeService(transport: Transport, tokenFor: (caller: Caller) => string): RuntimeService {
   const client = createClient(RuntimeServiceDesc, transport);
-  const headersFor = (caller: Caller) => ({ authorization: `Bearer ${tokenFor(caller)}` });
+  // A request's optional `traceparent` field travels as the W3C header (SEA-Forge#142 S2);
+  // a malformed value is not sent — the serving layer would ignore it anyway.
+  const headersFor = (caller: Caller, traceparent?: string) => {
+    const parsed = parseTraceparent(traceparent);
+    return { authorization: `Bearer ${tokenFor(caller)}`, ...(parsed ? { traceparent: parsed.traceparent } : {}) };
+  };
 
   return {
     async startRun(caller, request) {
@@ -592,14 +613,14 @@ export function createRemoteRuntimeService(transport: Transport, tokenFor: (call
       }
       try {
         const run = request.assignmentRef !== undefined
-          ? await client.startAssignedRun({ assignmentRef: request.assignmentRef, idempotencyKey: request.idempotencyKey }, { headers: headersFor(caller) })
+          ? await client.startAssignedRun({ assignmentRef: request.assignmentRef, idempotencyKey: request.idempotencyKey }, { headers: headersFor(caller, request.traceparent) })
           : await client.startRun({
               agent: request.agent,
               input: jsonToValue(request.input),
               idempotencyKey: request.idempotencyKey,
               correlationId: request.correlationId,
               state: request.state !== undefined ? jsonToValue(request.state) : undefined,
-            }, { headers: headersFor(caller) });
+            }, { headers: headersFor(caller, request.traceparent) });
         return runFromWire(run);
       } catch (e) {
         throwServiceError(e);
@@ -672,7 +693,7 @@ export function createRemoteRuntimeService(transport: Transport, tokenFor: (call
       try {
         const response = await client.invoke(
           { capability: request.capability, input: jsonToValue(request.input), correlationId: request.correlationId, idempotencyKey: request.idempotencyKey, deadline: toBigInt(request.deadline) },
-          { headers: headersFor(caller) },
+          { headers: headersFor(caller, request.traceparent) },
         );
         return valueToJson(response.output);
       } catch (e) {

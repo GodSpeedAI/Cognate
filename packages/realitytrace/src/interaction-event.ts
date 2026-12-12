@@ -42,6 +42,8 @@ export interface InteractionSource {
 }
 
 const isObj = (v: unknown): v is { [key: string]: unknown } => typeof v === "object" && v !== null && !Array.isArray(v);
+/** The trace-id part shape downstream fields carry (SEA-Forge#142 R4): 32 lowercase hex. */
+const TRACE_ID = /^[0-9a-f]{32}$/;
 const SEMANTIC = /^[A-Za-z0-9_.-]+::[A-Za-z0-9_.-]+$/;
 const isoSeconds = (iso: string): string => new Date(iso).toISOString().replace(/\.\d{3}Z$/, "Z");
 
@@ -75,6 +77,11 @@ export function interactionEventFor(event: InteractionSource): Obj | undefined {
   const kind = str("kind")!;
   const episodeRef = str("episodeRef");
   const assignmentId = str("assignmentId");
+  // SEA-Forge#142 (S3): the frozen trace-id (event metadata `traceId`, beside caseContext on
+  // run.started and stamped on every executor event) joins as correlation.trace_id. Only a
+  // valid 32-hex value is carried; absent/malformed leaves the event byte-identical.
+  const traceCandidate = typeof meta.traceId === "string" ? meta.traceId : str("traceId");
+  const traceId = traceCandidate !== undefined && TRACE_ID.test(traceCandidate) ? traceCandidate : undefined;
   const provenance = capability === "program.run" && invocation ? "program" : (str("executorProvenance") ?? "live");
 
   const out: Obj = {
@@ -87,7 +94,7 @@ export function interactionEventFor(event: InteractionSource): Obj | undefined {
     operation: invocation ? capability : event.eventType,
     resource: invocation ? `capability:${capability}` : `run:${event.runId}`,
     context: { case_id: str("caseId")!, plan_item_id: str("planItemId")!, ...(episodeRef ? { episode_ref: episodeRef } : {}), ...(assignmentId ? { assignment_id: assignmentId } : {}) },
-    correlation: { case_id: str("caseId")!, ...(assignmentId ? { assignment_id: assignmentId } : {}), ...(episodeRef ? { episode_ref: episodeRef } : {}), run_id: event.runId },
+    correlation: { case_id: str("caseId")!, ...(assignmentId ? { assignment_id: assignmentId } : {}), ...(episodeRef ? { episode_ref: episodeRef } : {}), run_id: event.runId, ...(traceId ? { trace_id: traceId } : {}) },
     ...(event.causationId ? { causation_id: event.causationId } : {}),
     authority: { decision_id: decisionId },
     outcome: { status },

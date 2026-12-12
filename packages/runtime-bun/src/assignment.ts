@@ -213,9 +213,10 @@ export async function finalizeStoppedRun(core: Core, runId: string, pacing: Appe
     // The terminal this path writes directly (no append seam) carries the run's frozen binding
     // and the runtime's enforcement standing, like the executor's own terminal.
     const admissionBinding = field<Json>(meta(first), "admissionBinding");
+    const traceId = field<Json>(meta(first), "traceId");
     const at = new Date().toISOString();
     const id = `asg_budget_stop_${runId}`;
-    const event = { eventId: id, eventType: terminal.eventType, schemaVersion: 1, occurredAt: at, tenant: first.tenant, correlationId: first.correlationId, causationId: events.at(-1)!.eventId, runId, scopeId: first.scopeId, payload: terminal.payload, metadata: { agent: field<string>(meta(first), "agent") ?? "", ...(caseContext ? { caseContext } : {}), ...(admissionBinding ? { admissionBinding } : {}), standing: "enforcement" } };
+    const event = { eventId: id, eventType: terminal.eventType, schemaVersion: 1, occurredAt: at, tenant: first.tenant, correlationId: first.correlationId, causationId: events.at(-1)!.eventId, runId, scopeId: first.scopeId, payload: terminal.payload, metadata: { agent: field<string>(meta(first), "agent") ?? "", ...(caseContext ? { caseContext } : {}), ...(traceId ? { traceId } : {}), ...(admissionBinding ? { admissionBinding } : {}), standing: "enforcement" } };
     try {
       await core.store.commit({
         appends: [{ streamId: runStream(runId), expectedVersion: events.length, events: [event] }],
@@ -327,6 +328,7 @@ export function createAssignmentService(core: Core, pacing: AppendPacing = {}): 
     const first = events[0]!;
     const caseContext = field<Json>(meta(first), "caseContext");
     const admissionBinding = field<Json>(meta(first), "admissionBinding");
+    const traceId = field<Json>(meta(first), "traceId");
     return {
       eventType,
       schemaVersion: 1,
@@ -341,7 +343,7 @@ export function createAssignmentService(core: Core, pacing: AppendPacing = {}): 
       payload,
       // A control is a runtime service commit on behalf of a validated caller, on the bound run:
       // it carries the frozen binding and enforcement standing, like `run.started`.
-      metadata: { ...(caseContext ? { caseContext } : {}), ...(admissionBinding ? { admissionBinding } : {}), ...extra, standing: "enforcement" },
+      metadata: { ...(caseContext ? { caseContext } : {}), ...(traceId ? { traceId } : {}), ...(admissionBinding ? { admissionBinding } : {}), ...extra, standing: "enforcement" },
     };
   };
 
