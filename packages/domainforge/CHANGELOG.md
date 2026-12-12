@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.1](https://github.com/GodSpeedAI/Cognate/compare/cognate-domainforge-v0.22.0...cognate-domainforge-v0.22.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **domainforge:** bump the DomainForge binding to 0.23.0 ([#135](https://github.com/GodSpeedAI/Cognate/issues/135)) ([a5f43fe](https://github.com/GodSpeedAI/Cognate/commit/a5f43fe6eeaf0375a4a25a3e695f917002a0eb4d))
+
 ## [0.22.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-domainforge-v0.21.0...cognate-domainforge-v0.22.0) (2026-12-11)
 
 
