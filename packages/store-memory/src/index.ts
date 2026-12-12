@@ -274,6 +274,10 @@ export function createMemoryStore(): DurableStore {
       return clone(filtered);
     },
 
+    async headPosition() {
+      return state.position;
+    },
+
     async getEvent(eventId) {
       return clone(state.eventsById.get(eventId));
     },

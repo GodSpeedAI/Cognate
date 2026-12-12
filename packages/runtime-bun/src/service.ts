@@ -1,8 +1,8 @@
 // In-process RuntimeService (ADR-0011): authorization, tenancy, and typed errors over the durable core.
 import { randomUUID } from "node:crypto";
 import type { ContinuationRecord, TransitionOutcome } from "@godspeedai/cognate-continuations";
-import { CommitDeadlineError, ConcurrencyError, fingerprint, IdempotencyMismatchError, readProjectionSnapshot, RecordConflictError, type CommitRequest, type Json, type StoredEvent } from "@godspeedai/cognate-events";
-import { applyStateUpdate, AssignmentRefusedError, caseContextIssues, type Caller, spendOf, synthesizeVerifiedAssignment, traceIdFromTraceparent, validateAssignment, verifiedAssignmentMatches, type ContinuationView, foldState, type ObservationInput, type ObservationView, RLM_AGENT_ID, type RunView, type RuntimeService, ServiceError, type ServiceErrorCode, StatePatchError } from "@godspeedai/cognate-runtime-api";
+import { CommitDeadlineError, ConcurrencyError, fingerprint, IdempotencyMismatchError, readProjectionSnapshot, RecordConflictError, storeHeadPosition, type CommitRequest, type Json, type StoredEvent } from "@godspeedai/cognate-events";
+import { applyStateUpdate, AssignmentRefusedError, caseContextIssues, type Caller, spendOf, synthesizeVerifiedAssignment, traceIdFromTraceparent, validateAssignment, verifiedAssignmentMatches, type ContinuationView, foldState, invalidCursorError, type ObservationInput, type ObservationView, RLM_AGENT_ID, type RunView, type RuntimeService, ServiceError, type ServiceErrorCode, StatePatchError } from "@godspeedai/cognate-runtime-api";
 import { acceptLifecycleEvent, settleTerminalRun, finalizeStoppedRun, APPEND_MAX_ATTEMPTS, appendBackoffMs, assignmentMetadata, ASSIGNMENTS, foldAssignment, lifecycleEvent, readLifecycle } from "./assignment.ts";
 import type { Core } from "./core.ts";
 import { buildControlEvents, controlEnvelope, decide, execute, readParent, Refusal, requestFingerprint, RLM_PROTOCOL, rlmControlStream, structuredKey, type AdmitFacts, type Attempt, type ParentState } from "./rlm-invocation.ts";
@@ -875,13 +875,24 @@ function continuationView(record: ContinuationRecord): ContinuationView {
 }
 
 /** Catch up from `afterPosition`, then (when following) switch to live commits without gaps or duplicates. */
-async function* eventStream(core: Core, caller: Caller, request: { readonly afterPosition?: number; readonly runId?: string; readonly correlationId?: string; readonly signal?: AbortSignal; readonly follow?: boolean }): AsyncGenerator<StoredEvent> {
+async function* eventStream(core: Core, caller: Caller, request: { readonly afterPosition?: number; readonly runId?: string; readonly correlationId?: string; readonly signal?: AbortSignal; readonly follow?: boolean; readonly requestId?: string }): AsyncGenerator<StoredEvent> {
   const visible = (e: StoredEvent) =>
     e.tenant === caller.tenant &&
     (request.runId === undefined || e.runId === request.runId) &&
     (request.correlationId === undefined || e.correlationId === request.correlationId);
   const signal = request.signal;
   let position = request.afterPosition ?? 0;
+
+  // Terminal cursor check at stream open only (SEA-Forge#153 R3): a malformed cursor, or one
+  // beyond the store head, can never be satisfied by waiting, so it fails once here instead of
+  // blocking under follow. Bounded to open — no head query on follow wakes.
+  if (!Number.isInteger(position) || position < 0) {
+    throw invalidCursorError(`afterPosition ${position} is not a non-negative integer cursor`);
+  }
+  if (position > 0) {
+    const head = await storeHeadPosition(core.store);
+    if (position > head) throw invalidCursorError(`afterPosition ${position} is beyond head ${head}`);
+  }
 
   // Subscribe before catching up so nothing committed in between is missed; dedupe by position.
   const buffer: StoredEvent[] = [];

@@ -289,6 +289,22 @@ export function runtimeServiceConformance(name: string, factory: RuntimeFactory,
       expect(resumed.map((e) => e.eventId)).toEqual(all.filter((e) => e.position > cut).map((e) => e.eventId));
     });
 
+    test("an unsatisfiable stream cursor fails terminally with invalid_cursor, never blocks (#153)", async () => {
+      const { service } = await open();
+      await until(service, alice, (await service.startRun(alice, { agent: "agent.echo", input: 1, idempotencyKey: "cur1" })).runId, "completed");
+      const cursorCode = async (request: { readonly afterPosition: number; readonly follow?: boolean }): Promise<string> => {
+        const outcome = collect(service.events(alice, request)).then(
+          () => "no-error",
+          (e: unknown) => code(Promise.reject(e)),
+        );
+        return Promise.race([outcome, Bun.sleep(3000).then(() => "hung")]);
+      };
+      expect(await cursorCode({ afterPosition: -1 })).toBe("invalid_cursor");
+      expect(await cursorCode({ afterPosition: 1.5 })).toBe("invalid_cursor");
+      expect(await cursorCode({ afterPosition: 999_999_999 })).toBe("invalid_cursor");
+      expect(await cursorCode({ afterPosition: 999_999_999, follow: true })).toBe("invalid_cursor");
+    });
+
     test("a following stream delivers new commits live and stops on abort", async () => {
       const { service } = await open();
       const controller = new AbortController();

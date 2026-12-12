@@ -13,3 +13,13 @@ export async function readProjectionSnapshotFallback(store: DurableStore, name: 
 export function readProjectionSnapshot(store: DurableStore, name: string): Promise<ProjectionSnapshot> {
   return store.readProjectionSnapshot ? store.readProjectionSnapshot(name) : readProjectionSnapshotFallback(store, name);
 }
+
+/** The highest committed store position, or 0 when empty (SEA-Forge#153 stream-cursor head).
+ * Native when the store implements `headPosition`; otherwise derived from `readAll`, whose
+ * contract is store-position order, so the last event's position is the head (a full scan —
+ * only legacy stores without the native query pay it). */
+export async function storeHeadPosition(store: DurableStore): Promise<number> {
+  if (store.headPosition) return store.headPosition();
+  const all = await store.readAll();
+  return all.length === 0 ? 0 : all[all.length - 1]!.position;
+}

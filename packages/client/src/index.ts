@@ -2,7 +2,7 @@
 // All exposed state is DERIVED from durable events -- nothing here is authoritative, everything can be rebuilt
 // by replaying the tenant's event stream from position 0. No React import (framework-neutral).
 import type { Json, StoredEvent } from "@godspeedai/cognate-events";
-import { applyStateUpdate, type Caller, type ContinuationView, type RemoteCapabilityOffer, type RunView, type RuntimeService, StatePatchError, type StateUpdate } from "@godspeedai/cognate-runtime-api";
+import { applyStateUpdate, type Caller, type ContinuationView, invalidCursorError, isInvalidCursorError, type RemoteCapabilityOffer, type RunView, type RuntimeService, ServiceError, StatePatchError, type StateUpdate } from "@godspeedai/cognate-runtime-api";
 
 /** A minimal observable value, framework-neutral (React bindings adapt it with useSyncExternalStore). */
 export interface Readable<T> {
@@ -47,6 +47,13 @@ export type RemoteCapabilityOfferInput = Omit<RemoteCapabilityOffer, "id" | "sco
 
 export interface CognateClient {
   readonly status: Readable<ConnectionStatus>;
+  /**
+   * The terminal stream error that stopped the event loop, when one did (SEA-Forge#153):
+   * a cursor the server can never satisfy (`invalid_cursor`) ends the loop instead of
+   * reconnecting forever, and the named error is surfaced here with `status` closed.
+   * `undefined` while the stream is merely connecting/live/reconnecting, and after a clean close.
+   */
+  readonly terminalError: Readable<ServiceError | undefined>;
   startRun(agent: string, input: Json, options?: { readonly idempotencyKey?: string; readonly correlationId?: string; readonly state?: Json; readonly traceparent?: string }): Promise<RunView>;
   cancelRun(runId: string, reason: string): Promise<RunView>;
   /** Write a non-terminal run's shared state as the caller; the agent observes it through `RunContext.state` (spec §29.1). */
@@ -481,6 +488,7 @@ interface CapabilityEntry {
 /** Owns the single reconnecting event stream that every derived Readable is built from. */
 class Engine {
   readonly status = new SimpleReadable<ConnectionStatus>("connecting");
+  readonly terminalError = new SimpleReadable<ServiceError | undefined>(undefined);
   private readonly buffer: StoredEvent[] = [];
   private position = 0;
   private closed = false;
@@ -517,8 +525,24 @@ class Engine {
           this.dispatch(event);
         }
         if (this.closed) break;
-      } catch {
+      } catch (error) {
         if (this.closed) break;
+        // A terminal cursor error can never be satisfied by reconnecting at the same cursor
+        // (SEA-Forge#153 R3/R7): stop the loop and surface the named error instead of
+        // retrying forever. Detection accepts the typed code or the wire prefix, so a
+        // pre-#153 server's failed_precondition + `invalid_cursor:` message also stops us.
+        if (isInvalidCursorError(error)) {
+          this.terminalError.set(error instanceof ServiceError && error.code === "invalid_cursor" ? error : invalidCursorError((error as Error).message));
+          this.closed = true;
+          // Stop offer renewal before revoking (renewal first, so the offer still
+          // expires if revocation fails); never await loopDone from inside the loop.
+          for (const entry of this.capabilities) {
+            entry.unregistered = true;
+            if (entry.renewal) clearInterval(entry.renewal);
+          }
+          void this.revokeRemoteOffers();
+          break;
+        }
       }
       attempt += 1;
       await sleep(backoffMs(this.reconnect, attempt), this.controller.signal);
@@ -704,6 +728,7 @@ export function createClient(options: ClientOptions): CognateClient {
 
   return {
     status: engine.status,
+    terminalError: engine.terminalError,
 
     async startRun(agent, input, requestOptions) {
       return service.startRun(caller, {

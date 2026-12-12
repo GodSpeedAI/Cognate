@@ -37,9 +37,9 @@ test("a separate Bun process starts a run, streams its events, and resolves its 
      await client.resolveContinuation({ continuationId: continuations[0].id, action: ContinuationAction.RESUME, input: value({ approved: true }), idempotencyKey: "ok" }, { headers });
      const seen = [];
      const controller = new AbortController();
-     for await (const e of client.streamEvents({ runId: run.runId, follow: true }, { headers, signal: controller.signal })) {
-       seen.push(e.eventType);
-       if (e.eventType === "run.completed") { controller.abort(); break; }
+     for await (const envelope of client.streamEvents({ runId: run.runId, follow: true }, { headers, signal: controller.signal })) {
+       seen.push(envelope.event.eventType);
+       if (envelope.event.eventType === "run.completed") { controller.abort(); break; }
      }
      console.log(JSON.stringify({ runId: run.runId, seen }));`,
   );

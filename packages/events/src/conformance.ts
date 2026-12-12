@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { CheckpointConflictError, CommitDeadlineError, ConcurrencyError, EnvelopeValidationError, IdempotencyMismatchError, RecordConflictError } from "./errors.ts";
 import type { DurableStore, NewEvent, StoreFactory, StoreHandle, StoredEvent } from "./types.ts";
+import { storeHeadPosition } from "./snapshot.ts";
 
 export function event(eventType: string, payload: NewEvent["payload"] = {}, overrides: Partial<NewEvent> = {}): NewEvent {
   return {
@@ -82,6 +83,25 @@ export function storeConformance(name: string, factory: StoreFactory, options: S
       expect((await store.readAll({ afterPosition: all[0]!.position, limit: 1 })).map((e) => e.eventType)).toEqual(["x.b"]);
       expect((await store.readStream("a", { afterSequence: 1 })).map((e) => e.eventType)).toEqual(["x.c"]);
       expect(await store.getEvent(all[1]!.eventId)).toMatchObject({ eventType: "x.b" });
+    });
+
+    test("headPosition reports the maximum committed position, 0 when empty (#153)", async () => {
+      const store = await open();
+      // Shared assertions go through storeHeadPosition so stores omitting the optional
+      // native query still pass via the readAll fallback; the native method is checked
+      // separately whenever it exists.
+      expect(await storeHeadPosition(store)).toBe(0);
+      const first = await store.commit({ appends: [{ streamId: "h-a", expectedVersion: 0, events: [event("h.one"), event("h.two")] }] });
+      expect(first.kind).toBe("committed");
+      if (first.kind !== "committed") return;
+      expect(await storeHeadPosition(store)).toBe(first.events.at(-1)!.position);
+      if (store.headPosition) expect(await store.headPosition()).toBe(first.events.at(-1)!.position);
+      const second = await store.commit({ appends: [{ streamId: "h-b", expectedVersion: 0, events: [event("h.three")] }] });
+      expect(second.kind).toBe("committed");
+      if (second.kind !== "committed") return;
+      expect(await storeHeadPosition(store)).toBe(second.events.at(-1)!.position);
+      if (store.headPosition) expect(await store.headPosition()).toBe(second.events.at(-1)!.position);
+      expect(await storeHeadPosition(store)).toBe((await store.readAll()).at(-1)!.position);
     });
 
     test("invalid envelopes are rejected before anything is written", async () => {

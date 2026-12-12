@@ -215,6 +215,10 @@ export interface DurableStore {
   readStream(streamId: string, options?: { readonly afterSequence?: number; readonly limit?: number }): Promise<StoredEvent[]>;
   /** Events in store position order across all streams. */
   readAll(options?: { readonly afterPosition?: number; readonly limit?: number }): Promise<StoredEvent[]>;
+  /** Highest committed store position (the stream-cursor head, SEA-Forge#153), or 0 when empty.
+   * Optional extension like `getIdempotency`: stores that cannot answer natively omit it and
+   * callers use `storeHeadPosition`, which derives the same answer from `readAll`. */
+  headPosition?(): Promise<number>;
   getEvent(eventId: string): Promise<StoredEvent | undefined>;
   /** Subscribe to committed events (in commit order); called only after the transaction commits. */
   onCommitted(listener: (events: readonly StoredEvent[]) => void): () => void;

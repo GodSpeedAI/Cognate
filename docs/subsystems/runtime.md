@@ -51,8 +51,10 @@ Both profiles depend on `runtime-bun`; `cli` depends on the profiles and the ser
   a message body.
 - **`ServiceError`** with a code from `not_found | permission_denied | invalid_argument |
   failed_precondition | unavailable | deadline_exceeded | already_exists | unauthenticated |
-  resource_exhausted`. Transports map these to their own status codes; `protocol-connect` exports
-  the table as `errorCodes`.
+  resource_exhausted | invalid_cursor`. Transports map these to their own status codes; `protocol-connect` exports
+  the table as `errorCodes`. `invalid_cursor` (SEA-Forge#153) is the terminal stream-open failure
+  for a malformed or beyond-head cursor; over Connect it rides `FailedPrecondition` with an
+  `invalid_cursor:` message prefix so pre-existing clients degrade to `failed_precondition`.
 - **`RunView`** — a fold, not a stored row: `runId`, `agent`, `tenant`, `status`, `input`,
   `output`, `error`, `correlationId`, `startedBy`, `waitingOn`.
 - **`RuntimeOptions`** — `store`, `policy`, `actions`, `agents`, `components?`, `cognition?`,

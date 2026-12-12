@@ -447,6 +447,12 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
       return rows.map(mapEventRow);
     },
 
+    async headPosition(): Promise<number> {
+      assertOpen();
+      const row = db.query("SELECT COALESCE(MAX(position), 0) AS head FROM events").get() as { head: number };
+      return row.head;
+    },
+
     async getEvent(eventId: string): Promise<StoredEvent | undefined> {
       assertOpen();
       const row = db.query(`${EVENT_SELECT} WHERE e.event_id = ?`).get(eventId) as Row;

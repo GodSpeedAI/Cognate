@@ -22,7 +22,7 @@ import {
 import type { Json, StoredEvent } from "@godspeedai/cognate-events";
 import type { SemanticRef } from "@godspeedai/cognate-kernel-api";
 import type { AssignmentAdmission, Caller, ContinuationView, JsonPatchOp, RemoteCapabilityOffer, RunView, RuntimeService, ServiceErrorCode, StateUpdate } from "@godspeedai/cognate-runtime-api";
-import { assignmentBindingMatches, parseTraceparent, validAssignmentRef, verifiedAssignmentMatches, ServiceError } from "@godspeedai/cognate-runtime-api";
+import { assignmentBindingMatches, INVALID_CURSOR_PREFIX, invalidCursorError, parseTraceparent, validAssignmentRef, verifiedAssignmentMatches, ServiceError } from "@godspeedai/cognate-runtime-api";
 
 export interface HandlerOptions {
   /** Establish the caller from request headers (e.g. `authorization: Bearer …`); undefined → unauthenticated. */
@@ -43,10 +43,18 @@ export const errorCodes: Readonly<Record<ServiceErrorCode, number>> = {
   already_exists: Code.AlreadyExists,
   unauthenticated: Code.Unauthenticated,
   resource_exhausted: Code.ResourceExhausted,
+  // SEA-Forge#153 R7: `invalid_cursor` deliberately shares the FailedPrecondition wire code and
+  // is named by its `invalid_cursor:` message prefix. A novel Connect code (e.g. OutOfRange)
+  // would be unknown to pre-#153 clients, whose reverse map falls back to `unavailable` —
+  // mislabelling this terminal error as retryable. FailedPrecondition is already in every
+  // client's table, so old clients degrade to failed_precondition with the named message.
+  invalid_cursor: Code.FailedPrecondition,
 };
 
+// The reverse map excludes `invalid_cursor`: its wire code duplicates failed_precondition, and
+// the typed code is recovered from the message prefix in throwServiceError instead.
 const codeToServiceError: ReadonlyMap<number, ServiceErrorCode> = new Map(
-  (Object.entries(errorCodes) as [ServiceErrorCode, number][]).map(([code, connectCode]) => [connectCode, code]),
+  (Object.entries(errorCodes) as [ServiceErrorCode, number][]).filter(([code]) => code !== "invalid_cursor").map(([code, connectCode]) => [connectCode, code]),
 );
 
 // ── JSON ↔ google.protobuf.Value ────────────────────────────────────────────────
@@ -318,15 +326,22 @@ function offerFromWire(offer: PbRemoteCapabilityOffer): RemoteCapabilityOffer {
 
 function throwConnectError(e: unknown): never {
   if (e instanceof ServiceError) {
-    throw new ConnectError(e.message, errorCodes[e.code]);
+    // The invalid_cursor name must survive the wire even when a service threw the typed code
+    // without the prefix (R7): prepend it here, the one place codes become wire codes.
+    const message = e.code === "invalid_cursor" ? invalidCursorError(e.message).message : e.message;
+    throw new ConnectError(message, errorCodes[e.code]);
   }
   throw e;
 }
 
 function throwServiceError(e: unknown): never {
   if (e instanceof ConnectError) {
+    const message = e.rawMessage || e.message;
+    if (e.code === Code.FailedPrecondition && message.startsWith(INVALID_CURSOR_PREFIX)) {
+      throw invalidCursorError(message);
+    }
     const code = codeToServiceError.get(e.code) ?? "unavailable";
-    throw new ServiceError(code, e.rawMessage || e.message);
+    throw new ServiceError(code, message);
   }
   throw e;
 }
@@ -438,16 +453,25 @@ export function registerRuntimeService(router: ConnectRouter, service: RuntimeSe
     async *streamEvents(req, context) {
       const caller = await requireCaller(options, context);
       try {
+        const afterPosition = toNumber(req.afterPosition);
+        // Malformed cursors are terminal at open (SEA-Forge#153 R3), whatever service backs this
+        // handler; the beyond-head half needs the store and is the service's check (runtime-bun).
+        if (afterPosition !== undefined && (!Number.isInteger(afterPosition) || afterPosition < 0)) {
+          throw invalidCursorError(`afterPosition ${afterPosition} is not a non-negative integer cursor`);
+        }
         const iterable = service.events(caller, {
-          afterPosition: toNumber(req.afterPosition),
+          afterPosition,
           runId: req.runId,
           correlationId: req.correlationId,
           follow: req.follow,
           signal: context.signal,
+          requestId: req.requestId,
         });
         for await (const event of iterable) {
           if (context.signal.aborted) return;
-          yield eventInit(event);
+          // Wire-only envelope (R1/R2): sequence_cursor is the event's store position, and the
+          // caller's request token is echoed unchanged for correlation (R4).
+          yield { sequenceCursor: BigInt(event.position), requestId: req.requestId, event: eventInit(event) };
         }
       } catch (e) {
         throwConnectError(e);
@@ -647,12 +671,17 @@ export function createRemoteRuntimeService(transport: Transport, tokenFor: (call
       const signal = request.signal;
       return (async function* () {
         try {
+          if (request.afterPosition !== undefined && (!Number.isInteger(request.afterPosition) || request.afterPosition < 0 || request.afterPosition >= 2 ** 64)) {
+            throw invalidCursorError(`afterPosition ${request.afterPosition} is not a non-negative integer cursor`);
+          }
           const stream = client.streamEvents(
-            { afterPosition: toBigInt(request.afterPosition), runId: request.runId, correlationId: request.correlationId, follow: request.follow ?? false },
+            { afterPosition: toBigInt(request.afterPosition), runId: request.runId, correlationId: request.correlationId, follow: request.follow ?? false, requestId: request.requestId },
             { headers, signal },
           );
-          for await (const event of stream) {
-            yield eventFromWire(event);
+          for await (const envelope of stream) {
+            // Unwrap the wire envelope (R1): the TS API stays StoredEvent, cursor = position.
+            if (!envelope.event) throw new ServiceError("unavailable", "stream event envelope carried no event");
+            yield eventFromWire(envelope.event);
           }
         } catch (e) {
           if (signal?.aborted) return;
