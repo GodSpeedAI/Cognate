@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-api-v0.22.1...cognate-runtime-api-v0.23.0) (2026-12-12)
+
+
+### Features
+
+* **trace:** carry traceparent to frozen run trace-id and authority trace_id ([#142](https://github.com/GodSpeedAI/Cognate/issues/142)) ([#137](https://github.com/GodSpeedAI/Cognate/issues/137)) ([dc7c6e1](https://github.com/GodSpeedAI/Cognate/commit/dc7c6e1a615c0c8967876f6451daad0db12ab04b))
+
 ## [0.22.1](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-api-v0.22.0...cognate-runtime-api-v0.22.1) (2026-12-12)
 
 
