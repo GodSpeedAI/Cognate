@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-openai-compatible-v0.22.1...cognate-provider-openai-compatible-v0.23.0) (2026-12-12)
+
+
+### Miscellaneous Chores
+
+* **cognate-provider-openai-compatible:** Synchronize cognate SDK packages versions
+
 ## [0.22.1](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-openai-compatible-v0.22.0...cognate-provider-openai-compatible-v0.22.1) (2026-12-12)
 
 
