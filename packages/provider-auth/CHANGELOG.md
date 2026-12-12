@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-auth-v0.23.0...cognate-provider-auth-v0.24.0) (2026-12-12)
+
+
+### Miscellaneous Chores
+
+* **cognate-provider-auth:** Synchronize cognate SDK packages versions
+
 ## [0.23.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-auth-v0.22.1...cognate-provider-auth-v0.23.0) (2026-12-12)
 
 

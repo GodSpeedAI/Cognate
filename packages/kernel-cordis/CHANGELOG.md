@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-kernel-cordis-v0.23.0...cognate-kernel-cordis-v0.24.0) (2026-12-12)
+
+
+### Miscellaneous Chores
+
+* **cognate-kernel-cordis:** Synchronize cognate SDK packages versions
+
 ## [0.23.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-kernel-cordis-v0.22.1...cognate-kernel-cordis-v0.23.0) (2026-12-12)
 
 
