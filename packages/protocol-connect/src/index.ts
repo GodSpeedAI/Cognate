@@ -671,7 +671,7 @@ export function createRemoteRuntimeService(transport: Transport, tokenFor: (call
       const signal = request.signal;
       return (async function* () {
         try {
-          if (request.afterPosition !== undefined && (!Number.isInteger(request.afterPosition) || request.afterPosition < 0)) {
+          if (request.afterPosition !== undefined && (!Number.isInteger(request.afterPosition) || request.afterPosition < 0 || request.afterPosition >= 2 ** 64)) {
             throw invalidCursorError(`afterPosition ${request.afterPosition} is not a non-negative integer cursor`);
           }
           const stream = client.streamEvents(

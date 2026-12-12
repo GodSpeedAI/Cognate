@@ -32,7 +32,8 @@ async function durableEvents(port: number): Promise<{ eventType: string; payload
       if (end.error) throw new Error(`StreamEvents failed: ${end.error.message ?? "unknown"}`);
       break;
     }
-    const event = JSON.parse(text) as { eventType?: string; event_type?: string; payload?: Record<string, unknown> };
+    const envelope = JSON.parse(text) as { event?: { eventType?: string; event_type?: string; payload?: Record<string, unknown> } };
+    const event = envelope.event ?? {};
     out.push({ eventType: event.eventType ?? event.event_type ?? "", payload: event.payload ?? {} });
   }
   return out;

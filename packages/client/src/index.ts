@@ -534,6 +534,13 @@ class Engine {
         if (isInvalidCursorError(error)) {
           this.terminalError.set(error instanceof ServiceError && error.code === "invalid_cursor" ? error : invalidCursorError((error as Error).message));
           this.closed = true;
+          // Stop offer renewal before revoking (renewal first, so the offer still
+          // expires if revocation fails); never await loopDone from inside the loop.
+          for (const entry of this.capabilities) {
+            entry.unregistered = true;
+            if (entry.renewal) clearInterval(entry.renewal);
+          }
+          void this.revokeRemoteOffers();
           break;
         }
       }
