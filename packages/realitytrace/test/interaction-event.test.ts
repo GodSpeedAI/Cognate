@@ -17,7 +17,8 @@ import { declarationKey, INTERACTION_EVENT_TYPES, interactionEventFor, interacti
 
 const SCHEMA_PATH = join(import.meta.dir, "..", "schemas", "godspeed.interaction_event.v1.json");
 // Vendored from the CEP integration worktree (schemas/extensions/godspeed.interaction_event.v1.json). A change must be a deliberate re-vendor.
-const SCHEMA_SHA256 = "edc73a14eb665bd1300dbf61245511b7cc180805cfc848ffc8478035d52fbbc2";
+// Re-vendored for SEA-Forge#142 (S3/S4): optional correlation.trace_id (32 hex) added; historical events unchanged.
+const SCHEMA_SHA256 = "b59c06257726330de64124fc56a2d10296663903664886978b47ed6e81131d5d";
 const schemaText = readFileSync(SCHEMA_PATH, "utf8");
 const validate = new Ajv2020({ strict: false, allErrors: true }).compile(JSON.parse(schemaText));
 const check = (value: unknown): string[] => (validate(value) ? [] : (validate.errors ?? []).map((e) => `${e.instancePath} ${e.message}`));
@@ -50,7 +51,10 @@ const agents: AgentDefinition[] = [
   { id: "agent.fails", version: "1", run: async () => { throw new Error("boom"); } },
 ];
 
-async function start(caseContext: CaseContext | undefined, withObservation = true) {
+const TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736";
+const TRACEPARENT = `00-${TRACE_ID}-00f067aa0ba902b7-01`;
+
+async function start(caseContext: CaseContext | undefined, withObservation = true, traceparent?: string) {
   const store = createMemoryStore();
   await Bun.write(join(dir, "f.txt"), "old\n");
   const registry = createExecutionWorldRegistry([localExecutionWorld({ worldId: "w" })]);
@@ -63,7 +67,7 @@ async function start(caseContext: CaseContext | undefined, withObservation = tru
     ...(withObservation ? { outboxFor: (e) => interactionOutboxFor(e as never) } : {}),
   });
   return { store, run: async (agent: string, key: string) => {
-    const v = await runtime!.service.startRun(alice, { agent, input: {}, idempotencyKey: key, ...(caseContext ? { caseContext } : {}) });
+    const v = await runtime!.service.startRun(alice, { agent, input: {}, idempotencyKey: key, ...(caseContext ? { caseContext } : {}), ...(traceparent ? { traceparent } : {}) });
     for (let i = 0; i < 200; i++) {
       const view = await runtime!.service.getRun(alice, { runId: v.runId });
       if (view.status === "completed" || view.status === "failed") return view;
@@ -265,6 +269,47 @@ describe("authority and redelivery", () => {
     const after = await observations(store);
     expect(new Set(after.map((r) => r.id)).size).toBe(after.length);
     for (const r of after) expect(r.id).toBe(`observation:${(r.observation.interactionEvent as any).source.record_id}`);
+  });
+});
+
+describe("trace correlation (SEA-Forge#142 S3)", () => {
+  const source = (metadata: Record<string, unknown>) => ({ eventId: "e1", eventType: "run.completed", runId: "r1", causationId: null, occurredAt: "2026-12-12T10:00:00.000Z", recordedAt: "2026-12-12T10:00:00.000Z", streamSequence: 4, metadata: { caseContext: { ...exploratory, principal: "alice" }, ...metadata } });
+
+  test("frozen metadata traceId appears as correlation.trace_id and validates against the vendored schema", () => {
+    const ext = interactionEventFor(source({ traceId: TRACE_ID }) as never) as any;
+    expect(ext.correlation.trace_id).toBe(TRACE_ID);
+    expect(check(ext)).toEqual([]);
+    // The vendored schema itself rejects a malformed trace_id (pattern ^[0-9a-f]{32}$).
+    const malformed = structuredClone(ext);
+    malformed.correlation.trace_id = "not-32-hex";
+    expect(check(malformed).length).toBeGreaterThan(0);
+  });
+
+  test("absent traceId: the event is byte-identical to the pre-trace shape", () => {
+    const without = interactionEventFor(source({}) as never);
+    const malformed = interactionEventFor(source({ traceId: "not-32-hex" }) as never);
+    expect((without as any).correlation).not.toHaveProperty("trace_id");
+    expect(JSON.stringify(malformed)).toBe(JSON.stringify(without));
+  });
+
+  test("a traced case run freezes the trace and every observation carries correlation.trace_id", async () => {
+    const { store, run } = await start(evaluated, true, TRACEPARENT);
+    await run("agent.ping", "k-trace");
+    const rows = await observations(store);
+    expect(rows.length).toBeGreaterThanOrEqual(3);
+    for (const { observation } of rows) {
+      const ext = observation.interactionEvent as any;
+      expect(ext.correlation.trace_id).toBe(TRACE_ID);
+      expect(check(ext)).toEqual([]);
+    }
+  });
+
+  test("an untraced case run's observations carry no trace_id", async () => {
+    const { store, run } = await start(evaluated);
+    await run("agent.ping", "k-notrace");
+    for (const { observation } of await observations(store)) {
+      expect((observation.interactionEvent as any).correlation).not.toHaveProperty("trace_id");
+    }
   });
 });
 

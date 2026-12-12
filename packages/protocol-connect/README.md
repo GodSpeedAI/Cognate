@@ -52,6 +52,7 @@ A missing or invalid credential fails every route with `unauthenticated`. If you
 
 - `registerRuntimeService(router, service, { authenticate, maxJsonDepth })` — server routes for every `RuntimeService` method.
 - `createRemoteRuntimeService(transport, tokenFor)` — a client-side `RuntimeService` over any Connect transport; `tokenFor` supplies the Bearer credential for each caller.
+- Trace correlation: a valid `traceparent` request header is threaded into `startRun`/`startAssignedRun`/`invoke` as the optional `traceparent` field; a malformed header is ignored and never fails the request. The remote client sends that field back as the header.
 - `errorCodes` — the `ServiceError` code to Connect code table (for example `not_found` → `NotFound`), exported so other transports can reuse the exact mapping.
 
 ## Limitations

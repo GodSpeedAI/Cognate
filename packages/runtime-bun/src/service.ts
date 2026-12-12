@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import type { ContinuationRecord, TransitionOutcome } from "@godspeedai/cognate-continuations";
 import { CommitDeadlineError, ConcurrencyError, fingerprint, IdempotencyMismatchError, readProjectionSnapshot, RecordConflictError, type CommitRequest, type Json, type StoredEvent } from "@godspeedai/cognate-events";
-import { applyStateUpdate, AssignmentRefusedError, caseContextIssues, type Caller, spendOf, synthesizeVerifiedAssignment, validateAssignment, verifiedAssignmentMatches, type ContinuationView, foldState, type ObservationInput, type ObservationView, RLM_AGENT_ID, type RunView, type RuntimeService, ServiceError, type ServiceErrorCode, StatePatchError } from "@godspeedai/cognate-runtime-api";
+import { applyStateUpdate, AssignmentRefusedError, caseContextIssues, type Caller, spendOf, synthesizeVerifiedAssignment, traceIdFromTraceparent, validateAssignment, verifiedAssignmentMatches, type ContinuationView, foldState, type ObservationInput, type ObservationView, RLM_AGENT_ID, type RunView, type RuntimeService, ServiceError, type ServiceErrorCode, StatePatchError } from "@godspeedai/cognate-runtime-api";
 import { acceptLifecycleEvent, settleTerminalRun, finalizeStoppedRun, APPEND_MAX_ATTEMPTS, appendBackoffMs, assignmentMetadata, ASSIGNMENTS, foldAssignment, lifecycleEvent, readLifecycle } from "./assignment.ts";
 import type { Core } from "./core.ts";
 import { buildControlEvents, controlEnvelope, decide, execute, readParent, Refusal, requestFingerprint, RLM_PROTOCOL, rlmControlStream, structuredKey, type AdmitFacts, type Attempt, type ParentState } from "./rlm-invocation.ts";
@@ -23,8 +23,8 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
 } {
   const { store } = core;
 
-  const authorize = async (caller: Caller, action: ActionName, resource: string, admissionBinding?: AdmissionBinding): Promise<GovernedResult> => {
-    const decision = await core.governor.govern({ kind: "action", action, caller, resource, ...(admissionBinding ? { admissionBinding } : {}) });
+  const authorize = async (caller: Caller, action: ActionName, resource: string, admissionBinding?: AdmissionBinding, traceId?: string): Promise<GovernedResult> => {
+    const decision = await core.governor.govern({ kind: "action", action, caller, resource, ...(admissionBinding ? { admissionBinding } : {}), ...(traceId ? { traceId } : {}) });
     if (!decision.allow) throw new ServiceError("permission_denied", decision.reason);
     return decision;
   };
@@ -67,6 +67,10 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       // entry: an invocation from a run names that run and invocation; an invocation through the service
       // names the capability; outside any invocation, nothing. Recorded on the first event below.
       const startContext = startContextMetadata(currentCallContext());
+      // SEA-Forge#142 (S2): the trace-id part of a valid traceparent (header-extracted over
+      // Connect, or the in-process field) freezes on run.started below; malformed/absent is
+      // ignored — never a failed start.
+      const traceId = traceIdFromTraceparent(request.traceparent);
       if (request.assignmentRef !== undefined) throw new ServiceError("failed_precondition", "assignment references require a trusted external admission verifier");
       // WP-23: an assignment implies the case context (it fills episodeRef and assignmentId) and must agree with it.
       // Validated before authorization so the criterion binding below is resolved from the validated
@@ -161,7 +165,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
           if (defect) throw new ServiceError("failed_precondition", `admission_binding_invalid: ${defect}`);
         }
       }
-      const startDecision = await authorize(caller, "run.start", request.agent, admissionBinding);
+      const startDecision = await authorize(caller, "run.start", request.agent, admissionBinding, traceId);
       // Defense at the recording seam (the Governor refuses the same mismatch first): the binding
       // frozen below is the resolved one, with only the authority's stamped principal accepted.
       if (admissionBinding && startDecision.criterionBinding && !approvedFieldsEqual(admissionBinding, startDecision.criterionBinding)) {
@@ -215,6 +219,10 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
         rlmParentHistory: 1,
         ...(rlmAdmission ? { rlmProtocol: RLM_PROTOCOL, rlmParentRunId: rlmAdmission.parentRunId, rlmInvocationId: rlmAdmission.invocationId } : {}),
         ...(caseContext ? { caseContext: { ...caseContext, principal: caller.actor.id } as unknown as Json } : {}),
+        // The trace-id part of the start's traceparent, frozen beside caseContext for the run's
+        // life (SEA-Forge#142 S2); the executor stamps it on every event it appends, beside the
+        // frozen binding. Absent: no key, events byte-identical to before.
+        ...(traceId ? { traceId } : {}),
         // The binding of record, frozen for the run's life: the authority's stamped/echoed form when
         // it gave one, else the composed binding. The executor stamps this same value on every event
         // it appends, so no in-run claim can move it.
@@ -251,7 +259,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
               occurredAt: payload.at,
               causationId: i === 0 ? startedId : ids[0]!,
               payload: payload as unknown as Json,
-              metadata: { ...(caseContext ? { caseContext: startedMetadata.caseContext } : {}), ...(admissionBinding ? { admissionBinding: (startDecision.criterionBinding ?? admissionBinding) as unknown as Json } : {}), ...(request.assignmentLinkId !== undefined ? { assignmentLinkId: request.assignmentLinkId } : {}), ...(verifiedAssignment ? { verifiedAssignment: verifiedAssignment as unknown as Json } : {}), ...assignmentMetadata(payload.event), standing: "enforcement" },
+              metadata: { ...(caseContext ? { caseContext: startedMetadata.caseContext } : {}), ...(traceId ? { traceId } : {}), ...(admissionBinding ? { admissionBinding: (startDecision.criterionBinding ?? admissionBinding) as unknown as Json } : {}), ...(request.assignmentLinkId !== undefined ? { assignmentLinkId: request.assignmentLinkId } : {}), ...(verifiedAssignment ? { verifiedAssignment: verifiedAssignment as unknown as Json } : {}), ...assignmentMetadata(payload.event), standing: "enforcement" },
             }));
           })()
         : [];
@@ -300,7 +308,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
                         payload: { snapshot: request.state },
                         // Seeded in the start commit by the runtime on the validated caller's behalf:
                         // enforcement standing, and the bound run's frozen binding when there is one.
-                        metadata: { source: "caller", actor: caller.actor.id, ...(admissionBinding ? { admissionBinding: (startDecision.criterionBinding ?? admissionBinding) as unknown as Json } : {}), ...(verifiedAssignment ? { verifiedAssignment: verifiedAssignment as unknown as Json } : {}), standing: "enforcement" },
+                        metadata: { source: "caller", actor: caller.actor.id, ...(traceId ? { traceId } : {}), ...(admissionBinding ? { admissionBinding: (startDecision.criterionBinding ?? admissionBinding) as unknown as Json } : {}), ...(verifiedAssignment ? { verifiedAssignment: verifiedAssignment as unknown as Json } : {}), standing: "enforcement" },
                       },
                     ],
                   },
@@ -459,13 +467,14 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
         // assignment state stands and a re-run that parks or hangs can still be ended. Nothing here writes run.completed.
         const caseContext = (events[0]!.metadata as { [key: string]: Json } | null | undefined)?.caseContext;
         const admissionBinding = (events[0]!.metadata as { [key: string]: Json } | null | undefined)?.admissionBinding;
+        const frozenTraceId = (events[0]!.metadata as { [key: string]: Json } | null | undefined)?.traceId;
         const cancelledId = randomUUID();
         const assignmentView = foldAssignment(request.runId, events, control);
         const cancelledAssignment = assignmentView && !["completed", "failed", "cancelled"].includes(assignmentView.status)
           ? (() => {
               const payload = lifecycleEvent(assignmentView.assignment, "cancelled", new Date().toISOString(), assignmentView.acceptedSpend, request.reason);
               acceptLifecycleEvent(assignmentView, assignmentView.assignment, payload, assignmentView.linkExpiresAt);
-              return { eventType: "assignment.cancelled", schemaVersion: 1, occurredAt: payload.at, tenant: view.tenant, correlationId: view.correlationId, causationId: events.at(-1)!.eventId, runId: request.runId, scopeId: events[0]!.scopeId, payload: payload as unknown as Json, metadata: { ...(caseContext ? { caseContext } : {}), ...(admissionBinding ? { admissionBinding } : {}), ...assignmentMetadata("cancelled", { by: caller.actor.id }), standing: "enforcement" }, eventId: randomUUID() };
+              return { eventType: "assignment.cancelled", schemaVersion: 1, occurredAt: payload.at, tenant: view.tenant, correlationId: view.correlationId, causationId: events.at(-1)!.eventId, runId: request.runId, scopeId: events[0]!.scopeId, payload: payload as unknown as Json, metadata: { ...(caseContext ? { caseContext } : {}), ...(frozenTraceId ? { traceId: frozenTraceId } : {}), ...(admissionBinding ? { admissionBinding } : {}), ...assignmentMetadata("cancelled", { by: caller.actor.id }), standing: "enforcement" }, eventId: randomUUID() };
             })()
           : undefined;
         const cancelledEvent = {
@@ -478,7 +487,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
           runId: request.runId,
           scopeId: events[0]!.scopeId,
           payload: { reason: request.reason },
-          metadata: { cancelledBy: caller.actor.id, ...(caseContext ? { caseContext } : {}), ...(admissionBinding ? { admissionBinding } : {}), standing: "enforcement" },
+          metadata: { cancelledBy: caller.actor.id, ...(caseContext ? { caseContext } : {}), ...(frozenTraceId ? { traceId: frozenTraceId } : {}), ...(admissionBinding ? { admissionBinding } : {}), standing: "enforcement" },
         };
         // The parent's cancellation is a command of the RLM aggregate: it ALWAYS appends (so the control version advances even on an empty
         // stream and a stale admission's compare-and-set fails) and requests the cancel of every attempt that is not released, in the same
@@ -563,10 +572,12 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
     },
 
     async invoke(caller, request) {
+      const traceId = traceIdFromTraceparent(request.traceparent);
       const outcome = await core.invoker.invoke({
         capability: request.capability,
         input: request.input,
         tenant: caller.tenant,
+        ...(traceId ? { traceId } : {}),
         context: {
           actor: caller.actor,
           correlationId: request.correlationId ?? randomUUID(),
@@ -640,6 +651,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
         }
         const currentState = foldState([...events, ...stateEvents]);
         const runBinding = (events[0]!.metadata as { [key: string]: Json } | null | undefined)?.admissionBinding;
+        const runTraceId = (events[0]!.metadata as { [key: string]: Json } | null | undefined)?.traceId;
         let nextState: Json;
         try {
           nextState = applyStateUpdate(currentState, request.update);
@@ -671,7 +683,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
                     payload: toJson(request.update),
                     // A service commit on behalf of the validated caller, on the bound run:
                     // enforcement standing and the run's frozen binding when it has one.
-                    metadata: { source: "caller", actor: caller.actor.id, ...(runBinding ? { admissionBinding: runBinding } : {}), standing: "enforcement" },
+                    metadata: { source: "caller", actor: caller.actor.id, ...(runTraceId ? { traceId: runTraceId } : {}), ...(runBinding ? { admissionBinding: runBinding } : {}), standing: "enforcement" },
                   },
                 ],
               },
