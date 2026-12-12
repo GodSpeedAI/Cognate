@@ -1,35 +1,29 @@
-**Status revision:** 118
+**Status revision:** 120
 
-**Stage:** SEA-Forge#229 Cognate: comparison-evidence seam on SeaForgeAuthority.settle
+**Stage:** PR #135 CodeRabbit fix: fix-typed subject for a releasable DomainForge 0.23.0 bump
 
-**Summary:** Added the Cognate comparison-evidence seam for SEA-Forge#229: SeaForgeAuthority.settle gains a fourth optional parameter `comparisonEvidence` (ComparisonEvidenceChain, exported at the runtime-bun package root with its declaration/rule/inputs sub-types, mirroring SEA-Forge's frozen ComparisonRequest wire names). When present, its JSON snapshot (validated as a non-empty serialized object before anything is sent, invalid_input pre-send exactly as criterionEvidence) is sent as `comparison_evidence` on authority_settle, the caller's live object never sent. The evidences are NOT mutually exclusive in SEA semantics: SEA's AuthoritySettle carries both as independent options (lib.rs:985,987, 'and/or') and cep_authority.rs processes criterion_evidence (765-779) and comparison_evidence (783-792) sequentially, so either or both may be presented and both ride one call here. SEA-Forge's comparison_settlement / comparison_settlement_refused response is decoded additively onto SettlementReceipt as `comparisonSettlement` ({kind:"settlement", settlement} with the route projection version/settlement_id/comparison/rule/outcome/eligible/decision/independent_unit/lineage/exclusions/unresolved, or {kind:"refused", refusal}), absent when SEA-Forge reported none or the field was malformed or both were present, mirroring criterionDecision; the receipt fields are otherwise unchanged. Absent parameters send no wire keys and return the legacy shape exactly. No change to decide/requestDecision/resolveApproval/settleReceipt signatures or behaviour. Public API addition only; the version stays 0.21.0 in this lane (coordinator handles the minor release).
+**Summary:** Corrected revision 119's release expectation (CodeRabbit minor on PR #135, .agents/CURRENT_STATUS.md:23). Cognate merges by squash, so release-please reads the PR title as the merge-commit subject; the revision-119 `build(domainforge):` subject is not a releasable type (release-please-config.json has no releasable-types override), so merging as-is would open no release -- the cited 7356512 patch precedent does not hold for a build commit alone. Fix: this commit's subject is amended to `fix(domainforge): bump the DomainForge binding to 0.23.0` (body kept, note added why the fix type: releasable patch), and the coordinator retitled PR #135 to match. Expected next linked SDK release is patch 0.22.1 via the fix-typed squash title; if other feat commits are pending at merge time it may instead ride a minor. No code, pin, lockfile, or test changes beyond the commit subject and these status files.
 
 **Verified:**
 
-- TDD red first: 8 new comparison tests failed before implementation (comparison_evidence not sent, settlement/refusal not surfaced, malformed comparison not refused pre-send, snapshot/exports absent; 86 pre-existing sea-forge-authority tests still passed)
-- Wire shape verified from SEA code, not guessed: request field `comparison_evidence` (sea-forge-server lib.rs:987 AuthoritySettle); ComparisonRequest fields (sea-forge-settlement comparison.rs:325-342), ExperimentDeclaration (75-96), ComparisonInputs tagged `kind` (159-182), Rule tagged `rule` (experiment_rules.rs:133-155); response projection comparison_settlement (cep_authority.rs:1004-1016) and comparison_settlement_refused (788-790)
-- bun test --timeout 120000 packages/runtime-bun/test/sea-forge-authority.test.ts packages/runtime-bun/test/governed-operation.test.ts packages/runtime-bun/test/authority-claims.test.ts packages/runtime-bun/test/settlement-receipt.test.ts (local): 147 pass, 2 skip (CEP_REPO-gated), 0 fail — covers comparison envelope verbatim, snapshot-not-alias under caller mutation, malformed pre-send refusal with nothing sent, criterion+comparison together, settled/unsettled/rejected and top-level-refusal parity, absent-param legacy wire, malformed-response degradation, and package-root export surface (settle.length 4)
-- bun run typecheck (local): exit 0; bun run check: Substrate check passed (81 requirements, 0 blocked); bun scripts/check-readmes.mjs: OK (46 packages)
-- Remote job 20261211-205038-7a680b (rb.sh submit --wait; bun install --frozen-lockfile && typecheck && the four suites above with --timeout 120000 && check && check-readmes): succeeded, exit 0 (147 pass, 2 skip, 0 fail remotely); status --check-current exit 0 at submission tree
+- git amended log subject shown: fix(domainforge): bump the DomainForge binding to 0.23.0 (body retained plus note: fix type used because build is not releasable under release-please defaults and Cognate squash-merges the PR title)
+- PR #135 title confirmed via gh GraphQL as fix(domainforge): bump the DomainForge binding to 0.23.0 (coordinator retitle to match the amended commit)
+- bun run check (local): Substrate check passed including status-pair gates for revision 120
+- git diff stat vs dc626366 proves only commit subject + .agents/CURRENT_STATUS.yaml/.md changed; no code/pin/lockfile/test files touched, so no remote re-verify bundle was run for this docs/subject-only change
 
 **Limits:**
 
-- Live SEA comparison journey NOT_RUN: no real sea-forge-server cell was run here; the Workbench #229 lane re-proves it (SEA route conformance exists SEA-side in convergence_experiment_comparisons.rs).
-- PostgreSQL (pg0) suites NOT_RUN: not applicable to this transport-only additive parameter and not run locally or remotely.
-- Client-side comparison validation is shape-only (non-empty serialized JSON object), mirroring criterionEvidence: SEA-Forge judges the declaration, digests, rule inputs and lineage server-side and its refusal is surfaced typed, never pre-empted here.
-- A response carrying both comparison_settlement and comparison_settlement_refused, or either malformed, degrades to no comparisonSettlement (no settlement reported); a settlement is never fabricated from a defective field, exactly as criterionDecision.
-- No version bump in this lane: packages stay 0.21.0; the coordinator's release makes this public API addition a minor and the Workbench pin bump/adoption is a separate lane.
+- PostgreSQL (pg0) suites NOT_RUN: not applicable to this subject/status-only correction.
+- Release expectation corrected honestly: patch 0.22.1 via the fix-typed squash title alone; a minor only if feat commits are pending at merge time (release-please linked versions takes the highest bump in the group).
 
-**Next:** Coordinator review/publish of ticket/229-comparison-evidence on origin/main d5521421 (no push from this lane), Cognate minor release, then the Workbench #229 lane presents ComparisonEvidenceChain through settle's fourth argument after the final round and consumes comparisonSettlement from the receipt.
+**Next:** Coordinator: merge PR #135 as-is (title already fix(domainforge): ...); release-please then opens the linked release at patch 0.22.1 (or minor if feats are pending). Do not merge from this lane; thread PRRT_kwDOUpqziM7DMM2T resolved after the force-push citing the retitle+amend.
 
 **Evidence:**
-- `packages/runtime-bun/src/sea-forge-authority.ts`
-- `packages/runtime-bun/src/index.ts`
-- `packages/runtime-bun/test/sea-forge-authority.test.ts`
-- `packages/runtime-bun/README.md`
+
 - `.agents/CURRENT_STATUS.yaml`
 - `.agents/CURRENT_STATUS.md`
 
-**Spec:** SEA-Forge#229 (parent #201); SEA comparison settlement route (sea-forge-server cep_authority.rs record_comparison_settlement, lib.rs AuthoritySettle) and ComparisonRequest/ExperimentDeclaration serde (sea-forge-settlement comparison.rs)
+**Spec:** .agents/specs/software-design-spec-cognate.-frameworkmd
 
 **Ledger:** requirements/ledger.yaml
+
