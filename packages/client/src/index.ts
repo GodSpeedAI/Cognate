@@ -47,7 +47,7 @@ export type RemoteCapabilityOfferInput = Omit<RemoteCapabilityOffer, "id" | "sco
 
 export interface CognateClient {
   readonly status: Readable<ConnectionStatus>;
-  startRun(agent: string, input: Json, options?: { readonly idempotencyKey?: string; readonly correlationId?: string; readonly state?: Json }): Promise<RunView>;
+  startRun(agent: string, input: Json, options?: { readonly idempotencyKey?: string; readonly correlationId?: string; readonly state?: Json; readonly traceparent?: string }): Promise<RunView>;
   cancelRun(runId: string, reason: string): Promise<RunView>;
   /** Write a non-terminal run's shared state as the caller; the agent observes it through `RunContext.state` (spec §29.1). */
   updateState(runId: string, update: StateUpdate, options?: { readonly idempotencyKey?: string; readonly expectedVersion?: number }): Promise<{ readonly state: Json; readonly version: number }>;
@@ -70,7 +70,7 @@ export interface CognateClient {
   /** Publish a handler's contract for one agent while this client surface is mounted. */
   offerCapability(offer: RemoteCapabilityOfferInput, handler: FrontendHandler): Promise<() => Promise<void>>;
   /** Perform a semantic action through the runtime's authorized capability path. */
-  invoke(capability: string, input: Json): Promise<Json>;
+  invoke(capability: string, input: Json, options?: { readonly traceparent?: string }): Promise<Json>;
   artifact(artifactId: string, representation?: string): Promise<{ readonly name: string; readonly mediaType: string; readonly bytes: Uint8Array }>;
   close(): Promise<void>;
 }
@@ -712,6 +712,7 @@ export function createClient(options: ClientOptions): CognateClient {
         idempotencyKey: requestOptions?.idempotencyKey ?? crypto.randomUUID(),
         ...(requestOptions?.correlationId !== undefined ? { correlationId: requestOptions.correlationId } : {}),
         ...(requestOptions?.state !== undefined ? { state: requestOptions.state } : {}),
+        ...(requestOptions?.traceparent !== undefined ? { traceparent: requestOptions.traceparent } : {}),
       });
     },
 
@@ -774,8 +775,8 @@ export function createClient(options: ClientOptions): CognateClient {
       return engine.offerCapability(offer, handler);
     },
 
-    async invoke(capability, input) {
-      return service.invoke(caller, { capability, input, idempotencyKey: crypto.randomUUID() });
+    async invoke(capability, input, invokeOptions) {
+      return service.invoke(caller, { capability, input, idempotencyKey: crypto.randomUUID(), ...(invokeOptions?.traceparent !== undefined ? { traceparent: invokeOptions.traceparent } : {}) });
     },
 
     async artifact(artifactId, representation) {

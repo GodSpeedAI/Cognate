@@ -80,7 +80,7 @@ export function interactionEventFor(event: InteractionSource): Obj | undefined {
   // SEA-Forge#142 (S3): the frozen trace-id (event metadata `traceId`, beside caseContext on
   // run.started and stamped on every executor event) joins as correlation.trace_id. Only a
   // valid 32-hex value is carried; absent/malformed leaves the event byte-identical.
-  const traceCandidate = typeof meta.traceId === "string" ? meta.traceId : str("traceId");
+  const traceCandidate = typeof meta.traceId === "string" ? meta.traceId : undefined;
   const traceId = traceCandidate !== undefined && TRACE_ID.test(traceCandidate) ? traceCandidate : undefined;
   const provenance = capability === "program.run" && invocation ? "program" : (str("executorProvenance") ?? "live");
 
