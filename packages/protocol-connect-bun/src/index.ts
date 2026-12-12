@@ -5,7 +5,7 @@ import type { ConnectRouter, ConnectRouterOptions, Transport } from "@connectrpc
 import { createFetchHandler } from "@connectrpc/connect/protocol";
 import { createConnectTransport } from "@connectrpc/connect-web";
 import { registerRuntimeService } from "@godspeedai/cognate-protocol-connect";
-import type { AssignmentAdmission, Caller, RuntimeService } from "@godspeedai/cognate-runtime-api";
+import { parseTraceparent, type AssignmentAdmission, type Caller, type ParsedTraceparent, type RuntimeService } from "@godspeedai/cognate-runtime-api";
 
 export { seaAssignmentAdmission, seaAssignmentAdmissionFromEnv, ENV_SEA_ASSIGNMENT_SOCKET, ENV_SEA_ASSIGNMENT_ACTOR, ENV_SEA_ASSIGNMENT_SEMANTIC_REF } from "./sea-admission.ts";
 export type { SeaAdmissionOptions } from "./sea-admission.ts";
@@ -78,9 +78,15 @@ export function serveRuntime(options: ServeOptions): RuntimeServer {
       }
 
       let request = req;
-      if (!request.headers.has(CONNECT_TIMEOUT_HEADER)) {
+      // SEA-Forge#142 (S2): extract the W3C `traceparent` header at the serving layer. A valid
+      // form passes through to the Connect handler, which threads it into startRun/invoke; a
+      // malformed header is stripped here so downstream never sees it — ignored, never a
+      // failed request. Absent is untouched.
+      const malformedTraceparent = request.headers.has("traceparent") && parseTraceparent(request.headers.get("traceparent")) === undefined;
+      if (!request.headers.has(CONNECT_TIMEOUT_HEADER) || malformedTraceparent) {
         const headers = new Headers(request.headers);
-        headers.set(CONNECT_TIMEOUT_HEADER, String(defaultDeadlineMs));
+        if (!headers.has(CONNECT_TIMEOUT_HEADER)) headers.set(CONNECT_TIMEOUT_HEADER, String(defaultDeadlineMs));
+        if (malformedTraceparent) headers.delete("traceparent");
         request = new Request(request.url, { method: request.method, headers, body: request.body ?? undefined, duplex: request.body ? "half" : undefined } as RequestInit);
       }
 
@@ -124,6 +130,17 @@ export function devTokenAuthenticator(headers: Headers): Caller | undefined {
   if (agent) return { tenant: agent[1]!, actor: { id: agent[2]!, kind: "agent" } };
   const match = /^Bearer ([^:\s]+):([^:\s]+)$/.exec(authorization);
   return match ? { tenant: match[1]!, actor: { id: match[2]!, kind: "user" } } : undefined;
+}
+
+/**
+ * Extract and validate the W3C `traceparent` header from request headers (SEA-Forge#142 S2):
+ * the version-traceid-spanid-flags shape only. Valid yields `{ traceparent, traceId }` (the
+ * trace-id part is what downstream fields carry); absent or malformed yields `undefined` —
+ * the header is ignored, never a failed request. `serveRuntime` applies this on every
+ * request (stripping malformed headers); the Connect handler re-reads the validated header.
+ */
+export function traceparentFromHeaders(headers: Headers): ParsedTraceparent | undefined {
+  return parseTraceparent(headers.get("traceparent"));
 }
 
 export const devToken = (caller: Caller): string => `${caller.tenant}:${caller.actor.id}`;

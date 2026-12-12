@@ -791,6 +791,45 @@ describe("SeaForgeAuthority", () => {
       expect(seen).toEqual([]);
     });
   });
+
+  // SEA-Forge#142 (S3): the trace-id part rides the authority_request extension as trace_id
+  // (like operation_type), and a valid trace_id echoed by SEA-Forge is recorded on the decision.
+  describe("trace_id (SEA-Forge#142 S3)", () => {
+    const TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const traced: GovernedOperation = { ...action, traceId: TRACE_ID };
+
+    test("decide sends trace_id in the request extension when the operation carries one", async () => {
+      const { path, seen } = fake((request) => JSON.stringify(decisionFor(request, "allow", { trace_id: TRACE_ID })));
+      const decision = await new SeaForgeAuthority({ socketPath: path }).decide(traced, WORLD);
+      expect(decision.disposition).toBe("allow");
+      expect(decision.traceId).toBe(TRACE_ID);
+      expect(seen[0]!.envelope.extensions["godspeed.authority_request"].trace_id).toBe(TRACE_ID);
+    });
+
+    test("decide sends no trace_id key when the operation carries none", async () => {
+      const { path, seen } = fake((request) => JSON.stringify(decisionFor(request, "allow")));
+      const decision = await new SeaForgeAuthority({ socketPath: path }).decide(action, WORLD);
+      expect(decision.disposition).toBe("allow");
+      expect(decision).not.toHaveProperty("traceId");
+      expect("trace_id" in seen[0]!.envelope.extensions["godspeed.authority_request"]).toBe(false);
+    });
+
+    test("a malformed echoed trace_id is absent and does not change the decision", async () => {
+      const { path } = fake((request) => JSON.stringify(decisionFor(request, "allow", { trace_id: "not-hex" })));
+      const decision = await new SeaForgeAuthority({ socketPath: path }).decide(traced, WORLD);
+      expect(decision.disposition).toBe("allow");
+      expect(decision).not.toHaveProperty("traceId");
+    });
+
+    test("requestDecision carries a caller-stamped trace_id verbatim and records the echo", async () => {
+      const { path, seen } = fake((request) => JSON.stringify(decisionFor(request, "allow", { trace_id: TRACE_ID })));
+      const sent = buildAuthorityRequest(traced, WORLD);
+      const decision = await new SeaForgeAuthority({ socketPath: path }).requestDecision(sent.envelope);
+      expect(decision.disposition).toBe("allow");
+      expect(decision.traceId).toBe(TRACE_ID);
+      expect(seen[0]!.envelope.extensions["godspeed.authority_request"].trace_id).toBe(TRACE_ID);
+    });
+  });
 });
 
 // Profile conformance by the CEP repository's own validator. Gated on CEP_REPO (a checkout of

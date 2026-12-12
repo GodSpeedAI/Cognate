@@ -274,8 +274,14 @@ export interface RuntimeService {
    * it is the runtime's own scope, which is what every caller got before this field existed. A session-scoped caller
    * passes its session id, and the runtime records it at start — the run cannot change it afterwards, and nothing an
    * agent emits can either.
+   *
+   * `traceparent` (SEA-Forge#142) is the optional W3C trace carrier. In-process callers pass it as this field — no
+   * header is needed; over Connect the serving layer extracts it from the `traceparent` header and threads it in.
+   * When it has the valid `version-traceid-spanid-flags` shape, its trace-id part (32 hex) is frozen as `traceId`
+   * on `run.started` beside `caseContext` and stamped on the run's events; absent or malformed, the field is
+   * ignored and the run's events are exactly as before. It never changes correlation ids (R8).
    */
-  startRun(caller: Caller, request: { readonly agent: string; readonly input: Json; readonly idempotencyKey: string; readonly correlationId?: string; readonly state?: Json; readonly caseContext?: CaseContext; readonly assignment?: Assignment; readonly linkExpiresAt?: string; readonly scopeId?: string; readonly assignmentLinkId?: string; readonly assignmentRef?: SeaAssignmentRef }): Promise<RunView>;
+  startRun(caller: Caller, request: { readonly agent: string; readonly input: Json; readonly idempotencyKey: string; readonly correlationId?: string; readonly state?: Json; readonly caseContext?: CaseContext; readonly assignment?: Assignment; readonly linkExpiresAt?: string; readonly scopeId?: string; readonly assignmentLinkId?: string; readonly assignmentRef?: SeaAssignmentRef; readonly traceparent?: string }): Promise<RunView>;
   getRun(caller: Caller, request: { readonly runId: string }): Promise<RunView>;
   cancelRun(caller: Caller, request: { readonly runId: string; readonly reason: string; readonly idempotencyKey: string }): Promise<RunView>;
   /**
@@ -288,7 +294,8 @@ export interface RuntimeService {
     caller: Caller,
     request: { readonly continuationId: string; readonly action: "resume" | "cancel"; readonly input?: Json; readonly reason?: string; readonly idempotencyKey: string; readonly expectedVersion?: number },
   ): Promise<{ readonly outcome: "transitioned" | "duplicate" | "already_terminal"; readonly continuation: ContinuationView }>;
-  invoke(caller: Caller, request: { readonly capability: string; readonly input: Json; readonly correlationId?: string; readonly idempotencyKey?: string; readonly deadline?: number }): Promise<Json>;
+  /** `traceparent` is the optional W3C trace carrier, as on `startRun`: in-process callers pass the field, the Connect serving layer extracts the header; malformed is ignored, never a failure. */
+  invoke(caller: Caller, request: { readonly capability: string; readonly input: Json; readonly correlationId?: string; readonly idempotencyKey?: string; readonly deadline?: number; readonly traceparent?: string }): Promise<Json>;
   getArtifact(caller: Caller, request: { readonly artifactId: string; readonly representation?: string }): Promise<{ readonly id: string; readonly name: string; readonly mediaType: string; readonly contentHash: string; readonly bytes: Uint8Array }>;
   readProjection(caller: Caller, request: { readonly name: string }): Promise<ProjectionRead>;
   /**

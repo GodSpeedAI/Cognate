@@ -61,6 +61,7 @@ Every request passes through the same gate, in order:
 2. **Body size** — a declared `content-length` over `maxBodyBytes` (default 1 MiB) is rejected with `resource_exhausted`.
 3. **JSON depth** — values nested deeper than `maxJsonDepth` (default 32) are rejected with `invalid_argument`; malformed messages likewise.
 4. **Deadline** — unary calls without a shorter client deadline are bounded by `defaultDeadlineMs` (default 30 s); an overrun surfaces as `deadline_exceeded`.
+5. **Traceparent** — a `traceparent` header with the valid W3C shape passes through to the handler, which threads it into `startRun`/`invoke`; a malformed header is stripped and ignored, never a failed request. `traceparentFromHeaders(headers)` exposes the same extraction.
 
 Errors are returned as Connect JSON (`{ code, message }`), and `ServiceError` codes from your service round-trip to Connect codes and back exactly.
 

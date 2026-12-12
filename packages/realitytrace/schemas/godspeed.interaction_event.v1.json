@@ -117,6 +117,11 @@
         "run_id": {
           "type": "string",
           "minLength": 1
+        },
+        "trace_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "Trace-id part of the W3C traceparent that opened the run (SEA-Forge#142). Optional; present only when the run started with a valid traceparent."
         }
       }
     },

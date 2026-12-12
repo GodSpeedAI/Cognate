@@ -3,7 +3,7 @@
 // RunContext call that already has a recorded result from the stream instead of repeating it.
 import { ConcurrencyError, fingerprint, IdempotencyMismatchError, type Json, type NewEvent, StaleRunOwnerError, type StoredEvent } from "@godspeedai/cognate-events";
 import type { Principal, SemanticRef } from "@godspeedai/cognate-kernel-api";
-import { applyStateUpdate, type ArtifactInput, ContinuationClosedError, FrontendCapabilityError, foldState, InvocationFailedError, type RemoteCapabilityOffer, type RunContext, StatePatchError, type WaitSpec } from "@godspeedai/cognate-runtime-api";
+import { applyStateUpdate, type ArtifactInput, ContinuationClosedError, FrontendCapabilityError, foldState, InvocationFailedError, isTraceId, type RemoteCapabilityOffer, type RunContext, StatePatchError, type WaitSpec } from "@godspeedai/cognate-runtime-api";
 import { acceptLifecycleEvent, assignmentMetadata, assignmentOf, finalizeStoppedRun, foldAssignment, settleTerminalRun, lifecycleEvent, readLifecycle } from "./assignment.ts";
 import type { Core, RecallResultJson } from "./core.ts";
 import { assertAuthorityClaims, EventEmissionRefused } from "./governed-operation.ts";
@@ -110,6 +110,10 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
   // The approved criterion binding frozen on `run.started` (#214): like the case context, it rides
   // every event this runtime appends, and nothing an agent emits can move it.
   const admissionBinding = field<Json>(meta(started), "admissionBinding") ?? undefined;
+  // The trace-id frozen on `run.started` (SEA-Forge#142 S2): stamped on every append beside
+  // the binding, and carried into governed invocations as the authority `trace_id`.
+  const frozenTrace = field<string>(meta(started), "traceId");
+  const traceId = isTraceId(frozenTrace) ? frozenTrace : undefined;
   const lifecycleStream = assignmentControlStream(runId);
   /**
    * An interrupt or a stop committed by another call, possibly in another process, is observed here, at every
@@ -164,6 +168,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
         // a path that tries is a defect that fails loudly.
         if (event.metadata.standing !== undefined || lifecycle?.metadata.standing !== undefined) throw new Error("event metadata may not carry `standing`: the runtime establishes it");
         if (event.metadata.admissionBinding !== undefined || lifecycle?.metadata.admissionBinding !== undefined) throw new Error("event metadata may not carry `admissionBinding`: the runtime establishes it (frozen at run start)");
+        if (event.metadata.traceId !== undefined || lifecycle?.metadata.traceId !== undefined) throw new Error("event metadata may not carry `traceId`: the runtime establishes it (frozen at run start)");
         // Producer authority (SLP), decided before anything is written. Two separate questions: may this producer
         // emit at all (a refusal throws, so nothing is committed and no replay can promote it), and may what it
         // emits establish authoritative state (a refusal still records the event, as a claim). The runtime's own
@@ -190,7 +195,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
           // `standing` is spread last so the runtime's value always wins over anything the caller put in metadata.
           // A case run's context (frozen on run.started) rides every event so its observation can be built from it,
           // as does the run's approved criterion binding (#214).
-          metadata: { ...(caseContext ? { ...event.metadata, caseContext } : event.metadata), ...(admissionBinding ? { admissionBinding } : {}), standing },
+          metadata: { ...(caseContext ? { ...event.metadata, caseContext } : event.metadata), ...(traceId ? { traceId } : {}), ...(admissionBinding ? { admissionBinding } : {}), standing },
           ...(event.semanticRef ? { semanticRef: event.semanticRef } : {}),
           ...(event.componentId ? { componentId: event.componentId } : {}),
           ...(event.fiberId ? { fiberId: event.fiberId } : {}),
@@ -200,7 +205,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
           // streamSequence is the run-wide ordering coordinate (both streams' events so far), never restarting.
           // The paired lifecycle event is written by the same runtime decision, so it carries the same standing;
           // dropping it would leave the assignment terminal with no standing at all.
-          const lifecycleEnvelope: NewEvent | undefined = lifecycle && { ...envelope, eventType: lifecycle.eventType, payload: lifecycle.payload, metadata: { ...(caseContext ? { ...lifecycle.metadata, caseContext } : lifecycle.metadata), ...(admissionBinding ? { admissionBinding } : {}), standing } };
+          const lifecycleEnvelope: NewEvent | undefined = lifecycle && { ...envelope, eventType: lifecycle.eventType, payload: lifecycle.payload, metadata: { ...(caseContext ? { ...lifecycle.metadata, caseContext } : lifecycle.metadata), ...(traceId ? { traceId } : {}), ...(admissionBinding ? { admissionBinding } : {}), standing } };
           const lcEvent = lifecycleEnvelope && { ...lifecycleEnvelope, eventId: crypto.randomUUID() };
           const pending = { ...envelope, eventId: crypto.randomUUID(), streamId, recordedAt: envelope.occurredAt, streamSequence: version + lifecycleLength + (lcEvent ? 2 : 1) };
           const outcome = await core.store.commit({
@@ -351,6 +356,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
             tenant: view.tenant,
             ...(approval ? { approval } : {}),
             ...(claims ? { claims } : {}),
+            ...(traceId ? { traceId } : {}),
             context: { actor: context.actor, correlationId: view.correlationId, causationId: lastEventId, runId, signal: controller.signal, progress },
           });
         // Governance escalation (migration Stage 7). The decision to wait is recorded once, so a replay of
@@ -546,7 +552,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
                   // This direct commit bypasses `append`, so it stamps the frozen binding and the
                   // runtime's standing itself: the write is the agent's assertion, hence `claim` —
                   // an agent never grants establishment to its own writes.
-                  metadata: { scope: "thread", threadId: view.correlationId, source: "agent", actor: context.actor.id, stepId: `shared-state.update:${id}`, ...(admissionBinding ? { admissionBinding } : {}), standing: "claim" },
+                  metadata: { scope: "thread", threadId: view.correlationId, source: "agent", actor: context.actor.id, stepId: `shared-state.update:${id}`, ...(traceId ? { traceId } : {}), ...(admissionBinding ? { admissionBinding } : {}), standing: "claim" },
                 }],
                 ...(ownership ? { runOwnership: { runId, ownerId: ownership.ownerId, generation: ownership.generation } } : {}),
               }],

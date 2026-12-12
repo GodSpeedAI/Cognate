@@ -2,6 +2,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Json } from "@godspeedai/cognate-events";
 import { type InvocationResult, isUnavailable } from "@godspeedai/cognate-kernel-api";
+import { isTraceId } from "@godspeedai/cognate-runtime-api";
 import { type AuthorityClaims, type GovernanceEscalation, type Governor, parseTimeoutSeconds } from "./governed-operation.ts";
 import type { Component, ComponentHandle, InvocationContext, InvocationFailure, Kernel, Policy, PolicyDecision, SemanticRef } from "@godspeedai/cognate-kernel-api";
 import { runInCallContext } from "./call-context.ts";
@@ -32,6 +33,8 @@ interface Slot {
   approval?: { readonly approvalId: string };
   /** The owning call's authority claims, carried to the authority with its decision request. */
   claims?: AuthorityClaims;
+  /** The owning call's trace-id part (SEA-Forge#142 S3), carried to the authority as `trace_id`. */
+  traceId?: string;
   /** Set by the policy wrapper when authorization escalated to a human approval. */
   escalation?: GovernanceEscalation;
   /** Puts a governed deadline in force for this call (set by `invoke`, called by the policy wrapper). */
@@ -61,6 +64,7 @@ export class Invoker {
       const decision = await this.governor.governCapability(request, {
         ...(slot?.approval ? { approval: slot.approval } : {}),
         ...(slot?.claims ? { claims: slot.claims } : {}),
+        ...(slot?.traceId ? { traceId: slot.traceId } : {}),
         applied: (applied) => {
           const seconds = applied.map((c) => (c.type === "timeout_secs" ? parseTimeoutSeconds(c.value) : undefined)).filter((n): n is number => n !== undefined);
           if (seconds.length && slot?.arm) slot.arm(Math.min(...seconds) * 1000);
@@ -84,12 +88,12 @@ export class Invoker {
     await Promise.all(this.mounted.map(({ handle }) => handle.waitFor("ACTIVE", 10_000).catch(() => {})));
   }
 
-  async invoke(request: { readonly capability: string; readonly version?: string; readonly input: Json; readonly tenant: string; readonly context: InvocationContext; readonly approval?: { readonly approvalId: string }; readonly claims?: AuthorityClaims }): Promise<InvocationOutcome> {
+  async invoke(request: { readonly capability: string; readonly version?: string; readonly input: Json; readonly tenant: string; readonly context: InvocationContext; readonly approval?: { readonly approvalId: string }; readonly claims?: AuthorityClaims; readonly traceId?: string }): Promise<InvocationOutcome> {
     const lease = this.kernel!.resolve(request.version ? { capability: request.capability, version: request.version } : { capability: request.capability });
     const base = { capability: request.capability, providerId: null, componentId: null, fiberId: null, decision: null, semanticRef: null, value: null };
     if (isUnavailable(lease)) return { ...base, ok: false, failure: { kind: "unavailable", reason: lease.reason } };
 
-    const slot: Slot = { capability: request.capability, ...(request.approval ? { approval: request.approval } : {}), ...(request.claims ? { claims: request.claims } : {}) };
+    const slot: Slot = { capability: request.capability, ...(request.approval ? { approval: request.approval } : {}), ...(request.claims ? { claims: request.claims } : {}), ...(isTraceId(request.traceId) ? { traceId: request.traceId } : {}) };
     // The call gets its own signal so a governed deadline (decided during authorization, after the call has
     // started) can abort the provider; the caller's signal still aborts it too.
     const controller = new AbortController();

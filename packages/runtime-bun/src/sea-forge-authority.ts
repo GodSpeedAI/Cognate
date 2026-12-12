@@ -8,6 +8,7 @@ import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { pinLedgerTrust, verifyAuthorityDecision } from "./authority-decision-proof.ts";
 import { admissionBindingsEqual, canonicalAdmissionBinding, validateAdmissionBinding, type AdmissionBinding, type ClaimedDigest, type RecordRef } from "./criterion-binding.ts";
+import { isTraceId } from "@godspeedai/cognate-runtime-api";
 import type { ApprovalReference, ApprovalState, AuthorityClaims, AuthorityReference, GovernanceAuthority, GovernanceConstraint, GovernanceDecision, GovernedOperation } from "./governed-operation.ts";
 
 export interface SeaForgeAuthorityOptions {
@@ -135,12 +136,15 @@ const isObj = (value: unknown): value is Obj => typeof value === "object" && val
 const str = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
 const strings = (value: unknown): string[] | undefined => (Array.isArray(value) && value.every((v) => typeof v === "string" && v.length > 0) ? (value as string[]) : undefined);
 
-function describe(operation: GovernedOperation): { kind: "action" | "capability"; name: string; resource: string; subject: string; correlation: string; claims?: AuthorityClaims } {
+function describe(operation: GovernedOperation): { kind: "action" | "capability"; name: string; resource: string; subject: string; correlation: string; claims?: AuthorityClaims; traceId?: string } {
+  // SEA-Forge#142 (S3): the trace-id part rides only when valid (32 lowercase hex); a malformed
+  // traceId is omitted and never sent. Distinct from correlation_id — grammars unchanged (R8).
+  const trace = isTraceId(operation.traceId) ? { traceId: operation.traceId } : {};
   if (operation.kind === "action") {
-    return { kind: "action", name: operation.action, resource: operation.resource, subject: `actor:${operation.caller.tenant}/${operation.caller.actor.id}`, correlation: "" };
+    return { kind: "action", name: operation.action, resource: operation.resource, subject: `actor:${operation.caller.tenant}/${operation.caller.actor.id}`, correlation: "", ...trace };
   }
   const { request } = operation;
-  return { kind: "capability", name: "invoke", resource: request.capability.id, subject: `actor:${request.tenant}/${request.actor.id}`, correlation: request.correlationId, ...(operation.claims ? { claims: operation.claims } : {}) };
+  return { kind: "capability", name: "invoke", resource: request.capability.id, subject: `actor:${request.tenant}/${request.actor.id}`, correlation: request.correlationId, ...(operation.claims ? { claims: operation.claims } : {}), ...trace };
 }
 
 /**
@@ -159,6 +163,8 @@ export interface AuthorityRequestProfileExtension {
   readonly operation_type?: string;
   /** Extension-level scope the caller stamps (e.g. `global`); distinct from the envelope `scope`. */
   readonly scope?: string;
+  /** Trace-id part (32 lowercase hex) of the caller's W3C traceparent (SEA-Forge#142 S3); correlation only. */
+  readonly trace_id?: string;
   readonly claims?: AuthorityClaims;
   readonly transition_ref?: string;
   readonly admission_binding?: AdmissionBinding;
@@ -245,7 +251,7 @@ function buildEnvelope(d: ReturnType<typeof describe>, worldRef: string, now: Da
     states: [{ state_id: `st-${operationId}`, state_type: "declared_state", subject_ref: `operation:${operationId}` }],
     extensions: {
       "cep.profile": { profile_id: REQUEST_PROFILE, profile_version: PROFILE_VERSION },
-      [REQUEST_PROFILE]: { operation_id: operationId, correlation_id: d.correlation || operationId, operation_kind: d.kind, operation_name: d.name, resource_id: d.resource, ...(approval ? { approval_id: approval.approvalId } : {}), ...(carry ? { transition_ref: carry.transitionLedgerEntry } : {}), ...(admissionBinding ? { admission_binding: canonicalAdmissionBinding(admissionBinding) } : {}), ...(d.claims ? { claims: { ...d.claims } } : {}) },
+      [REQUEST_PROFILE]: { operation_id: operationId, correlation_id: d.correlation || operationId, operation_kind: d.kind, operation_name: d.name, resource_id: d.resource, ...(approval ? { approval_id: approval.approvalId } : {}), ...(carry ? { transition_ref: carry.transitionLedgerEntry } : {}), ...(admissionBinding ? { admission_binding: canonicalAdmissionBinding(admissionBinding) } : {}), ...(d.claims ? { claims: { ...d.claims } } : {}), ...(isTraceId(d.traceId) ? { trace_id: d.traceId } : {}) },
     },
   };
   return { envelope, operationId };
@@ -370,7 +376,10 @@ export function interpretDecision(response: unknown, sent: { envelope: Obj; oper
   const authority: AuthorityReference | undefined = decisionEnvelopeId
     ? { operationId: sent.operationId, requestEnvelopeId: String(sent.envelope.envelope_id), decisionEnvelopeId, worldRef, ...(decisionRef ? { decisionRef } : {}) }
     : undefined;
-  const base = { reason: `sea-forge decided ${decision}${str(ext.decision_id) ? ` (${str(ext.decision_id)})` : ""}`, ...(decisionRef ? { decisionRef } : {}), ...(ledgerEntry ? { ledgerEntry } : {}), ...(authority ? { authority } : {}), ...(criterionBinding ? { criterionBinding } : {}) };
+  // SEA-Forge#142 (S3): the decision echo's trace_id is recorded additively when valid (32
+  // lowercase hex); absent or malformed is simply absent — it never changes the disposition.
+  const traceId = isTraceId(ext.trace_id) ? ext.trace_id : undefined;
+  const base = { reason: `sea-forge decided ${decision}${str(ext.decision_id) ? ` (${str(ext.decision_id)})` : ""}`, ...(decisionRef ? { decisionRef } : {}), ...(ledgerEntry ? { ledgerEntry } : {}), ...(authority ? { authority } : {}), ...(criterionBinding ? { criterionBinding } : {}), ...(traceId ? { traceId } : {}) };
   if (decision === "escalate" && namedApproval) {
     const expires = str(ext.approval_expires_at) ? Date.parse(str(ext.approval_expires_at)!) : Number.NaN;
     return { disposition: "escalate", ...base, escalation: { approvalId: namedApproval, ...(Number.isFinite(expires) ? { expiresAt: expires } : {}) } };
@@ -1064,7 +1073,9 @@ export class SeaForgeAuthority implements GovernanceAuthority {
    * `authority_request`, its configured actor and the operation id named in the envelope's
    * `godspeed.authority_request` extension, and sends the envelope verbatim over the existing
    * exchange path — extension fields this client does not build (`operation_type`, an
-   * extension-level `scope`, `claims`, any other) travel unchanged, and the caller's object is
+   * extension-level `scope`, `claims`, a caller-stamped `trace_id` (SEA-Forge#142 S3), any
+   * other) travel unchanged, and a valid `trace_id` echoed by SEA-Forge is recorded on the
+   * returned decision exactly as `decide` records it; the caller's object is
    * not mutated: it is snapshotted once (JSON round-trip, wire-identical) before the send, so
    * a caller mutating it in flight cannot affect interpretation, and an unserializable value
    * is `unknown` rather than a rejection. The operation id and world are read from the snapshot

@@ -6,7 +6,7 @@
 // In `sea-forge` mode both must allow. In `off` mode only local policy applies, and every decision says so.
 // Only `allow` proceeds. Every other disposition is refused here; later stages add constraint handling and
 // escalation. Nothing outside this file may call `ActionPolicy.authorize` or the user's kernel `Policy`.
-import type { Caller } from "@godspeedai/cognate-runtime-api";
+import { isTraceId, type Caller } from "@godspeedai/cognate-runtime-api";
 import type { AuthorizationRequest, Policy, PolicyDecision, Principal } from "@godspeedai/cognate-kernel-api";
 import type { ActionPolicy } from "./index.ts";
 import { approvedFieldsEqual, validateAdmissionBinding, type AdmissionBinding } from "./criterion-binding.ts";
@@ -21,9 +21,15 @@ export type Disposition = "allow" | "deny" | "escalate" | "unknown" | "constrain
 
 export type ActionName = Parameters<ActionPolicy["authorize"]>[0]["action"];
 
+/**
+ * `traceId` is the trace-id part (32 lowercase hex) of the run/request's W3C traceparent
+ * (SEA-Forge#142 S3): carried to the authority as the `trace_id` extension field so SEA-Forge
+ * can record it with its decision. Correlation only — it never grants authority, and a
+ * malformed value is simply not sent.
+ */
 export type GovernedOperation =
-  | { readonly kind: "action"; readonly action: ActionName; readonly caller: Caller; readonly resource: string; readonly admissionBinding?: AdmissionBinding }
-  | { readonly kind: "capability"; readonly request: AuthorizationRequest; readonly claims?: AuthorityClaims; readonly admissionBinding?: AdmissionBinding };
+  | { readonly kind: "action"; readonly action: ActionName; readonly caller: Caller; readonly resource: string; readonly admissionBinding?: AdmissionBinding; readonly traceId?: string }
+  | { readonly kind: "capability"; readonly request: AuthorizationRequest; readonly claims?: AuthorityClaims; readonly admissionBinding?: AdmissionBinding; readonly traceId?: string };
 
 /**
  * What the caller asserts about one governed capability call, carried verbatim to the authority (for SEA-Forge,
@@ -115,6 +121,8 @@ export interface GovernanceDecision {
   readonly decisionVerified?: boolean;
   /** The approved criterion binding the allowing decision recorded, when the request carried one. */
   readonly criterionBinding?: AdmissionBinding;
+  /** The trace-id SEA-Forge echoed with its decision (`trace_id`, SEA-Forge#142 S3), when it returned a valid one. */
+  readonly traceId?: string;
 }
 
 /** What SEA-Forge implements (Stage 6 supplies the CEP-backed implementation). */
@@ -166,6 +174,8 @@ export interface GovernedResult {
   readonly authority?: AuthorityReference;
   /** The approved criterion binding recorded with the allowing decision, when the operation carried one. */
   readonly criterionBinding?: AdmissionBinding;
+  /** The trace-id recorded with the decision (SEA-Forge echo, or the request's own in local mode), when valid. */
+  readonly traceId?: string;
 }
 
 // Mirror DomainForge WorldName's public grammar, rather than accepting a narrower name.
@@ -194,6 +204,8 @@ export interface CapabilityHooks {
   readonly approval?: ApprovalReference;
   /** The owning call's authority claims; nested calls never inherit them. */
   readonly claims?: AuthorityClaims;
+  /** The owning call's trace-id part (SEA-Forge#142 S3); nested calls never inherit it. */
+  readonly traceId?: string;
   readonly applied?: (applied: readonly GovernanceConstraint[]) => void;
   readonly escalated?: (escalation: GovernanceEscalation) => void;
 }
@@ -338,7 +350,7 @@ export class Governor {
       const defect = validateAdmissionBinding(operation.admissionBinding);
       if (defect) return { allow: false, mode, disposition: "unknown", reason: `admission_binding_invalid: ${defect}` };
     }
-    if (mode === "off") return { allow: true, mode, disposition: "allow", reason: `${localDecision.reason} (governance off: local policy only)`, ...(operation.admissionBinding ? { criterionBinding: operation.admissionBinding } : {}) };
+    if (mode === "off") return { allow: true, mode, disposition: "allow", reason: `${localDecision.reason} (governance off: local policy only)`, ...(operation.admissionBinding ? { criterionBinding: operation.admissionBinding } : {}), ...(isTraceId(operation.traceId) ? { traceId: operation.traceId } : {}) };
     if (isSystemRead(operation) && this.options.governSystemReads !== true) {
       return { allow: true, mode, disposition: "allow", reason: `${localDecision.reason} (system read of runtime state: local policy only)` };
     }
@@ -371,7 +383,7 @@ export class Governor {
         return { allow: false, mode, disposition: "unknown", reason: "admission_binding_mismatch: the authority returned a criterion binding that differs from the resolved approved binding" };
       }
     }
-    const ref = { ...(decision.decisionRef === undefined ? {} : { decisionRef: decision.decisionRef }), ...(decision.authority ? { authority: decision.authority } : {}), ...(decision.criterionBinding ? { criterionBinding: decision.criterionBinding } : {}) };
+    const ref = { ...(decision.decisionRef === undefined ? {} : { decisionRef: decision.decisionRef }), ...(decision.authority ? { authority: decision.authority } : {}), ...(decision.criterionBinding ? { criterionBinding: decision.criterionBinding } : {}), ...(isTraceId(decision.traceId) ? { traceId: decision.traceId } : {}) };
     const refuse = (disposition: Disposition, reason: string): GovernedResult => ({ allow: false, mode, disposition, reason, ...ref });
     if (decision.disposition === "allow") return { allow: true, mode, disposition: "allow", reason: decision.reason, ...ref };
     if (decision.disposition === "escalate" && decision.escalation) {
@@ -410,11 +422,12 @@ export class Governor {
    * constraints that were enforced before the allow, so the invoker can put them in force for the call.
    */
   async governCapability(request: AuthorizationRequest, hooks: CapabilityHooks = {}): Promise<PolicyDecision> {
-    const result = await this.govern({ kind: "capability", request, ...(hooks.claims ? { claims: hooks.claims } : {}) }, hooks.approval);
+    const result = await this.govern({ kind: "capability", request, ...(hooks.claims ? { claims: hooks.claims } : {}), ...(hooks.traceId ? { traceId: hooks.traceId } : {}) }, hooks.approval);
     if (result.allow && result.applied?.length) hooks.applied?.(result.applied);
     if (!result.allow && result.escalation) hooks.escalated?.(result.escalation);
-    // `authority` rides in the recorded decision (run.invocation metadata), so a later trace can name it.
-    return { allow: result.allow, policyId: result.mode === "sea-forge" ? "sea-forge" : "local", reason: result.reason, ...(result.authority ? { authority: result.authority } : {}) } as PolicyDecision;
+    // `authority` (and an echoed `traceId`) rides in the recorded decision (run.invocation metadata),
+    // so a later trace can name the decision and the trace it belongs to.
+    return { allow: result.allow, policyId: result.mode === "sea-forge" ? "sea-forge" : "local", reason: result.reason, ...(result.authority ? { authority: result.authority } : {}), ...(result.traceId ? { traceId: result.traceId } : {}) } as PolicyDecision;
   }
 }
 
