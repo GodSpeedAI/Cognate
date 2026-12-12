@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-projections-v0.23.0...cognate-projections-v0.24.0) (2026-12-12)
+
+
+### Miscellaneous Chores
+
+* **cognate-projections:** Synchronize cognate SDK packages versions
+
 ## [0.23.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-projections-v0.22.1...cognate-projections-v0.23.0) (2026-12-12)
 
 

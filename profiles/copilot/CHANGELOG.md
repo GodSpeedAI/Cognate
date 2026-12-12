@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-profile-copilot-v0.23.0...cognate-profile-copilot-v0.24.0) (2026-12-12)
+
+
+### Miscellaneous Chores
+
+* **cognate-profile-copilot:** Synchronize cognate SDK packages versions
+
 ## [0.23.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-profile-copilot-v0.22.1...cognate-profile-copilot-v0.23.0) (2026-12-12)
 
 

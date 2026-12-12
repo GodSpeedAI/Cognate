@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.23.0...cognate-events-v0.24.0) (2026-12-12)
+
+
+### Features
+
+* **wire:** resumable stream envelopes with terminal invalid_cursor ([#153](https://github.com/GodSpeedAI/Cognate/issues/153)) ([#139](https://github.com/GodSpeedAI/Cognate/issues/139)) ([652def2](https://github.com/GodSpeedAI/Cognate/commit/652def278446e2b8a642654327aa7c97c88242f8))
+
 ## [0.23.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.22.1...cognate-events-v0.23.0) (2026-12-12)
 
 
