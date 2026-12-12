@@ -84,6 +84,21 @@ export function storeConformance(name: string, factory: StoreFactory, options: S
       expect(await store.getEvent(all[1]!.eventId)).toMatchObject({ eventType: "x.b" });
     });
 
+    test("headPosition reports the maximum committed position, 0 when empty (#153)", async () => {
+      const store = await open();
+      if (!store.headPosition) throw new Error("store does not implement headPosition (stream cursor head query)");
+      expect(await store.headPosition()).toBe(0);
+      const first = await store.commit({ appends: [{ streamId: "h-a", expectedVersion: 0, events: [event("h.one"), event("h.two")] }] });
+      expect(first.kind).toBe("committed");
+      if (first.kind !== "committed") return;
+      expect(await store.headPosition()).toBe(first.events.at(-1)!.position);
+      const second = await store.commit({ appends: [{ streamId: "h-b", expectedVersion: 0, events: [event("h.three")] }] });
+      expect(second.kind).toBe("committed");
+      if (second.kind !== "committed") return;
+      expect(await store.headPosition()).toBe(second.events.at(-1)!.position);
+      expect(await store.headPosition()).toBe((await store.readAll()).at(-1)!.position);
+    });
+
     test("invalid envelopes are rejected before anything is written", async () => {
       const store = await open();
       const bad = { ...event("ok.event"), correlationId: "" };

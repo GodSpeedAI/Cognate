@@ -560,6 +560,12 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
       return rows.map((row: Row) => mapEventRow(row));
     },
 
+    async headPosition(): Promise<number> {
+      assertOpen();
+      const rows = await sql`SELECT COALESCE(MAX(position), 0) AS head FROM ${t.events}`;
+      return num(rows[0]!.head);
+    },
+
     async getEvent(eventId: string): Promise<StoredEvent | undefined> {
       assertOpen();
       const rows = await sql`${eventSelect} WHERE e.event_id = ${eventId}`;

@@ -1,7 +1,7 @@
 // CG-CLT-001 (spec §25.1, §31.8): headless client over the runtime service; reconnect from cursor; frontend capabilities.
 import { afterEach, describe, expect, test } from "bun:test";
 import type { Json, StoredEvent } from "@godspeedai/cognate-events";
-import { type AgentDefinition, type Caller, invokeFrontend, type RuntimeService } from "@godspeedai/cognate-runtime-api";
+import { type AgentDefinition, type Caller, invokeFrontend, type RuntimeService, ServiceError } from "@godspeedai/cognate-runtime-api";
 import { alice } from "@godspeedai/cognate-runtime-api/conformance";
 import { createRuntime, type Runtime } from "@godspeedai/cognate-runtime-bun";
 import { createClient, type CognateClient, type RunState } from "../src/index.ts";
@@ -205,6 +205,29 @@ describe("headless client (§25.1)", () => {
     const all = (await Array.fromAsync(runtime.service.events(alice, {}))).map((e) => e.position);
     expect(positions).toEqual(all.slice(0, positions.length));
     expect(statuses.at(-1)).toBe("live");
+  });
+
+  test("a terminal invalid_cursor stream error stops reconnecting and is surfaced (#153)", async () => {
+    runtime = await createRuntime({ store: ":memory:", policy: { authorize: () => ({ allow: true, policyId: "p", reason: "ok" }) }, actions: { authorize: () => ({ allow: true, reason: "ok" }) }, agents });
+    let calls = 0;
+    const svc: RuntimeService = {
+      ...runtime.service,
+      events(_caller: Caller, request) {
+        calls += 1;
+        const afterPosition = request.afterPosition ?? 0;
+        return (async function* () {
+          throw new ServiceError("invalid_cursor", `invalid_cursor: afterPosition ${afterPosition} is beyond head 0`);
+        })();
+      },
+    };
+    client = createClient({ service: svc, caller: alice, reconnect: { baseMs: 10, maxMs: 50 } });
+    const surfaced = await until(() => client.terminalError.get(), (e) => e !== undefined, "terminal error surfaced");
+    expect(surfaced).toBeInstanceOf(ServiceError);
+    expect(surfaced!.code).toBe("invalid_cursor");
+    expect(surfaced!.message).toStartWith("invalid_cursor:");
+    await until(() => client.status.get(), (s) => s === "closed", "status closed after terminal error");
+    await Bun.sleep(150);
+    expect(calls).toBe(1);
   });
 
   test("the client has no React dependency", async () => {

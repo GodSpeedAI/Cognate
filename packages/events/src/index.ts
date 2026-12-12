@@ -3,4 +3,4 @@ export { CommitDeadlineError, ConcurrencyError, RecordConflictError, Idempotency
 export { assertCommitBefore, validateNewEvent, MAX_PAYLOAD_BYTES } from "./validate.ts";
 export { fingerprint } from "./fingerprint.ts";
 export { OutboxDispatcher, PermanentDeliveryError, type Backoff, type OutboxAdmission, type OutboxDispatcherOptions, type DrainReport } from "./dispatcher.ts";
-export { readProjectionSnapshot, readProjectionSnapshotFallback } from "./snapshot.ts";
+export { readProjectionSnapshot, readProjectionSnapshotFallback, storeHeadPosition } from "./snapshot.ts";

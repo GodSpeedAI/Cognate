@@ -20,7 +20,7 @@ Established by the transport's authenticator. Never read from a request body.
 type ServiceErrorCode =
   | "not_found" | "permission_denied" | "invalid_argument" | "failed_precondition"
   | "unavailable" | "deadline_exceeded" | "already_exists" | "unauthenticated"
-  | "resource_exhausted";
+  | "resource_exhausted" | "invalid_cursor";
 
 class ServiceError extends Error { constructor(readonly code: ServiceErrorCode, message: string) }
 ```

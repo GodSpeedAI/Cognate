@@ -174,7 +174,7 @@ export interface ContinuationView {
   readonly expiresAt: number | null;
 }
 
-export type ServiceErrorCode = "not_found" | "permission_denied" | "invalid_argument" | "failed_precondition" | "unavailable" | "deadline_exceeded" | "already_exists" | "unauthenticated" | "resource_exhausted";
+export type ServiceErrorCode = "not_found" | "permission_denied" | "invalid_argument" | "failed_precondition" | "unavailable" | "deadline_exceeded" | "already_exists" | "unauthenticated" | "resource_exhausted" | "invalid_cursor";
 
 /** Typed service failure; transports map codes to their own status (e.g. Connect `Code`). */
 export class ServiceError extends Error {
@@ -185,6 +185,25 @@ export class ServiceError extends Error {
   ) {
     super(message);
   }
+}
+
+/** Message prefix that names a terminal stream-cursor failure on every transport (SEA-Forge#153 R7).
+ * The wire form is Connect `FailedPrecondition` + this prefix: a 0.23 client maps unknown Connect
+ * codes to `unavailable`, which would mislabel this terminal error as retryable, so the typed
+ * `invalid_cursor` code rides the prefix instead (legacy `legacy_idempotency_replay_rejected:`
+ * precedent). New clients recover the typed code from either the code or the prefix. */
+export const INVALID_CURSOR_PREFIX = "invalid_cursor:";
+
+/** The one constructor for a terminal cursor failure, so the code and the message prefix never drift. */
+export function invalidCursorError(detail: string): ServiceError {
+  return new ServiceError("invalid_cursor", detail.startsWith(INVALID_CURSOR_PREFIX) ? detail : `${INVALID_CURSOR_PREFIX} ${detail}`);
+}
+
+/** Whether `error` is a terminal invalid-cursor failure, by typed code or by the wire prefix (R7).
+ * The prefix arm accepts any Error: a service that predates the typed code surfaces only the
+ * prefixed message (as failed_precondition), and that still names the same terminal failure. */
+export function isInvalidCursorError(error: unknown): boolean {
+  return (error instanceof ServiceError && error.code === "invalid_cursor") || (error instanceof Error && error.message.startsWith(INVALID_CURSOR_PREFIX));
 }
 
 /** Identity of the caller as established by the transport's authenticator, never by the request body (spec §32). */
@@ -286,9 +305,18 @@ export interface RuntimeService {
   cancelRun(caller: Caller, request: { readonly runId: string; readonly reason: string; readonly idempotencyKey: string }): Promise<RunView>;
   /**
    * Committed events visible to the caller's tenant, in store position order, starting after `afterPosition`.
-   * Follows live commits until `signal` aborts. Resume after disconnect by passing the last seen position.
+   * Follows live commits until `signal` aborts. Resume after disconnect by passing the last seen position
+   * (the cursor is the store-wide position, SEA-Forge#153 R2).
+   *
+   * `requestId` is a caller-supplied correlation token for this stream open: transports echo it on the
+   * wire envelope for correlation only (R4) — it does not dedupe the stream, and the yielded
+   * `StoredEvent`s are unchanged (R1). Dispatch dedupe stays with the unary idempotency keys.
+   *
+   * An unsatisfiable cursor at stream open — malformed (negative/non-integer) or beyond the store head —
+   * fails the stream once with a terminal `invalid_cursor` ServiceError (message prefixed
+   * `invalid_cursor:`) instead of blocking (R3, checked at open only).
    */
-  events(caller: Caller, request: { readonly afterPosition?: number; readonly runId?: string; readonly correlationId?: string; readonly signal?: AbortSignal; readonly follow?: boolean }): AsyncIterable<StoredEvent>;
+  events(caller: Caller, request: { readonly afterPosition?: number; readonly runId?: string; readonly correlationId?: string; readonly signal?: AbortSignal; readonly follow?: boolean; readonly requestId?: string }): AsyncIterable<StoredEvent>;
   listContinuations(caller: Caller, request: { readonly runId?: string; readonly status?: ContinuationView["status"] }): Promise<ContinuationView[]>;
   resolveContinuation(
     caller: Caller,

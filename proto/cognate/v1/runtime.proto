@@ -15,7 +15,7 @@ service RuntimeService {
   rpc StartAssignedRun(StartAssignedRunRequest) returns (Run);
   rpc GetRun(GetRunRequest) returns (Run);
   rpc CancelRun(CancelRunRequest) returns (Run);
-  rpc StreamEvents(StreamEventsRequest) returns (stream Event);
+  rpc StreamEvents(StreamEventsRequest) returns (stream StreamEventEnvelope);
   rpc ListContinuations(ListContinuationsRequest) returns (ListContinuationsResponse);
   rpc ResolveContinuation(ResolveContinuationRequest) returns (ResolveContinuationResponse);
   rpc Invoke(InvokeRequest) returns (InvokeResponse);
@@ -35,6 +35,21 @@ message StreamEventsRequest {
   optional string run_id = 2;
   bool follow = 3;
   optional string correlation_id = 4;
+  // Caller-supplied correlation token for this stream open (SEA-Forge#153, R4): echoed on
+  // every envelope so a resumed/replayed stream can be tied to the caller's request. It has
+  // no dispatch effect on the stream itself; dispatch dedupe stays with the unary
+  // idempotency keys.
+  optional string request_id = 5;
+}
+
+// One streamed event with its resumable cursor (SEA-Forge#153, R1/R2): the wire-only
+// envelope around `Event` (which is unchanged). `sequence_cursor` is the event's
+// store-wide `position`, strictly monotonic within a stream; resume by passing the last
+// seen cursor as `after_position`.
+message StreamEventEnvelope {
+  uint64 sequence_cursor = 1;
+  optional string request_id = 2;
+  Event event = 3;
 }
 
 message ReadSharedStateRequest { string thread_id = 1; }

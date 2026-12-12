@@ -64,7 +64,7 @@ const run = await service.startRun(alice, {
 });
 ```
 
-Failures are `ServiceError` with a typed `code`: `not_found`, `permission_denied`, `invalid_argument`, `failed_precondition`, `unavailable`, `deadline_exceeded`, `already_exists`, `unauthenticated`, or `resource_exhausted`.
+Failures are `ServiceError` with a typed `code`: `not_found`, `permission_denied`, `invalid_argument`, `failed_precondition`, `unavailable`, `deadline_exceeded`, `already_exists`, `unauthenticated`, `resource_exhausted`, or `invalid_cursor`. The last is the terminal stream-cursor failure (SEA-Forge#153): opening `events` with a malformed cursor (negative/non-integer) or one beyond the store head fails once with `invalid_cursor` (message prefixed `invalid_cursor:`) instead of blocking. Over Connect it rides `FailedPrecondition` plus that prefix, so older clients still see a terminal `failed_precondition` with the name in the message. `invalidCursorError(detail)` and `isInvalidCursorError(error)` are exported so producers and consumers share the one naming.
 
 ## Trace correlation
 
