@@ -22,6 +22,7 @@ export type DecisionVerification = { readonly ok: true } | { readonly ok: false;
 
 const DECISION_EXT = "godspeed.authority_decision";
 const ENVELOPE_KIND = "authority_decision_envelope";
+const SETTLEMENT_KIND = "settlement_packet";
 const HEX_KEY = /^[0-9a-f]{64}$/;
 
 class Refusal extends Error {}
@@ -124,15 +125,25 @@ function check(response: unknown, sent: { envelope: Obj; operationId: string }, 
   if (!Array.isArray(authority) || authority.length === 0 || !authority.every((a) => isObj(a) && a.subject_actor_ref === principal)) refuse("decision subject is not the requesting principal");
 
   const proof = res.proof === undefined ? (refuse(typeof res.proof_unavailable === "string" ? `proof unavailable: ${res.proof_unavailable}` : "response carries no proof") as never) : obj(res.proof, "proof");
+  checkLedgerProof(proof, trust, (entry) => {
+    if (entry.record_kind !== ENVELOPE_KIND) refuse("entry record_kind mismatch");
+    if (entry.canonicalization !== "jcs-nfc-v1" || entry.hash_algorithm !== "sha256-v1") refuse("unsupported canonicalization");
+    if (!Array.isArray(entry.subject_refs) || entry.subject_refs[0] !== sent.operationId) refuse("entry is for a different operation");
+    if (canonicalJson(entry.payload) !== canonicalJson(envelope)) refuse("envelope is not the committed payload");
+  });
+}
+
+/**
+ * The part of a ledger proof every consumer shares: the entry hashes to itself, the checkpoint is signed by the
+ * pinned key, and the entry is included under the signed root. `entryChecks` runs on the parsed entry before any
+ * hash is computed, so each caller's own binding refusals keep their precedence.
+ */
+function checkLedgerProof(proof: Obj, trust: LedgerTrust, entryChecks: (entry: Obj) => void): Obj {
   const entry = obj(proof.entry, "proof entry");
   const checkpoint = obj(proof.checkpoint, "proof checkpoint");
   const inclusion = obj(proof.inclusion, "inclusion proof");
   const mmr = obj(proof.mmr, "mmr state");
-
-  if (entry.record_kind !== ENVELOPE_KIND) refuse("entry record_kind mismatch");
-  if (entry.canonicalization !== "jcs-nfc-v1" || entry.hash_algorithm !== "sha256-v1") refuse("unsupported canonicalization");
-  if (!Array.isArray(entry.subject_refs) || entry.subject_refs[0] !== sent.operationId) refuse("entry is for a different operation");
-  if (canonicalJson(entry.payload) !== canonicalJson(envelope)) refuse("envelope is not the committed payload");
+  entryChecks(entry);
   if (sha256Domain("sea-forge/payload/v1", canonicalJson(entry.payload)) !== entry.payload_hash) refuse("payload_hash mismatch");
   const { entry_hash: claimedEntryHash, ...entryBody } = entry;
   if (sha256Domain("sea-forge/ledger-entry/v1", canonicalJson(entryBody)) !== claimedEntryHash) refuse("entry_hash mismatch");
@@ -152,6 +163,41 @@ function check(response: unknown, sent: { envelope: Obj; operationId: string }, 
   if (leaf !== entry.mmr_leaf_index || typeof mmr.leaf_count !== "number" || typeof leaf !== "number" || leaf >= mmr.leaf_count) refuse("inclusion position is not the committed entry's");
   const peaks = mmr.peaks;
   if (!Array.isArray(peaks) || !peaks.some((p) => typeof p === "string" && inclusionHolds(text(claimedEntryHash, "entry_hash"), p, inclusion))) refuse("inclusion proof invalid");
+  return entry;
+}
+
+/** The receipt fields a settlement proof must bind. */
+export interface ReceiptBinding {
+  readonly operationId: string;
+  readonly ledgerId: string;
+  readonly ledgerEntry: string;
+  readonly payloadHash: string;
+  readonly envelopeId: string;
+}
+
+/**
+ * Check that `response.proof` is the signed, included ledger entry that the settlement receipt names (SEA-Forge#117):
+ * checkpoint signature under the pinned `trust`, inclusion under the signed root, and the entry's ulid, payload hash
+ * and envelope id equal the receipt's. A response without a proof is refused with the server's stated reason. Never throws.
+ */
+export function verifyReceiptProof(response: unknown, binding: ReceiptBinding, trust: LedgerTrust): DecisionVerification {
+  try {
+    if (!HEX_KEY.test(trust.public_key) || trust.algorithm !== "ed25519" || !trust.key_id) refuse("pinned ledger trust is malformed");
+    const res = obj(response, "receipt response");
+    const proof = res.proof === undefined ? (refuse(typeof res.proof_unavailable === "string" ? `proof unavailable: ${res.proof_unavailable}` : "response carries no proof") as never) : obj(res.proof, "proof");
+    const entry = checkLedgerProof(proof, trust, (e) => {
+      if (e.record_kind !== SETTLEMENT_KIND) refuse("entry record_kind mismatch");
+      if (e.canonicalization !== "jcs-nfc-v1" || e.hash_algorithm !== "sha256-v1") refuse("unsupported canonicalization");
+    });
+    if (entry.ledger_id !== binding.ledgerId) refuse("entry is in a different ledger than the receipt");
+    if (!Array.isArray(entry.subject_refs) || entry.subject_refs[1] !== binding.operationId) refuse("entry is for a different operation");
+    if (entry.entry_ulid !== binding.ledgerEntry) refuse("entry ulid does not match the receipt ledger entry");
+    if (entry.payload_hash !== binding.payloadHash) refuse("entry payload hash does not match the receipt");
+    if (obj(entry.payload, "entry payload").envelope_id !== binding.envelopeId) refuse("entry envelope id does not match the receipt");
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: error instanceof Refusal ? error.message : `proof verification failed: ${error instanceof Error ? error.message : String(error)}` };
+  }
 }
 
 function readTrust(path: string, what: string): LedgerTrust {
