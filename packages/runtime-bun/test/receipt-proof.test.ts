@@ -37,7 +37,7 @@ function make(opts: { operation?: string; keyId?: string } = {}): Made {
   return {
     response: { ok: true, receipt, proof: { entry, checkpoint: cp, inclusion: { leaf_index: 1, proof_hashes: [sibling] }, mmr } },
     trust: { key_id: opts.keyId ?? "k1", algorithm: "ed25519", public_key: publicKeyHex },
-    binding: { operationId: operation, ledgerId: "cognate-authority", ledgerEntry: entry.entry_ulid, payloadHash: entry.payload_hash, envelopeId },
+    binding: { status: "settled", worldRef: WORLD, operationId: operation, ledgerId: "cognate-authority", ledgerEntry: entry.entry_ulid, payloadHash: entry.payload_hash, envelopeId },
   };
 }
 /** Re-sign nothing: tamper with the receipt side only, leaving a perfectly valid proof for the original receipt. */
@@ -82,6 +82,11 @@ describe("verifyReceiptProof", () => {
     expect(reason(verifyReceiptProof(m.response, withReceipt(m, { envelopeId: `env-settlement_packet-${OP}-ffffffffffff` }).binding, m.trust))).toBe("entry envelope id does not match the receipt");
     expect(reason(verifyReceiptProof(m.response, withReceipt(m, { operationId: "op-2" }).binding, m.trust))).toBe("entry is for a different operation");
     expect(reason(verifyReceiptProof(m.response, withReceipt(m, { ledgerId: "other-ledger" }).binding, m.trust))).toBe("entry is in a different ledger than the receipt");
+  });
+  test("a changed receipt status or world is refused even though the proof is valid", () => {
+    const m = make();
+    expect(reason(verifyReceiptProof(m.response, withReceipt(m, { status: "rejected" }).binding, m.trust))).toBe("receipt status does not match the committed settlement");
+    expect(reason(verifyReceiptProof(m.response, withReceipt(m, { worldRef: `world:other@sha256:${"b".repeat(64)}` }).binding, m.trust))).toBe("receipt world does not match the committed settlement");
   });
   test("a decision entry is not a settlement proof", () => {
     const m = make();
@@ -139,6 +144,11 @@ describe("settleReceipt standing = peerVerified AND proofVerified", () => {
     const m = make();
     const r = await authorityFor(m, relay({ ...m.response, proof_unavailable: "x", extra: 1 }).path).settleReceipt(OP, WORLD);
     expect(r).toMatchObject({ ok: false, errorClass: "invalid_receipt" });
+  });
+  test("a receipt whose status was flipped after commit is not verified", async () => {
+    const m = make();
+    m.response.receipt.status = "rejected";
+    expect(await authorityFor(m, relay(m.response).path).settleReceipt(OP, WORLD)).toMatchObject({ ok: true, peerVerified: true, verified: false, proofRefusal: "proof_invalid: receipt status does not match the committed settlement" });
   });
   test("a tampered proof is not verified", async () => {
     const m = make();

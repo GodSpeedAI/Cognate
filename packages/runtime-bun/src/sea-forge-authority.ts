@@ -1357,7 +1357,7 @@ export class SeaForgeAuthority implements GovernanceAuthority {
     if (pin.ok !== true) return unproven(`proof_trust_unavailable: ${pin.reason}`);
     const proofState = isObj(response) ? response : {};
     if (proofState.proof === undefined) return unproven(typeof proofState.proof_unavailable === "string" ? `proof_unavailable: ${proofState.proof_unavailable}` : "proof_missing: response carries no proof");
-    const checked = verifyReceiptProof(response, { operationId, ledgerId: str(result.receipt.ledger_id) ?? "", ledgerEntry: result.ledgerEntry, payloadHash: result.payloadHash, envelopeId: result.envelopeId }, pin.trust);
+    const checked = verifyReceiptProof(response, { operationId, ledgerId: str(result.receipt.ledger_id) ?? "", ledgerEntry: result.ledgerEntry, payloadHash: result.payloadHash, envelopeId: result.envelopeId, status: result.status, worldRef: str(result.receipt.world_ref) ?? "" }, pin.trust);
     if (!checked.ok) return unproven(`proof_invalid: ${checked.reason}`);
     const { proofRefusal: _unchecked, ...rest } = result;
     return { ...rest, proofVerified: true, verified: true };

@@ -173,6 +173,8 @@ export interface ReceiptBinding {
   readonly ledgerEntry: string;
   readonly payloadHash: string;
   readonly envelopeId: string;
+  readonly status: string;
+  readonly worldRef: string;
 }
 
 /**
@@ -193,7 +195,13 @@ export function verifyReceiptProof(response: unknown, binding: ReceiptBinding, t
     if (!Array.isArray(entry.subject_refs) || entry.subject_refs[1] !== binding.operationId) refuse("entry is for a different operation");
     if (entry.entry_ulid !== binding.ledgerEntry) refuse("entry ulid does not match the receipt ledger entry");
     if (entry.payload_hash !== binding.payloadHash) refuse("entry payload hash does not match the receipt");
-    if (obj(entry.payload, "entry payload").envelope_id !== binding.envelopeId) refuse("entry envelope id does not match the receipt");
+    const payload = obj(entry.payload, "entry payload");
+    if (payload.envelope_id !== binding.envelopeId) refuse("entry envelope id does not match the receipt");
+    // The disposition and world the receipt reports must be the ones the signed entry committed.
+    const packet = obj(obj(payload.extensions, "payload extensions")["godspeed.settlement_packet"], "settlement packet extension");
+    if (packet.operation_id !== binding.operationId) refuse("entry settlement packet is for a different operation");
+    if (packet.overall_status !== binding.status || packet.final !== true) refuse("receipt status does not match the committed settlement");
+    if (obj(payload.scope, "payload scope").world_ref !== binding.worldRef) refuse("receipt world does not match the committed settlement");
     return { ok: true };
   } catch (error) {
     return { ok: false, reason: error instanceof Refusal ? error.message : `proof verification failed: ${error instanceof Error ? error.message : String(error)}` };
