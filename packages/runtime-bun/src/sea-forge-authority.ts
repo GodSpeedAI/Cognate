@@ -29,7 +29,7 @@ export interface SeaForgeAuthorityOptions {
    * (SO_PEERCRED) before sending anything; Bun cannot. Without it every receipt request is refused.
    * The relay must run as a uid different from `serverUid`.
    */
-  readonly receiptRelay?: { readonly binaryPath: string; readonly serverUid: number };
+  readonly receiptRelay?: { readonly binaryPath: string; readonly serverUid: number; /** Deadline for one relay exchange. Default 125 s: above the relay's own 120 s server deadline, so a slow settlement is not cut off after the server committed. */ readonly timeoutMs?: number };
   /**
    * Verify every granting decision against the gateway's signed ledger proof (SEA-Forge#190). `publishedPath` is the
    * gateway's trust file, `<socket file name>.ledger-trust.json` beside the socket (for example
@@ -120,6 +120,8 @@ export interface AuthorityFailure {
   readonly ok: false;
   readonly errorClass: "invalid_input" | "not_configured" | "unreachable" | "receipt_peer_unverified" | "receipt_relay_failed" | "invalid_receipt" | "response_too_large" | "malformed_response" | (string & {});
   readonly error: string;
+  /** SEA-Forge's own truthful report that nothing was committed, when it gave one (receipt refusals only). */
+  readonly noSideEffect?: boolean;
 }
 export type ApprovalListResult = { readonly ok: true; readonly approvals: ApprovalStanding[]; readonly excluded: number } | AuthorityFailure;
 export type ApprovalResolution = { readonly ok: true; readonly response: Record<string, unknown> } | AuthorityFailure;
@@ -861,16 +863,26 @@ export type ReceiptResult =
 
 const RECEIPT_KEYS = ["representation", "operation_id", "subject_refs", "world_ref", "authority_decision_ref", "issuer", "status", "final", "ledger_id", "ledger_entry", "payload_hash", "envelope_id"] as const;
 const HEX64 = /^[0-9a-f]{64}$/;
+/** Longer than the relay's own 120 s server deadline: killing the relay after the request was sent loses the only receipt. */
+const RELAY_TIMEOUT_MS = 125_000;
 
 /** Accept a relay response only if it is the final, allowlisted receipt projection of this operation in this world. Mirrors the relay's own validation. */
 function interpretReceiptProjection(response: unknown, operationId: string, worldRef: string): ReceiptResult {
   const refuse = (error: string): ReceiptResult => ({ ok: false, errorClass: "invalid_receipt", error });
   if (!isObj(response)) return { ok: false, errorClass: "malformed_response", error: "response is not an object" };
-  if (response.ok !== true) return { ok: false, errorClass: str(response.error_class) ?? "error", error: str(response.error) ?? "no detail" };
+  if (response.ok !== true) {
+    // The relay relays a server refusal as exactly { ok:false, error_class, reason_code, no_side_effect }; the text is ours, never the server's.
+    const errorClass = str(response.error_class);
+    if (errorClass === undefined || !/^[a-z0-9_]{1,64}$/.test(errorClass)) return { ok: false, errorClass: "invalid_receipt", error: "refusal is not the allowlisted shape" };
+    return { ok: false, errorClass, error: `SEA-Forge refused the receipt request (${errorClass})`, ...(typeof response.no_side_effect === "boolean" ? { noSideEffect: response.no_side_effect } : {}) };
+  }
   const receipt = response.receipt;
   if (Object.keys(response).length !== 2 || !isObj(receipt)) return refuse("response carries no receipt projection");
+  // An improvement settlement adds exactly one more key, `residue_sha256`.
+  const residue = "residue_sha256" in receipt;
   const keys = Object.keys(receipt);
-  if (keys.length !== RECEIPT_KEYS.length || !RECEIPT_KEYS.every((key) => key in receipt)) return refuse("receipt is not the allowlisted projection");
+  if (keys.length !== RECEIPT_KEYS.length + (residue ? 1 : 0) || !RECEIPT_KEYS.every((key) => key in receipt)) return refuse("receipt is not the allowlisted projection");
+  if (residue && !(typeof receipt.residue_sha256 === "string" && HEX64.test(receipt.residue_sha256))) return refuse("receipt residue digest is invalid");
   const field = (key: string) => {
     const value = str(receipt[key]);
     return value !== undefined && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value) ? value : undefined;
@@ -1019,7 +1031,7 @@ export class SeaForgeAuthority implements GovernanceAuthority {
   private readonly explicitActor: { actor_id: string; role: string } | undefined;
   private readonly timeoutMs: number;
   private readonly maxBytes: number;
-  private readonly receiptRelay: { readonly binaryPath: string; readonly serverUid: number } | undefined;
+  private readonly receiptRelay: { readonly binaryPath: string; readonly serverUid: number; readonly timeoutMs: number } | undefined;
 
   constructor(private readonly options: SeaForgeAuthorityOptions) {
     this.explicitActor = options.actor ? { ...options.actor } : undefined;
@@ -1029,7 +1041,9 @@ export class SeaForgeAuthority implements GovernanceAuthority {
     if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error("maxResponseBytes must be a finite positive integer");
     this.maxBytes = maxBytes;
     // The whole chain is checked once, here; the resolved path is what every receipt request spawns.
-    this.receiptRelay = options.receiptRelay ? { binaryPath: trustedRelayPath(options.receiptRelay.binaryPath), serverUid: options.receiptRelay.serverUid } : undefined;
+    const relayTimeout = options.receiptRelay?.timeoutMs ?? RELAY_TIMEOUT_MS;
+    if (!Number.isFinite(relayTimeout) || relayTimeout <= 0) throw new Error("receiptRelay.timeoutMs must be a finite number > 0");
+    this.receiptRelay = options.receiptRelay ? { binaryPath: trustedRelayPath(options.receiptRelay.binaryPath), serverUid: options.receiptRelay.serverUid, timeoutMs: relayTimeout } : undefined;
   }
 
   async decide(operation: GovernedOperation, worldRef: string, approval?: ApprovalReference, carry?: CarriedWork, delegation?: SeaForgeDelegation): Promise<GovernanceDecision> {
@@ -1291,7 +1305,7 @@ export class SeaForgeAuthority implements GovernanceAuthority {
     }
     let response: unknown;
     try {
-      response = await exchangeViaRelay(relay, this.options.socketPath, request, this.timeoutMs, this.maxBytes);
+      response = await exchangeViaRelay(relay, this.options.socketPath, request, relay.timeoutMs, this.maxBytes);
     } catch (error) {
       if (error instanceof ResponseTooLargeError) return { ok: false, errorClass: "response_too_large", error: error.message };
       if (error instanceof MalformedResponseError) return { ok: false, errorClass: "malformed_response", error: error.message };

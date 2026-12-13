@@ -34,8 +34,8 @@ const echoing = (response: unknown) => {
   writeFileSync(r.path, `#!/bin/sh\nprintf '%s ' "$@" > ${sh(`${r.path}.argv`)}\nhead -n 1 > ${sh(`${r.path}.stdin`)}\ncat <<'JSON'\n${JSON.stringify(response)}\nJSON\n`);
   return r;
 };
-const authority = (relay: string | undefined, timeoutMs = 3_000) =>
-  new SeaForgeAuthority({ socketPath: "/run/godspeed-sea-forge/sea-forge.sock", timeoutMs, ...(relay ? { receiptRelay: { binaryPath: relay, serverUid: 997 } } : {}) });
+const authority = (relay: string | undefined, timeoutMs = 3_000, relayTimeoutMs?: number) =>
+  new SeaForgeAuthority({ socketPath: "/run/godspeed-sea-forge/sea-forge.sock", timeoutMs, ...(relay ? { receiptRelay: { binaryPath: relay, serverUid: 997, ...(relayTimeoutMs ? { timeoutMs: relayTimeoutMs } : {}) } } : {}) });
 
 describe("settleReceipt through a verified peer", () => {
   test("(a) without a configured relay receipts are refused as peer-unverified", async () => {
@@ -60,7 +60,7 @@ describe("settleReceipt through a verified peer", () => {
   test("(d) a hanging relay times out, is killed, and is refused", async () => {
     const r = fakeRelay(`echo $$ > ${sh(join(dir, "hang.pid"))}\nexec sleep 30`);
     const started = Date.now();
-    const result = await authority(r.path, 300).settleReceipt("op-1", WORLD);
+    const result = await authority(r.path, 300, 300).settleReceipt("op-1", WORLD);
     expect(result).toMatchObject({ ok: false, errorClass: "receipt_relay_failed" });
     expect(Date.now() - started).toBeLessThan(5_000);
     const pid = Number(readFileSync(join(dir, "hang.pid"), "utf8"));
@@ -116,6 +116,35 @@ describe("settleReceipt through a verified peer", () => {
     expect(Object.keys(sent).sort()).toEqual(["actor", "operation_id", "request_id", "verb"]);
     expect(sent).toMatchObject({ verb: "authority_settle_receipt", operation_id: "op-1", actor: { actor_id: "cognate-service", role: "service" } });
     expect(sent.request_id).toStartWith("settle:op-1:");
+  });
+});
+
+describe("hardening review #117 pass 1", () => {
+  test("H1: the relay exchange is not cut off by the short general timeout while the relay is still waiting on the server", async () => {
+    const r = fakeRelay(`head -n 1 >/dev/null; sleep 1; cat <<'JSON'\n${JSON.stringify(projection("op-1"))}\nJSON`);
+    expect(await authority(r.path, 300).settleReceipt("op-1", WORLD)).toMatchObject({ ok: true, peerVerified: true });
+  });
+
+  test("H1: an explicit relay timeout still kills a hung relay", async () => {
+    const r = fakeRelay("exec sleep 30");
+    const a = new SeaForgeAuthority({ socketPath: "/run/godspeed-sea-forge/sea-forge.sock", receiptRelay: { binaryPath: r.path, serverUid: 997, timeoutMs: 300 } });
+    const result = await a.settleReceipt("op-1", WORLD);
+    expect(result).toMatchObject({ ok: false, errorClass: "receipt_relay_failed" });
+  });
+
+  test("M2: an improvement receipt with a residue digest is accepted; a malformed digest is not", async () => {
+    const digest = "c".repeat(64);
+    expect(await authority(echoing(projection("op-1", { residue_sha256: digest })).path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: true, peerVerified: true });
+    expect(await authority(echoing(projection("op-1", { residue_sha256: "nope" })).path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "invalid_receipt" });
+  });
+
+  test("M1: an allowlisted server refusal keeps its class and truthful no_side_effect", async () => {
+    const refused = { ok: false, error_class: "cep_evidence_refused", reason_code: "cep_evidence_refused", no_side_effect: true };
+    expect(await authority(echoing(refused).path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "cep_evidence_refused", noSideEffect: true });
+    expect(await authority(echoing({ ...refused, no_side_effect: false }).path).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, noSideEffect: false });
+    const unknown = await authority(echoing({ ok: false, error_class: "x", reason_code: "x", no_side_effect: "yes" }).path).settleReceipt("op-1", WORLD);
+    expect(unknown).toMatchObject({ ok: false });
+    expect((unknown as { noSideEffect?: boolean }).noSideEffect).toBeUndefined();
   });
 });
 
@@ -286,7 +315,7 @@ describe("review round 2", () => {
   test("R7: a timeout returns promptly even when a forked sleeper still holds stdout", async () => {
     const r = fakeRelay("sleep 30 &\nexec sleep 30");
     const started = Date.now();
-    expect(await authority(r.path, 300).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "receipt_relay_failed" });
+    expect(await authority(r.path, 300, 300).settleReceipt("op-1", WORLD)).toMatchObject({ ok: false, errorClass: "receipt_relay_failed" });
     expect(Date.now() - started).toBeLessThan(1_500);
   });
 });

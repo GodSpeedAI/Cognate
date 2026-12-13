@@ -13,7 +13,7 @@ export const ENV_SERVER_UID = "COGNATE_SEA_FORGE_SERVER_UID";
 /** A decimal uid. Account names are not resolved: that would trust `id` on PATH to name the peer. */
 function parseServerUid(value: string): number {
   const uid = /^[0-9]+$/.test(value) ? Number(value) : Number.NaN;
-  if (!Number.isSafeInteger(uid) || uid > 4_294_967_294) throw new Error(`${ENV_SERVER_UID} must be a decimal uid, got '${value}'`);
+  if (!Number.isSafeInteger(uid) || uid < 1 || uid > 4_294_967_294) throw new Error(`${ENV_SERVER_UID} must be a decimal uid, got '${value}'`);
   return uid;
 }
 

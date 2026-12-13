@@ -76,7 +76,7 @@ describe("governanceFromEnv: verified receipt relay", () => {
   });
 
   test("F4: an account name is not resolved (no `id` lookup through PATH); only a decimal uid is accepted", () => {
-    for (const name of ["root", "godspeed-sea-forge", "no-such-account-zz9"]) expect(() => governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: name }), name).toThrow(/decimal uid/);
+    for (const name of ["root", "godspeed-sea-forge", "no-such-account-zz9", "0"]) expect(() => governanceFromEnv({ ...base, ...relay, COGNATE_SEA_FORGE_SERVER_UID: name }), name).toThrow(/decimal uid/);
   });
 
   test("F9: pairing is by presence; an empty or whitespace value is a startup error", () => {
