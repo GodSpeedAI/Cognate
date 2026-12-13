@@ -124,6 +124,26 @@ export async function readAssignment(core: Core, runId: string): Promise<Assignm
   return foldAssignment(runId, events, control);
 }
 
+/** What is left of one currency of an assignment's budget, in the budget's own unit. */
+export interface BudgetRemaining {
+  readonly unit: string;
+  readonly amount: number;
+}
+
+/**
+ * The remaining budget of one currency of an assignment view (what `readAssignment` returns), or `null` when it
+ * cannot be known: no view, no budget entry, an `unknown` limit, or `unknown`/missing spend. Unknown is never zero
+ * (SOP 5.3). A numeric overrun (per `budgetBreaches`) is 0 remaining, never negative. Pure; reads nothing.
+ */
+export function assignmentBudgetRemaining(view: AssignmentView | undefined, currency: Currency): BudgetRemaining | null {
+  if (!view) return null;
+  const entry = view.assignment.budget.find((b) => b.currency === currency);
+  const spent = view.spend.find((s) => s.currency === currency)?.spent;
+  if (!entry || typeof entry.limit !== "number" || typeof spent !== "number") return null;
+  if (budgetBreaches(view.assignment.budget, view.spend).some((b) => b.currency === currency)) return { unit: entry.unit, amount: 0 };
+  return { unit: entry.unit, amount: entry.limit - spent };
+}
+
 /** The lifecycle state (id, episode, last event) of a folded view, for `stepAssignment`. */
 export const lifecycleOf = (view: AssignmentView): AssignmentLifecycle => ({ assignmentId: view.assignment.assignment_id, episodeRef: view.assignment.episode_ref, status: view.status });
 

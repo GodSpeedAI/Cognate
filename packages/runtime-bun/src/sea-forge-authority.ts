@@ -326,6 +326,30 @@ function subjectOf(envelope: Obj): string {
   return typeof first === "string" ? first : "";
 }
 
+/** The possible answers of a read-only authority preview. `indeterminate` is every failure, never an allow. */
+export type AuthorityPreviewOutcome = "would_allow" | "would_deny" | "requires_approval" | "indeterminate";
+/** A read-only preview of an authority decision. Advisory: it is not an authority claim and records nothing. */
+export interface AuthorityPreview {
+  readonly outcome: AuthorityPreviewOutcome;
+  readonly reasons: string[];
+}
+const PREVIEW_OUTCOMES: ReadonlySet<string> = new Set(["would_allow", "would_deny", "requires_approval", "indeterminate"]);
+const indeterminate = (reason: string): AuthorityPreview => ({ outcome: "indeterminate", reasons: [reason] });
+
+/** Accept an `authority_preview` response only if it is well formed and disclaims authority and commitment. Never throws. */
+export function interpretPreview(response: unknown): AuthorityPreview {
+  if (!isObj(response)) return indeterminate("malformed_response");
+  if (response.ok === false) return indeterminate(str(response.error_class) ?? "error");
+  const preview = response.authority_preview;
+  if (response.ok !== true || !isObj(preview)) return indeterminate("malformed_response");
+  if (preview.authority_claim !== false || preview.committed !== false) return indeterminate("preview_disclaimer_missing");
+  const outcome = preview.outcome;
+  if (typeof outcome !== "string" || !PREVIEW_OUTCOMES.has(outcome)) return indeterminate("malformed_response");
+  const reasons = preview.reasons;
+  if (!Array.isArray(reasons) || reasons.some((r) => typeof r !== "string")) return indeterminate("malformed_response");
+  return { outcome: outcome as AuthorityPreviewOutcome, reasons: [...(reasons as string[])] };
+}
+
 const unknown = (reason: string): GovernanceDecision => ({ disposition: "unknown", reason });
 
 /**
@@ -1120,6 +1144,38 @@ export class SeaForgeAuthority implements GovernanceAuthority {
       return unknown(`sea-forge unreachable: ${error instanceof Error ? error.message : String(error)}`);
     }
     return this.verified(interpretDecision(response, sent, worldRef, approvalId ? { approvalId } : undefined), response, sent);
+  }
+
+  /**
+   * Read-only preview of what `requestDecision` / `decide` would answer for one caller-shaped
+   * `authority_request` envelope (SEA-Forge#111, verb `authority_preview`). This is NOT an authority
+   * claim: nothing is recorded, no approval is consumed, and a `would_allow` is advisory only. The
+   * governed `decide` path is still the only thing that authorizes an invocation.
+   *
+   * The envelope is the same one `decide` would send (build it with `buildAuthorityRequest`); the
+   * request is that envelope plus this client's actor, with no `request_id` (nothing is recorded, so
+   * nothing is idempotent). Fail-closed: a transport failure, an older server's unknown-verb
+   * rejection, a malformed response, or one that does not carry `authority_claim: false` and
+   * `committed: false` is `indeterminate` with a single stable reason code. Never throws, and never
+   * returns `would_allow` unless a well-formed, correctly disclaimed server response said so.
+   */
+  async previewAuthority(envelope: AuthorityRequestEnvelope): Promise<AuthorityPreview> {
+    if (!isObj(envelope) || !str(envelope.envelope_id) || envelope.envelope_kind !== "authority_request") return indeterminate("invalid_request");
+    let snapshot: unknown;
+    try {
+      snapshot = JSON.parse(JSON.stringify(envelope));
+    } catch {
+      return indeterminate("invalid_request");
+    }
+    let response: unknown;
+    try {
+      response = await exchange(this.options.socketPath, { verb: "authority_preview", envelope: snapshot, actor: this.actor }, this.timeoutMs, this.maxBytes);
+    } catch (error) {
+      if (error instanceof ResponseTooLargeError) return indeterminate("response_too_large");
+      if (error instanceof MalformedResponseError) return indeterminate("malformed_response");
+      return indeterminate("unreachable");
+    }
+    return interpretPreview(response);
   }
 
   /** Every move SEA-Forge allowed, oldest first. Malformed rows are dropped, never guessed at; failure is an empty list. */
