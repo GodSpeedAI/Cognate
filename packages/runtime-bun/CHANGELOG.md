@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.24.0...cognate-runtime-bun-v0.25.0) (2026-12-13)
+
+
+### Features
+
+* **authority:** read-only previewAuthority and assignmentBudgetRemaining ([#111](https://github.com/GodSpeedAI/Cognate/issues/111)) ([#141](https://github.com/GodSpeedAI/Cognate/issues/141)) ([7d0d26f](https://github.com/GodSpeedAI/Cognate/commit/7d0d26f2f2761f28a54893c35926a2fc83ce0e3e))
+
 ## [0.24.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.23.0...cognate-runtime-bun-v0.24.0) (2026-12-12)
 
 
