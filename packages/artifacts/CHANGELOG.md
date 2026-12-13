@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-artifacts-v0.24.0...cognate-artifacts-v0.25.0) (2026-12-13)
+
+
+### Miscellaneous Chores
+
+* **cognate-artifacts:** Synchronize cognate SDK packages versions
+
 ## [0.24.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-artifacts-v0.23.0...cognate-artifacts-v0.24.0) (2026-12-12)
 
 
