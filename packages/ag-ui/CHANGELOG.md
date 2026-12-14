@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-ag-ui-v0.26.0...cognate-ag-ui-v0.27.0) (2026-12-14)
+
+
+### Miscellaneous Chores
+
+* **cognate-ag-ui:** Synchronize cognate SDK packages versions
+
 ## [0.26.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-ag-ui-v0.25.0...cognate-ag-ui-v0.26.0) (2026-12-14)
 
 
