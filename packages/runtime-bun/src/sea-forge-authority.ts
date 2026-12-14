@@ -6,7 +6,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { pinLedgerTrust, verifyAuthorityDecision } from "./authority-decision-proof.ts";
+import { pinLedgerTrust, verifyAuthorityDecision, verifyReceiptProof } from "./authority-decision-proof.ts";
 import { admissionBindingsEqual, canonicalAdmissionBinding, validateAdmissionBinding, type AdmissionBinding, type ClaimedDigest, type RecordRef } from "./criterion-binding.ts";
 import { isTraceId } from "@godspeedai/cognate-runtime-api";
 import type { ApprovalReference, ApprovalState, AuthorityClaims, AuthorityReference, GovernanceAuthority, GovernanceConstraint, GovernanceDecision, GovernedOperation } from "./governed-operation.ts";
@@ -858,8 +858,8 @@ export function interpretSettlement(response: unknown, operationId: string, worl
  * `peerVerified: true` is produced only by `settleReceipt`; it is the sole authentic-receipt signal.
  */
 export type ReceiptResult =
-  | { readonly ok: true; readonly peerVerified: true; readonly status: "settled" | "rejected"; readonly final: true; readonly ledgerEntry: string; readonly envelopeId: string; readonly payloadHash: string; readonly receipt: Obj }
-  | AuthorityFailure;
+  | { readonly ok: true; readonly peerVerified: true; /** The committed ledger proof verified under the pinned ledger key and binds this receipt. `false` unless every check passed (fails closed). */ readonly proofVerified: boolean; /** Why `proofVerified` is false: a typed `proof_*` code, then the verifier's reason. */ readonly proofRefusal?: string; /** A standing receipt: `peerVerified` AND `proofVerified`. */ readonly verified: boolean; /** The request id this receipt was fetched under; the handle for `recoverReceipt`. */ readonly requestId: string; readonly status: "settled" | "rejected"; readonly final: true; readonly ledgerEntry: string; readonly envelopeId: string; readonly payloadHash: string; readonly receipt: Obj }
+  | (AuthorityFailure & { /** Set when the request reached the relay: after an ambiguous failure, `recoverReceipt` with it fetches the committed receipt without settling again. */ readonly requestId?: string });
 
 const RECEIPT_KEYS = ["representation", "operation_id", "subject_refs", "world_ref", "authority_decision_ref", "issuer", "status", "final", "ledger_id", "ledger_entry", "payload_hash", "envelope_id"] as const;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -868,6 +868,11 @@ const RELAY_TIMEOUT_MS = 125_000;
 
 /** Accept a relay response only if it is the final, allowlisted receipt projection of this operation in this world. Mirrors the relay's own validation. */
 function interpretReceiptProjection(response: unknown, operationId: string, worldRef: string): ReceiptResult {
+  return interpretReceiptProjectionRaw(response, operationId, worldRef);
+}
+
+/** Without a proof the response is exactly `{ok, receipt}`; the server adds `proof` or `proof_unavailable` (never both) beside it. */
+function interpretReceiptProjectionRaw(response: unknown, operationId: string, worldRef: string): ReceiptResult {
   const refuse = (error: string): ReceiptResult => ({ ok: false, errorClass: "invalid_receipt", error });
   if (!isObj(response)) return { ok: false, errorClass: "malformed_response", error: "response is not an object" };
   if (response.ok !== true) {
@@ -877,7 +882,8 @@ function interpretReceiptProjection(response: unknown, operationId: string, worl
     return { ok: false, errorClass, error: `SEA-Forge refused the receipt request (${errorClass})`, ...(typeof response.no_side_effect === "boolean" ? { noSideEffect: response.no_side_effect } : {}) };
   }
   const receipt = response.receipt;
-  if (Object.keys(response).length !== 2 || !isObj(receipt)) return refuse("response carries no receipt projection");
+  const extras = Object.keys(response).filter((k) => k !== "ok" && k !== "receipt");
+  if (!isObj(receipt) || extras.length > 1 || (extras.length === 1 && extras[0] !== "proof" && extras[0] !== "proof_unavailable")) return refuse("response carries no receipt projection");
   // An improvement settlement adds exactly one more key, `residue_sha256`.
   const residue = "residue_sha256" in receipt;
   const keys = Object.keys(receipt);
@@ -906,7 +912,8 @@ function interpretReceiptProjection(response: unknown, operationId: string, worl
   // The server's format (cep.rs, obligation.rs): `env-settlement_packet-<operation_id>-<12 hex set hash | "obligation">`.
   const envelopePattern = new RegExp(`^env-settlement_packet-${operationId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-(?:[0-9a-f]{12}|obligation)$`);
   if (!envelopeId || !envelopePattern.test(envelopeId)) return refuse("receipt envelope does not belong to this operation");
-  return { ok: true, peerVerified: true, status, final: true, ledgerEntry, envelopeId, payloadHash, receipt: { ...receipt } };
+  // Standing is decided by the caller of this function once it has the pinned trust; until then the proof is unproven.
+  return { ok: true, peerVerified: true, proofVerified: false, proofRefusal: "proof_unchecked", verified: false, requestId: "", status, final: true, ledgerEntry, envelopeId, payloadHash, receipt: { ...receipt } };
 }
 
 /** Thrown at construction when the relay binary or any directory above it is not trustworthy. */
@@ -956,8 +963,8 @@ function trustedRelayPath(binaryPath: string): string {
  * output. Stdout is read from the first byte, concurrently with the write. Never logs either stream.
  */
 /** `relay.binaryPath` is the realpath resolved and checked once at construction; nothing is resolved or stat'ed per request. */
-async function exchangeViaRelay(relay: { readonly binaryPath: string; readonly serverUid: number }, socketPath: string, request: unknown, timeoutMs: number, maxBytes: number): Promise<unknown> {
-  const proc = Bun.spawn([relay.binaryPath, "receipt-relay", "--socket", socketPath, "--server-uid", String(relay.serverUid)], { stdin: "pipe", stdout: "pipe", stderr: "ignore", env: {} });
+async function exchangeViaRelay(relay: { readonly binaryPath: string; readonly serverUid: number }, socketPath: string, request: unknown, timeoutMs: number, maxBytes: number, extraArgs: readonly string[] = []): Promise<unknown> {
+  const proc = Bun.spawn([relay.binaryPath, "receipt-relay", "--socket", socketPath, "--server-uid", String(relay.serverUid), ...extraArgs], { stdin: "pipe", stdout: "pipe", stderr: "ignore", env: {} });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
@@ -1291,27 +1298,69 @@ export class SeaForgeAuthority implements GovernanceAuthority {
 
   /**
    * Fetch the final settlement receipt of an operation, but only through the native relay that verified the
-   * server peer. Without a configured relay, or on any relay failure, nothing is accepted. A failure after the
-   * relay connected is ambiguous (the settlement may be committed) and must not be retried automatically.
+   * server peer; `verified` also needs the ledger proof (see `relayReceipt`). A second call is a server refusal (replay).
    */
   async settleReceipt(operationId: string, worldRef: string): Promise<ReceiptResult> {
-    const relay = this.receiptRelay;
-    if (!relay) return { ok: false, errorClass: "receipt_peer_unverified", error: "no verified receipt relay is configured; receipts are not accepted from an unverified peer" };
     let request: ReturnType<typeof buildSettleReceiptRelayRequest>;
     try {
       request = buildSettleReceiptRelayRequest(operationId, this.actor);
     } catch (error) {
       return { ok: false, errorClass: "invalid_input", error: error instanceof Error ? error.message : String(error) };
     }
+    return this.relayReceipt(request, [], operationId, worldRef);
+  }
+
+  /**
+   * Retrieve (never re-execute) the receipt of a settlement this actor already admitted, by the `requestId` that
+   * `settleReceipt` returned. Goes through the same peer-verifying relay (`receipt-relay --recover <request-id>`),
+   * and the result is verified exactly like a first-call receipt: allowlisted projection, then the ledger proof.
+   * Only the admitting actor gets a receipt; an unknown or foreign request is refused by SEA-Forge and relayed as a refusal.
+   */
+  async recoverReceipt(requestId: string, worldRef: string): Promise<ReceiptResult> {
+    const match = typeof requestId === "string" ? /^settle:(.+):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.exec(requestId) : null;
+    if (!match) return { ok: false, errorClass: "invalid_input", error: "requestId is not a settlement receipt request id" };
+    const operationId = match[1]!;
+    if (!str(operationId) || !isActor(this.actor)) return { ok: false, errorClass: "invalid_input", error: "operation id or actor is invalid" };
+    // A status read for the admitting actor: the relay emits the same receipt envelope and never settles.
+    const request = { verb: "request_get_status", request_id: requestId, actor: { actor_id: this.actor.actor_id, role: this.actor.role } };
+    return this.relayReceipt(request, ["--recover", requestId], operationId, worldRef);
+  }
+
+  /**
+   * One relay exchange, then the receipt projection, then the ledger proof. Without a configured relay, or on any relay
+   * failure, nothing is accepted. A failure after the relay connected is ambiguous (the settlement may be committed)
+   * and must not be retried by settling again: use `recoverReceipt` with the returned `requestId`.
+   */
+  private async relayReceipt(request: { readonly request_id: string }, extraArgs: readonly string[], operationId: string, worldRef: string): Promise<ReceiptResult> {
+    const relay = this.receiptRelay;
+    if (!relay) return { ok: false, errorClass: "receipt_peer_unverified", error: "no verified receipt relay is configured; receipts are not accepted from an unverified peer" };
+    const requestId = request.request_id;
     let response: unknown;
     try {
-      response = await exchangeViaRelay(relay, this.options.socketPath, request, relay.timeoutMs, this.maxBytes);
+      response = await exchangeViaRelay(relay, this.options.socketPath, request, relay.timeoutMs, this.maxBytes, extraArgs);
     } catch (error) {
-      if (error instanceof ResponseTooLargeError) return { ok: false, errorClass: "response_too_large", error: error.message };
-      if (error instanceof MalformedResponseError) return { ok: false, errorClass: "malformed_response", error: error.message };
-      return { ok: false, errorClass: "receipt_relay_failed", error: error instanceof Error ? error.message : String(error) };
+      if (error instanceof ResponseTooLargeError) return { ok: false, errorClass: "response_too_large", error: error.message, requestId };
+      if (error instanceof MalformedResponseError) return { ok: false, errorClass: "malformed_response", error: error.message, requestId };
+      return { ok: false, errorClass: "receipt_relay_failed", error: error instanceof Error ? error.message : String(error), requestId };
     }
-    return interpretReceiptProjection(response, operationId, worldRef);
+    const result = interpretReceiptProjection(response, operationId, worldRef);
+    if (!result.ok) return { ...result, requestId };
+    return { ...this.withProof(result, response), requestId };
+  }
+
+  /** Standing needs the peer (already true here) AND a proof that verifies under the pinned ledger key and binds this receipt. */
+  private withProof(result: Extract<ReceiptResult, { ok: true }>, response: unknown): Extract<ReceiptResult, { ok: true }> {
+    const unproven = (proofRefusal: string): Extract<ReceiptResult, { ok: true }> => ({ ...result, proofVerified: false, proofRefusal, verified: false });
+    const trust = this.options.ledgerTrust;
+    if (!trust) return unproven("proof_trust_not_configured: no ledgerTrust is configured, so the receipt proof cannot be checked");
+    const pin = pinLedgerTrust(trust.publishedPath, trust.pinPath);
+    if (pin.ok !== true) return unproven(`proof_trust_unavailable: ${pin.reason}`);
+    const proofState = isObj(response) ? response : {};
+    if (proofState.proof === undefined) return unproven(typeof proofState.proof_unavailable === "string" ? `proof_unavailable: ${proofState.proof_unavailable}` : "proof_missing: response carries no proof");
+    const checked = verifyReceiptProof(response, pin.trust);
+    if (!checked.ok) return unproven(`proof_invalid: ${checked.reason}`);
+    const { proofRefusal: _unchecked, ...rest } = result;
+    return { ...rest, proofVerified: true, verified: true };
   }
 
   /** Where an escalation stands. Only used to decide when to try again; an `approved` here never allows anything. */
