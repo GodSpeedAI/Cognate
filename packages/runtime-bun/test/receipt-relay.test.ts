@@ -3,7 +3,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as api from "../src/index.ts";
-import { interpretSettlement, SeaForgeAuthority } from "../src/index.ts";
+import { interpretSettlement, mintSettleReceiptRequestId, SeaForgeAuthority } from "../src/index.ts";
 
 const WORLD = `world:demo@sha256:${"a".repeat(64)}`;
 /** Single-quote a path for the generated shell scripts, escaping embedded quotes. */
@@ -116,6 +116,41 @@ describe("settleReceipt through a verified peer", () => {
     expect(Object.keys(sent).sort()).toEqual(["actor", "operation_id", "request_id", "verb"]);
     expect(sent).toMatchObject({ verb: "authority_settle_receipt", operation_id: "op-1", actor: { actor_id: "cognate-service", role: "service" } });
     expect(sent.request_id).toStartWith("settle:op-1:");
+  });
+});
+
+describe("settleReceipt caller-chosen request id", () => {
+  test("a caller-chosen id is the one sent to the relay and returned as requestId", async () => {
+    const r = echoing(projection("op-1"));
+    const requestId = mintSettleReceiptRequestId("op-1");
+    expect(requestId).toMatch(/^settle:op-1:[0-9a-f-]{36}$/);
+    const result = await authority(r.path).settleReceipt("op-1", WORLD, { requestId });
+    expect(result).toMatchObject({ ok: true, peerVerified: true, requestId });
+    expect(JSON.parse(r.stdin()).request_id).toBe(requestId);
+  });
+
+  test("an id minted for another operation is refused before any exchange", async () => {
+    const r = echoing(projection("op-1"));
+    const result = await authority(r.path).settleReceipt("op-1", WORLD, { requestId: mintSettleReceiptRequestId("op-2") });
+    expect(result).toMatchObject({ ok: false, errorClass: "invalid_input" });
+    expect(existsSync(`${r.path}.argv`)).toBe(false);
+  });
+
+  test("a malformed id is refused before any exchange", async () => {
+    const r = echoing(projection("op-1"));
+    for (const requestId of ["", "op-1", "settle:op-1:not-a-uuid", "settle:op-1:00000000-0000-4000-8000-00000000000g", "x settle:op-1:00000000-0000-4000-8000-000000000000"]) {
+      expect(await authority(r.path).settleReceipt("op-1", WORLD, { requestId }), requestId).toMatchObject({ ok: false, errorClass: "invalid_input" });
+    }
+    expect(existsSync(`${r.path}.argv`)).toBe(false);
+  });
+
+  test("without an id a fresh one is minted, as before", async () => {
+    const r = echoing(projection("op-1"));
+    const first = await authority(r.path).settleReceipt("op-1", WORLD);
+    const second = await authority(r.path).settleReceipt("op-1", WORLD, {});
+    expect(first).toMatchObject({ ok: true, requestId: expect.stringMatching(/^settle:op-1:/) });
+    expect(second).toMatchObject({ ok: true, requestId: expect.stringMatching(/^settle:op-1:/) });
+    expect((first as { requestId: string }).requestId).not.toBe((second as { requestId: string }).requestId);
   });
 });
 
