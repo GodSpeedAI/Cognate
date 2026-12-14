@@ -22,7 +22,7 @@ export type DecisionVerification = { readonly ok: true } | { readonly ok: false;
 
 const DECISION_EXT = "godspeed.authority_decision";
 const ENVELOPE_KIND = "authority_decision_envelope";
-const SETTLEMENT_KIND = "settlement_packet";
+const RECEIPT_KIND = "settlement_receipt";
 const HEX_KEY = /^[0-9a-f]{64}$/;
 
 class Refusal extends Error {}
@@ -166,42 +166,25 @@ function checkLedgerProof(proof: Obj, trust: LedgerTrust, entryChecks: (entry: O
   return entry;
 }
 
-/** The receipt fields a settlement proof must bind. */
-export interface ReceiptBinding {
-  readonly operationId: string;
-  readonly ledgerId: string;
-  readonly ledgerEntry: string;
-  readonly payloadHash: string;
-  readonly envelopeId: string;
-  readonly status: string;
-  readonly worldRef: string;
-}
-
 /**
- * Check that `response.proof` is the signed, included ledger entry that the settlement receipt names (SEA-Forge#117):
- * checkpoint signature under the pinned `trust`, inclusion under the signed root, and the entry's ulid, payload hash
- * and envelope id equal the receipt's. A response without a proof is refused with the server's stated reason. Never throws.
+ * Check that `response.proof` is the signed, included `settlement_receipt` attestation of the receipt it accompanies
+ * (SEA-Forge#117 D1'): checkpoint signature under the pinned `trust`, inclusion under the signed root, the entry is a
+ * `settlement_receipt` in the receipt's ledger, and its committed payload IS the receipt (canonical equality), so any
+ * altered receipt field fails. The attestation payload is the allowlisted projection, never the settlement itself.
+ * A response without a proof is refused with the server's stated reason. Never throws.
  */
-export function verifyReceiptProof(response: unknown, binding: ReceiptBinding, trust: LedgerTrust): DecisionVerification {
+export function verifyReceiptProof(response: unknown, trust: LedgerTrust): DecisionVerification {
   try {
     if (!HEX_KEY.test(trust.public_key) || trust.algorithm !== "ed25519" || !trust.key_id) refuse("pinned ledger trust is malformed");
     const res = obj(response, "receipt response");
+    const receipt = obj(res.receipt, "receipt");
     const proof = res.proof === undefined ? (refuse(typeof res.proof_unavailable === "string" ? `proof unavailable: ${res.proof_unavailable}` : "response carries no proof") as never) : obj(res.proof, "proof");
     const entry = checkLedgerProof(proof, trust, (e) => {
-      if (e.record_kind !== SETTLEMENT_KIND) refuse("entry record_kind mismatch");
+      if (e.record_kind !== RECEIPT_KIND) refuse("entry record_kind mismatch");
       if (e.canonicalization !== "jcs-nfc-v1" || e.hash_algorithm !== "sha256-v1") refuse("unsupported canonicalization");
     });
-    if (entry.ledger_id !== binding.ledgerId) refuse("entry is in a different ledger than the receipt");
-    if (!Array.isArray(entry.subject_refs) || entry.subject_refs[1] !== binding.operationId) refuse("entry is for a different operation");
-    if (entry.entry_ulid !== binding.ledgerEntry) refuse("entry ulid does not match the receipt ledger entry");
-    if (entry.payload_hash !== binding.payloadHash) refuse("entry payload hash does not match the receipt");
-    const payload = obj(entry.payload, "entry payload");
-    if (payload.envelope_id !== binding.envelopeId) refuse("entry envelope id does not match the receipt");
-    // The disposition and world the receipt reports must be the ones the signed entry committed.
-    const packet = obj(obj(payload.extensions, "payload extensions")["godspeed.settlement_packet"], "settlement packet extension");
-    if (packet.operation_id !== binding.operationId) refuse("entry settlement packet is for a different operation");
-    if (packet.overall_status !== binding.status || packet.final !== true) refuse("receipt status does not match the committed settlement");
-    if (obj(payload.scope, "payload scope").world_ref !== binding.worldRef) refuse("receipt world does not match the committed settlement");
+    if (typeof receipt.ledger_id !== "string" || entry.ledger_id !== receipt.ledger_id) refuse("entry is in a different ledger than the receipt");
+    if (canonicalJson(entry.payload) !== canonicalJson(receipt)) refuse("receipt is not the committed attestation payload");
     return { ok: true };
   } catch (error) {
     return { ok: false, reason: error instanceof Refusal ? error.message : `proof verification failed: ${error instanceof Error ? error.message : String(error)}` };
