@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.26.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.25.0...cognate-runtime-bun-v0.26.0) (2026-12-14)
+
+
+### Features
+
+* **runtime-bun:** verify settlement receipt proofs and recover receipts (SEA-Forge[#117](https://github.com/GodSpeedAI/Cognate/issues/117)) ([#145](https://github.com/GodSpeedAI/Cognate/issues/145)) ([2da19f7](https://github.com/GodSpeedAI/Cognate/commit/2da19f7ec39f7b2e07b293c57bbc2b7f97c51f3a))
+
+
+### Bug Fixes
+
+* **runtime-bun:** keep receipt-relay refusals, residue digests and the relay deadline intact ([#117](https://github.com/GodSpeedAI/Cognate/issues/117)) ([#143](https://github.com/GodSpeedAI/Cognate/issues/143)) ([344cd48](https://github.com/GodSpeedAI/Cognate/commit/344cd48048a9d7445501ee2fea9cb9420721cd0a))
+
 ## [0.25.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.24.0...cognate-runtime-bun-v0.25.0) (2026-12-13)
 
 
