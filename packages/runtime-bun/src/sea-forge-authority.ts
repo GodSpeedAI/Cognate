@@ -300,11 +300,31 @@ export function buildTransitionRequest(request: WorldTransitionRequest, now: Dat
   return built;
 }
 
-/** The `authority_settle_receipt` wire payload for one single-exchange receipt relay call. */
-export function buildSettleReceiptRelayRequest(operationId: string, actor: SeaForgeActor): { readonly verb: "authority_settle_receipt"; readonly operation_id: string; readonly request_id: string; readonly actor: SeaForgeActor } {
+/** The one shape of a settlement receipt request id; `settleReceipt` accepts it and `recoverReceipt` parses it. */
+const SETTLE_REQUEST_ID = /^settle:(.+):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The operation id inside a settlement receipt request id, or `undefined` when `requestId` is not one. */
+function parseSettleReceiptRequestId(requestId: unknown): string | undefined {
+  return typeof requestId === "string" ? SETTLE_REQUEST_ID.exec(requestId)?.[1] : undefined;
+}
+
+/**
+ * Mint a fresh settlement receipt request id for `operationId`. A caller that must make the id durable before
+ * the send (so a crash cannot lose the handle for `recoverReceipt`) mints it here and passes it to `settleReceipt`.
+ */
+export function mintSettleReceiptRequestId(operationId: string): string {
+  return `settle:${operationId}:${randomUUID()}`;
+}
+
+/**
+ * The `authority_settle_receipt` wire payload for one single-exchange receipt relay call. A caller-chosen
+ * `requestId` must be a settlement receipt request id for this same operation; otherwise it throws.
+ */
+export function buildSettleReceiptRelayRequest(operationId: string, actor: SeaForgeActor, requestId?: string): { readonly verb: "authority_settle_receipt"; readonly operation_id: string; readonly request_id: string; readonly actor: SeaForgeActor } {
   if (!str(operationId)) throw new Error("operationId must be a non-empty string");
   if (!isActor(actor)) throw new Error("actor must carry a non-empty actor_id and role");
-  return { verb: "authority_settle_receipt", operation_id: operationId, request_id: `settle:${operationId}:${randomUUID()}`, actor: { actor_id: actor.actor_id, role: actor.role } };
+  if (requestId !== undefined && parseSettleReceiptRequestId(requestId) !== operationId) throw new Error("requestId must be a settlement receipt request id for this operation");
+  return { verb: "authority_settle_receipt", operation_id: operationId, request_id: requestId ?? mintSettleReceiptRequestId(operationId), actor: { actor_id: actor.actor_id, role: actor.role } };
 }
 
 /** One move SEA-Forge allowed and recorded, as read back from its ledger. */
@@ -1299,11 +1319,14 @@ export class SeaForgeAuthority implements GovernanceAuthority {
   /**
    * Fetch the final settlement receipt of an operation, but only through the native relay that verified the
    * server peer; `verified` also needs the ledger proof (see `relayReceipt`). A second call is a server refusal (replay).
+   * `options.requestId` lets the caller choose the request id (mint it with `mintSettleReceiptRequestId` and persist
+   * it before the call, so `recoverReceipt` still works after a crash); it must be a settlement receipt request id
+   * for `operationId`, else the call is refused as `invalid_input` without any exchange.
    */
-  async settleReceipt(operationId: string, worldRef: string): Promise<ReceiptResult> {
+  async settleReceipt(operationId: string, worldRef: string, options?: { readonly requestId?: string }): Promise<ReceiptResult> {
     let request: ReturnType<typeof buildSettleReceiptRelayRequest>;
     try {
-      request = buildSettleReceiptRelayRequest(operationId, this.actor);
+      request = buildSettleReceiptRelayRequest(operationId, this.actor, options?.requestId);
     } catch (error) {
       return { ok: false, errorClass: "invalid_input", error: error instanceof Error ? error.message : String(error) };
     }
@@ -1317,9 +1340,8 @@ export class SeaForgeAuthority implements GovernanceAuthority {
    * Only the admitting actor gets a receipt; an unknown or foreign request is refused by SEA-Forge and relayed as a refusal.
    */
   async recoverReceipt(requestId: string, worldRef: string): Promise<ReceiptResult> {
-    const match = typeof requestId === "string" ? /^settle:(.+):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.exec(requestId) : null;
-    if (!match) return { ok: false, errorClass: "invalid_input", error: "requestId is not a settlement receipt request id" };
-    const operationId = match[1]!;
+    const operationId = parseSettleReceiptRequestId(requestId);
+    if (operationId === undefined) return { ok: false, errorClass: "invalid_input", error: "requestId is not a settlement receipt request id" };
     if (!str(operationId) || !isActor(this.actor)) return { ok: false, errorClass: "invalid_input", error: "operation id or actor is invalid" };
     // A status read for the admitting actor: the relay emits the same receipt envelope and never settles.
     const request = { verb: "request_get_status", request_id: requestId, actor: { actor_id: this.actor.actor_id, role: this.actor.role } };
