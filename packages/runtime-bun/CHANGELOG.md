@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.26.0...cognate-runtime-bun-v0.27.0) (2026-12-14)
+
+
+### Features
+
+* **runtime-bun:** let settleReceipt take a caller-chosen request id ([#146](https://github.com/GodSpeedAI/Cognate/issues/146)) ([f902978](https://github.com/GodSpeedAI/Cognate/commit/f90297833207dfee2e427d24a19f6f2511d2af74))
+
 ## [0.26.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.25.0...cognate-runtime-bun-v0.26.0) (2026-12-14)
 
 
