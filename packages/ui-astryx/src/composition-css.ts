@@ -3,6 +3,7 @@ export const compositionCss = `
 .cw-library {flex-direction:column;container-type:inline-size}
 .cw-library>.cw-switch {padding:2px 10px}
 .cw-library>.cw-switch select {margin:0;max-width:50%;font-weight:600;background:var(--cg-surface)}
+.cw-library>.cw-switch label select {max-width:160px}
 .cw-library>.cw-switch button:last-child {margin-left:auto}
 .cw-panes>.cw+.cw {border-left:1px solid var(--cg-border-strong)}
 .cw-review {overflow:auto;max-height:45%;padding:10px}

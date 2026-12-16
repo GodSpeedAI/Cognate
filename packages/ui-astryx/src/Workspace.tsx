@@ -125,7 +125,9 @@ function Library(props: Props) {
     } catch {}
     return found;
   });
-  const key = name === "Notebook" ? root : root + ":book/" + encodeURIComponent(name);
+  const bookKey = (title: string) => title === "Notebook" ? root : root + ":book/" + encodeURIComponent(title);
+  const key = bookKey(name);
+  const [rightName, setRightName] = useState("");
   const restore = useRef<HTMLInputElement>(null);
   async function restoreCopy(file: File) {
     report("");
@@ -195,11 +197,25 @@ function Library(props: Props) {
           Restore copy
         </button>
         {error && <span role="alert">{error}</span>}
+        {split && (
+          <label>
+            Right{" "}
+            <select aria-label="Right composition" value={rightName} onChange={(e) => setRightName(e.target.value)}>
+              <option value="">Same composition</option>
+              {names.map((n) => <option key={n}>{n}</option>)}
+            </select>
+          </label>
+        )}
         <button aria-pressed={split} onClick={() => setSplit(!split)}>
           {split ? "Close split" : "Split"}
         </button>
       </div>
-      <Pages key={key} {...props} storageKey={key} split={split} />
+      <div className="cw-panes">
+        <Pages key={key} {...props} storageKey={key} split={split && (!rightName || rightName === name)} />
+        {split && rightName && rightName !== name && (
+          <Pages key={bookKey(rightName)} {...props} storageKey={bookKey(rightName)} secondary />
+        )}
+      </div>
     </div>
   );
 }
@@ -224,13 +240,13 @@ function useBook(key: string) {
   const editing = useRef("");
   return { start, book, setBook, current, message, status, unsaved, setUnsaved, previous, undo, redo, editing, key };
 }
-function Pages(props: Props & { storageKey: string; split: boolean }) {
+function Pages(props: Props & { storageKey: string; split?: boolean; secondary?: boolean }) {
   const shared = useBook(props.storageKey);
   return (
-    <div className="cw-panes">
-      <Workspace {...props} shared={shared} side="main" />
-      {props.split && <Workspace {...props} shared={shared} side="right" />}
-    </div>
+    <>
+      <Workspace key={props.secondary ? "right" : "main"} {...props} shared={shared} side={props.secondary ? "right" : "main"} />
+      {props.split && <Workspace key="right" {...props} shared={shared} side="right" />}
+    </>
   );
 }
 function Workspace({
