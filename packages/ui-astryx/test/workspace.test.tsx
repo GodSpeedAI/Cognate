@@ -26,3 +26,22 @@ test("an agent draft is inert until accepted, attributed, undoable and scoped", 
   v.rerender(<CompositionWorkspace scope="team-A" />);
   expect(v.getByText("Adapted from event-17")).toBeTruthy();
 });
+
+test("a concurrent deletion pauses autosave and preserves the local draft across navigation", () => {
+  const v = render(<CompositionWorkspace scope="conflict" />);
+  const key = "astryx:composition:1:conflict";
+  const add = () => fireEvent.click(v.getByRole("button", { name: "Note" }));
+  add();
+  expect(localStorage.getItem(key)).toBeTruthy();
+  localStorage.removeItem(key);
+  add();
+  expect(localStorage.getItem(key)).toBeNull();
+  expect(v.getByText(/Saving paused/)).toBeTruthy();
+  v.rerender(<CompositionWorkspace scope="elsewhere" />);
+  expect(v.container.querySelectorAll("article")).toHaveLength(0);
+  v.rerender(<CompositionWorkspace scope="conflict" />);
+  expect(v.container.querySelectorAll("article")).toHaveLength(2);
+  expect(v.getByText("Download local copy")).toBeTruthy();
+  add();
+  expect(localStorage.getItem(key)).toBeNull();
+});

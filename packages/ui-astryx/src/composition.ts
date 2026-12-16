@@ -102,3 +102,15 @@ export function decode(raw: string): Book {
     );
   return b;
 }
+
+// A portable snapshot cannot grant source access or attest to an actor.
+export function snapshot(raw: string): Book {
+  if (raw.length > 4_000_000) throw Error("Snapshot too large");
+  const data = JSON.parse(raw);
+  if (!Array.isArray(data?.items) || data.items.length > 500 || !Array.isArray(data.links) || data.links.length > 2000)
+    throw Error("Invalid snapshot size");
+  const book = decode(raw);
+  if (book.items.some((item) => item.kind === "File" || item.origin !== undefined))
+    throw Error("Source and agent references require the original workspace");
+  return book;
+}

@@ -9,7 +9,7 @@ import {
   type PointerEvent,
   type KeyboardEvent,
 } from "react";
-import { emptyBook, connect, remove, decode, kinds, type Item, type Book, type Kind } from "./composition.ts";
+import { emptyBook, connect, remove, decode, snapshot, kinds, type Item, type Book, type Kind } from "./composition.ts";
 import type { AttentionState } from "./semantic-surface.ts";
 
 type Source = { id: string; label: string; view: ReactNode };
@@ -27,11 +27,17 @@ const clamp = (z: number) => Math.min(4, Math.max(0.08, z));
 const label = (i: Item) => i.text.slice(0, 48) || i.kind;
 const byId = (b: Book, id: string) => b.items.find((i) => i.id === id)!;
 const initial = { x: 0, y: 0, z: 1 };
-function read(key: string) {
+// Recovery lasts for this page only. Never overwrite a newer revision on remount.
+type Pending = { book: Book; baseline: string | null; error: string; message: string };
+const pending = new Map<string, Pending>();
+function read(key: string): Pending {
+  const draft = pending.get(key);
+  if (draft) return draft;
   try {
-    return { book: decode(localStorage.getItem(key) ?? JSON.stringify(emptyBook())), error: "" };
+    const baseline = localStorage.getItem(key);
+    return { book: baseline === null ? emptyBook() : decode(baseline), baseline, error: "", message: "" };
   } catch {
-    return { book: emptyBook(), error: "Cannot read local work. Saving disabled." };
+    return { book: emptyBook(), baseline: null, message: "", error: "Cannot read local work. Saving disabled." };
   }
 }
 function Text({
@@ -120,6 +126,22 @@ function Library(props: Props) {
     return found;
   });
   const key = name === "Notebook" ? root : root + ":book/" + encodeURIComponent(name);
+  const restore = useRef<HTMLInputElement>(null);
+  async function restoreCopy(file: File) {
+    report("");
+    try {
+      if (file.size > 4_000_000) throw Error();
+      const book = snapshot(await file.text());
+      const title = file.name.slice(0, 48) + " · " + uid().slice(0, 8);
+      const k = root + ":book/" + encodeURIComponent(title);
+      if (localStorage.getItem(k) !== null) throw Error();
+      localStorage.setItem(k, JSON.stringify(book));
+      setNames((list) => [...list, title]);
+      open(title);
+    } catch {
+      report("Cannot restore. Choose a self-contained snapshot under 4 MB without file or agent references and check storage space.");
+    }
+  }
   const [split, setSplit] = useState(false);
   return (
     <div className="cw-library">
@@ -164,6 +186,14 @@ function Library(props: Props) {
         ) : (
           <button onClick={() => rename(true)}>New</button>
         )}
+        <input hidden type="file" ref={restore} accept=".json" onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (file) void restoreCopy(file);
+        }} />
+        <button title="Open a self-contained JSON snapshot as a new composition" onClick={() => restore.current?.click()}>
+          Restore copy
+        </button>
         {error && <span role="alert">{error}</span>}
         <button aria-pressed={split} onClick={() => setSplit(!split)}>
           {split ? "Close split" : "Split"}
@@ -177,9 +207,9 @@ function useBook(key: string) {
   const [start] = useState(() => read(key));
   const [book, setBook] = useState(start.book),
     current = useRef(book);
-  const [message, status] = useState(start.error);
-  const previous = useRef(JSON.stringify(start.book));
-  const [unsaved, setUnsaved] = useState(false);
+  const [message, status] = useState(start.message || start.error);
+  const previous = useRef(start.baseline);
+  const [unsaved, setUnsaved] = useState(() => pending.has(key));
   useEffect(() => {
     if (!unsaved) return;
     function warn(event: BeforeUnloadEvent) {
@@ -272,21 +302,23 @@ function Workspace({
   const board = book.items.filter((i) => !i.flowOnly);
   const source = (i: Item) => sources.find((s) => s.id === i.text);
   function save(b: Book) {
-    shared.setUnsaved(true);
-    if (start.error) return;
+    function pause(message: string) {
+      pending.set(key, { book: b, baseline: previous.current, error: start.error, message });
+      shared.setUnsaved(true);
+      status(message);
+    }
+    if (start.error) return pause(start.error);
     try {
       const stored = localStorage.getItem(key);
-      if (stored !== null && stored !== previous.current) {
-        status("Changed in another tab. Saving paused.");
-        return;
-      }
+      if (stored !== previous.current) return pause("Changed in another tab. Saving paused.");
       const serialized = JSON.stringify(b);
       localStorage.setItem(key, serialized);
       previous.current = serialized;
+      pending.delete(key);
       shared.setUnsaved(false);
       status("Saved locally");
     } catch {
-      status("Not saved • storage full. Undo or remove an image.");
+      pause("Not saved • storage full. Undo or remove an image.");
     }
   }
   function display(b: Book) {
