@@ -98,3 +98,11 @@ Without those stylesheets the components render and function, but not with Astry
 ## License
 
 Apache-2.0
+
+## Exploratory composition
+
+`CompositionWorkspace` is exported from the package and the `/composition` subpath. Serve `cobaltCss` and `compositionCss` from `/styles` in the application's stylesheet. Pass a stable local scope and only sources the current observer is entitled to see. Trusted host React views are resolved by ID. Source views are never serialized. Local edits are presentation state and do not dispatch runtime operations. Agent text requires explicit review and retains its source identifier.
+
+The current implementation targets a single operator per local browser profile. Keep it out of shared profiles. A named notebook contains a material list, Freeform placements and exploratory links, a route and ordered Flow references. Split panes share one book and undo history. Navigation is independent. Uploaded images are snapshots and count toward browser storage limits. Ordinary file references keep the workspace path. This feature is not a synchronization or settlement service.
+
+Before publication use `bash packages/ui-astryx/stage-composition.sh ../Horizon ../cognate-workbench` from Cognate with disposable consumer installs only. See Workbench's `scripts/composition.md` for a full integration run.

@@ -4,3 +4,5 @@ import { fileURLToPath } from "node:url";
 export function stylesheetPaths(): readonly string[] {
   return [fileURLToPath(import.meta.resolve("@astryxdesign/core/astryx.css")), fileURLToPath(import.meta.resolve("@astryxdesign/theme-neutral/theme.css"))];
 }
+export { cobaltCss } from "./cobalt.ts";
+export { compositionCss } from "./composition-css.ts";

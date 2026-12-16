@@ -179,3 +179,4 @@ export function StateInspector({ runId }: { readonly runId: string | undefined }
 // public surface so Workbench and Horizon read one contract.
 export * from "./semantic-surface.ts";
 export { SurfaceView } from "./surface-renderers.tsx";
+export { CompositionWorkspace } from "./Workspace.tsx";

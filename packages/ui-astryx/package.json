@@ -20,6 +20,7 @@
   ],
   "exports": {
     ".": "./src/index.tsx",
+    "./composition": "./src/Workspace.tsx",
     "./styles": "./src/styles.ts"
   },
   "dependencies": {
