@@ -64,4 +64,22 @@ export const compositionCss = `
 .cw-chart {display:flex;align-items:end;height:60px;gap:4px}
 .cw-chart span {flex:1;background:var(--cg-accent-soft);border-bottom:3px solid var(--cg-accent)}
 .cw td {padding:3px 8px;border:1px solid var(--cg-border)}
+
+.cw [data-kind=Highlight]>.cw-content {display:flex;min-width:0;overflow:hidden;padding:4px 10px 8px}
+.cw-world>article[data-kind=Highlight] {min-height:140px;min-width:185px}
+.cw-excerpt {display:flex;flex-direction:column;min-height:0;min-width:0;flex:1;gap:5px;cursor:auto}
+.cw-excerpt strong {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;color:var(--cg-text-muted)}
+.cw-excerpt>div {white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;scrollbar-gutter:stable;flex:1;min-height:0;cursor:text;user-select:text;overscroll-behavior:contain;line-height:1.55;padding:4px 10px;background:var(--cg-accent-soft);border-inline-start:3px solid var(--cg-accent)}
+.cw-excerpt>button {align-self:start;color:var(--cg-accent);font-weight:600}
+.cw-page .cw-excerpt {max-height:70vh;min-height:105px;resize:vertical;overflow:hidden}
+.cw-page .cw-excerpt>div {flex:1 1 auto;max-height:var(--excerpt-max, 190px)}
+.cw-page .cw-excerpt[style*="height"]>div {max-height:none}
+.cw-reader {color:var(--cg-text);background:var(--cg-surface);border:1px solid var(--cg-border-strong);border-radius:12px;width:min(820px,92vw);max-height:88vh;padding:18px}
+.cw-reader[open] {display:flex;flex-direction:column;gap:12px}
+.cw-reader::backdrop {background:rgb(0 0 0 / .42)}
+.cw-reader header,.cw-reader footer {display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.cw-reader header strong {overflow-wrap:anywhere}
+.cw-reader footer span {font-size:13px;color:var(--cg-text-muted);flex:1;min-width:180px}
+.cw .cw-reader input[type=file] {max-width:100%}
+.cw-reader textarea {padding:16px;min-height:100px;height:58vh;width:100%;font:15px/1.6 var(--cg-font);background:var(--cg-bg);color:var(--cg-text);border:1px solid var(--cg-border);resize:none;white-space:pre-wrap;overflow-wrap:anywhere}
 `;

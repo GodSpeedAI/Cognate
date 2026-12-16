@@ -6,9 +6,9 @@ for app in "$@"; do
   dest="$app/node_modules/@godspeedai/cognate-ui-astryx/src"
   test -f "$dest/index.tsx"
   manifest="$dest/../package.json"
-  jq '.exports["./composition"]="./src/Workspace.tsx"' "$manifest" > "$manifest.new"
+  jq '.exports["./notebooks"]="./src/notebooks.ts" | .exports["./composition"]="./src/Workspace.tsx"' "$manifest" > "$manifest.new"
   mv "$manifest.new" "$manifest"
-  for f in composition.ts Workspace.tsx cobalt.ts composition-css.ts; do
+  for f in Highlight.tsx notebooks.ts notebook-client.ts composition.ts Workspace.tsx cobalt.ts composition-css.ts; do
     cp "$src/$f" "$dest/$f.new" && mv "$dest/$f.new" "$dest/$f"
   done
   for f in index.tsx styles.ts; do

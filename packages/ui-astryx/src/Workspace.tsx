@@ -1,5 +1,6 @@
 /** @jsxImportSource react */
 import {
+  useSyncExternalStore,
   useLayoutEffect,
   useState,
   useRef,
@@ -9,16 +10,21 @@ import {
   type PointerEvent,
   type KeyboardEvent,
 } from "react";
-import { emptyBook, connect, remove, decode, snapshot, kinds, type Item, type Book, type Kind } from "./composition.ts";
+import { HighlightViewer } from "./Highlight.tsx";
+import { type Highlight, emptyBook, connect, remove, decode, snapshot, kinds, type Item, type Book, type Kind } from "./composition.ts";
+import { NotebookShelf, localRoot, type NotebookEndpoint } from "./notebook-client.ts";
 import type { AttentionState } from "./semantic-surface.ts";
 
 type Source = { id: string; label: string; view: ReactNode };
 type Proposal = { source: string; text: string };
 type Props = {
   scope: string;
+  endpoint?: NotebookEndpoint;
+  shelf?: NotebookShelf;
   proposals?: Proposal[];
   sources?: Source[];
   onDiscuss?: (question: string, focus: Pick<AttentionState, "surfaceId" | "refId">[]) => void;
+  fileSelection?: {path:string; text:string; start:number; end:number; consume:()=>void} | undefined;
   openFile?: (path: string) => void;
 };
 type Mode = "Freeform" | "Flow";
@@ -30,11 +36,11 @@ const initial = { x: 0, y: 0, z: 1 };
 // Recovery lasts for this page only. Never overwrite a newer revision on remount.
 type Pending = { book: Book; baseline: string | null; error: string; message: string };
 const pending = new Map<string, Pending>();
-function read(key: string): Pending {
+function read(key: string, shelf?:NotebookShelf): Pending {
   const draft = pending.get(key);
   if (draft) return draft;
   try {
-    const baseline = localStorage.getItem(key);
+    const baseline = (shelf ?? localStorage).getItem(key);
     return { book: baseline === null ? emptyBook() : decode(baseline), baseline, error: "", message: "" };
   } catch {
     return { book: emptyBook(), baseline: null, message: "", error: "Cannot read local work. Saving disabled." };
@@ -108,18 +114,41 @@ function FrameMap({ frame, book }: { frame: Item; book: Book }) {
   );
 }
 export function CompositionWorkspace(props: Props) {
-  return <Library key={props.scope} {...props} />;
+  return props.endpoint
+    ? <Connected key={props.scope} {...props} endpoint={props.endpoint} />
+    : <Library key={props.scope} {...props} />;
+}
+
+function Connected(props:Props & {endpoint:NotebookEndpoint}) {
+  const [shelf,ready] = useState<NotebookShelf>();
+  const [error,fail] = useState(false);
+  const [attempt,retry] = useState(0);
+  useEffect(() => {
+    let active = true;
+    const db = new NotebookShelf(props.endpoint,localRoot(props.scope));
+    db.load().then(s => { if(active) ready(s); }).catch(() => { if(active) fail(true); });
+    return () => { active=false; };
+  },[attempt,props.scope,props.endpoint.url,props.endpoint.token]);
+  if (error) return <div role="alert">Could not open notebooks. Browser drafts are intact. <button onClick={() => {fail(false);retry(attempt+1)}}>Retry</button></div>;
+  if (!shelf) return <p role="status">Opening notebooks…</p>;
+  return <Library {...props} shelf={shelf}/>;
+}
+
+function SaveState({shelf}:{shelf:NotebookShelf}) {
+  const message = useSyncExternalStore(shelf.subscribe,shelf.state);
+  return <small role="status">{message}{shelf.failed() && <button onClick={() => shelf.retry()}>Retry save</button>}</small>;
 }
 
 function Library(props: Props) {
-  const root = "astryx:composition:1:" + encodeURIComponent(props.scope);
+  const root = localRoot(props.scope);
+  const storage = props.shelf ?? localStorage;
   const [name, open] = useState("Notebook");
   const [naming, rename] = useState(false);
   const [error, report] = useState("");
   const [names, setNames] = useState(() => {
     const found = ["Notebook"];
     try {
-      for (const k of Object.keys(localStorage))
+      for (const k of props.shelf?.keys() ?? Object.keys(localStorage))
         if (k.startsWith(root + ":book/") && !k.endsWith(":view"))
           found.push(decodeURIComponent(k.slice((root + ":book/").length)));
     } catch {}
@@ -136,8 +165,8 @@ function Library(props: Props) {
       const book = snapshot(await file.text());
       const title = file.name.slice(0, 48) + " · " + uid().slice(0, 8);
       const k = root + ":book/" + encodeURIComponent(title);
-      if (localStorage.getItem(k) !== null) throw Error();
-      localStorage.setItem(k, JSON.stringify(book));
+      if (storage.getItem(k) !== null) throw Error();
+      storage.setItem(k, JSON.stringify(book));
       setNames((list) => [...list, title]);
       open(title);
     } catch {
@@ -162,7 +191,7 @@ function Library(props: Props) {
               report("");
               try {
                 const k = root + ":book/" + encodeURIComponent(title);
-                if (!names.includes(title) && !localStorage.getItem(k)) localStorage.setItem(k, JSON.stringify(emptyBook()));
+                if (!names.includes(title) && !storage.getItem(k)) storage.setItem(k, JSON.stringify(emptyBook()));
               } catch {
                 report("Cannot create a composition. Check local storage.");
                 return;
@@ -196,6 +225,7 @@ function Library(props: Props) {
         <button title="Open a self-contained JSON snapshot as a new composition" onClick={() => restore.current?.click()}>
           Restore copy
         </button>
+        {props.shelf && <SaveState shelf={props.shelf}/>}
         {error && <span role="alert">{error}</span>}
         {split && (
           <label>
@@ -219,8 +249,8 @@ function Library(props: Props) {
     </div>
   );
 }
-function useBook(key: string) {
-  const [start] = useState(() => read(key));
+function useBook(key: string, shelf?: NotebookShelf) {
+  const [start] = useState(() => read(key,shelf));
   const [book, setBook] = useState(start.book),
     current = useRef(book);
   const [message, status] = useState(start.message || start.error);
@@ -241,7 +271,7 @@ function useBook(key: string) {
   return { start, book, setBook, current, message, status, unsaved, setUnsaved, previous, undo, redo, editing, key };
 }
 function Pages(props: Props & { storageKey: string; split?: boolean; secondary?: boolean }) {
-  const shared = useBook(props.storageKey);
+  const shared = useBook(props.storageKey,props.shelf);
   return (
     <>
       <Workspace key={props.secondary ? "right" : "main"} {...props} shared={shared} side={props.secondary ? "right" : "main"} />
@@ -255,6 +285,8 @@ function Workspace({
   proposals = [],
   onDiscuss,
   openFile,
+  fileSelection,
+  shelf,
   shared,
   side,
 }: Props & { shared: ReturnType<typeof useBook>; side: string }) {
@@ -270,6 +302,7 @@ function Workspace({
         if (area.current) area.current.scrollTop = scroll.current;
       });
   }
+  const [viewer,viewSource] = useState<Highlight | null | "pick">(null);
   const [review, setReview] = useState<Proposal | null>(null);
   useEffect(() => {
     if (review && !proposals.some((p) => p.source === review.source)) setReview(null);
@@ -325,14 +358,14 @@ function Workspace({
     }
     if (start.error) return pause(start.error);
     try {
-      const stored = localStorage.getItem(key);
+      const stored = (shelf ?? localStorage).getItem(key);
       if (stored !== previous.current) return pause("Changed in another tab. Saving paused.");
       const serialized = JSON.stringify(b);
-      localStorage.setItem(key, serialized);
+      (shelf ?? localStorage).setItem(key, serialized);
       previous.current = serialized;
       pending.delete(key);
       shared.setUnsaved(false);
-      status("Saved locally");
+      status(shelf ? "" : "Saved locally");
     } catch {
       pause("Not saved • storage full. Undo or remove an image.");
     }
@@ -382,7 +415,7 @@ function Workspace({
     editing.current = "";
   }
 
-  function add(kind: Kind, text = "", image?: string, at?: { x: number; y: number }, from?: Item, origin?: string) {
+  function add(kind: Kind, text = "", image?: string, at?: { x: number; y: number }, from?: Item, origin?: string, highlight?:Highlight) {
     const id = uid();
     const n = current.current.items.filter((i) => !i.flowOnly).length % 8;
     const i: Item = {
@@ -392,11 +425,28 @@ function Workspace({
       origin,
       x: at?.x ?? (44 - view.x) / view.z + (n % 2) * 254,
       y: at?.y ?? (44 - view.y) / view.z + Math.floor(n / 2) * 168,
-      w: 224,
-      h: kind === "File" && sources.some((s) => s.id === text) ? 240 : 144,
+      ...(highlight ? {highlight} : {}),
+      w: highlight ? 340 : 224,
+      h: highlight ? 208 : kind === "File" && sources.some((s) => s.id === text) ? 240 : 144,
       flowOnly: flow,
       ...(image ? { image } : {}),
     };
+    if (highlight && !flow && !at && area.current) {
+      // Prefer free space within the visible board. Pan only when it has no room.
+      const left=(20-view.x)/view.z, top=(20-view.y)/view.z;
+      const right=(area.current.clientWidth-20-view.x)/view.z;
+      const bottom=(area.current.clientHeight-20-view.y)/view.z;
+      const xs=[left,...board.map(o=>o.x+o.w+24).filter(x=>x>=left && x+i.w<=right)];
+      const ys=[top,...board.map(o=>o.y+o.h+24).filter(y=>y>=top && y+i.h<=bottom)];
+      i.x=Math.max(left,...board.map(o=>o.x+o.w+24));
+      i.y=top;
+      outer: for (const y of ys.slice(0,32)) for(const x of xs.slice(0,32)) {
+        if(board.every(o=>o.x+o.w+12<=x || o.y+o.h+12<=y || y+i.h+12<=o.y || x+i.w+12<=o.x)) {
+          i.x=x; i.y=y; break outer;
+        }
+      }
+      if(i.x+i.w>right || i.y+i.h>bottom) fit([i]);
+    }
     edit((b) => {
       b.items.push(i);
       if (flow) b.order.splice(first ? b.order.indexOf(first.id) + 1 : b.order.length, 0, id);
@@ -405,13 +455,31 @@ function Workspace({
     choose([id]);
     focus(id);
   }
+  function addHighlight(h:Highlight, body = h.body ?? "") {
+    const excerpt = body.slice(h.start,h.end);
+    if (!excerpt.trim()) return;
+    if (flow && first?.kind==="Paragraph" && first.text==="/") {
+      edit(b=>Object.assign(byId(b,first.id),{kind:"Highlight",text:excerpt,highlight:h,w:340,h:208}));
+      setMenu(false);
+    } else add("Highlight",excerpt,undefined,undefined,undefined,undefined,h);
+    viewSource(null);
+  }
+  const handled=useRef<Props["fileSelection"]>(undefined);
+  useEffect(()=>{
+    if(side!=="main" || !fileSelection || fileSelection===handled.current) return;
+    handled.current=fileSelection;
+    const {path,start,end,text}=fileSelection;
+    addHighlight({name:path,path,start,end},text);
+    fileSelection.consume();
+  },[fileSelection,side]);
   function insert(kind: Kind) {
+    if(kind==="Highlight"){ setMenu(false); viewSource("pick"); return; }
     if (kind === "Image") {
       picker.current?.click();
       return;
     }
     const value = kind === "Table" ? "Name,Value\nA,1\nB,2" : kind === "Chart" ? "4,7,3,9" : "";
-    if (flow && first?.text === "/" && first.kind !== "File") {
+    if (flow && first?.text === "/" && first.kind !== "File" && first.kind !== "Highlight") {
       edit((b) => Object.assign(byId(b, first.id), { kind, text: value }));
       setMenu(false);
       focus(first.id);
@@ -656,6 +724,14 @@ function Workspace({
           <FrameMap frame={i} book={book} />
         </button>
       );
+    if (i.kind === "Highlight" && i.highlight) {
+      const h=i.highlight;
+      return <div className="cw-excerpt" onPointerDown={e=>e.stopPropagation()} onFocus={e=>e.stopPropagation()}>
+        <strong title={h.name}>{h.name}</strong>
+        <div data-edit={flow ? i.id : undefined} tabIndex={0} role="region" aria-label={"Highlighted text from "+h.name} onKeyDown={e=>e.stopPropagation()}>{i.text}</div>
+        <button disabled={!!h.path && !openFile} onClick={()=>h.path ? openFile?.(h.path) : viewSource(h)}>Open in Viewer</button>
+      </div>;
+    }
     if (i.kind === "File")
       return (
         <>
@@ -812,6 +888,7 @@ function Workspace({
         }
       }}
     >
+      {viewer && <HighlightViewer source={viewer==="pick"?undefined:viewer} close={()=>viewSource(null)} insert={addHighlight}/>}
       <div className="cw-tools">
         {(["Freeform", "Flow"] as const).map((m) => (
           <button
@@ -839,7 +916,7 @@ function Workspace({
           Keys
         </button>
         {proposals.length > 0 && <button onClick={() => setReview(proposals[0]!)}>Review agent text</button>}
-        <small role="status">{message || "Local draft"}</small>
+        {(message || !shelf) && <small role="status">{message || "Local draft"}</small>}
         {(shared.unsaved || help) && (
           <a
             download="composition.json"
@@ -885,7 +962,7 @@ function Workspace({
           >
             Add as draft
           </button>
-          {active.length === 1 && first && !["Image", "File"].includes(first.kind) && (
+          {active.length === 1 && first && !["Image", "File", "Highlight"].includes(first.kind) && (
             <button
               onClick={() => {
                 edit((b) => Object.assign(byId(b, first.id), { text: review.text, origin: review.source }));
@@ -1116,7 +1193,8 @@ function Workspace({
                   data-kind={i.kind}
                   data-selected={selected.includes(id)}
                   style={{ marginLeft: (i.depth ?? 0) * 24 }}
-                  onFocus={() => {
+                  onFocus={(e) => {
+                    if ((e.target as Element).closest(".cw-content button")) return;
                     if (!selected.includes(id)) choose([id]);
                   }}
                   onDrop={(e) => {
@@ -1205,9 +1283,11 @@ function Workspace({
                   style={{ left: i.x, top: i.y, width: i.w, height: i.h }}
                   onPointerDown={(e) => {
                     e.stopPropagation();
+                    if ((e.target as Element).closest(".cw-content button")) return;
                     if (!selected.includes(i.id)) choose([i.id]);
                   }}
-                  onFocus={() => {
+                  onFocus={(e) => {
+                    if ((e.target as Element).closest(".cw-content button")) return;
                     if (!selected.includes(i.id)) choose([i.id]);
                   }}
                 >

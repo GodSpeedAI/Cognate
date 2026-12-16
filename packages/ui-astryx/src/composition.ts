@@ -11,11 +11,14 @@ export const kinds = [
   "Chart",
   "Link",
   "Image",
+  "Highlight",
   "Frame",
   "File",
 ] as const;
 export type Kind = (typeof kinds)[number];
+export type Highlight = {name:string; start:number; end:number; modified?:number; body?:string; path?:string};
 export type Item = {
+  highlight?: Highlight;
   id: string;
   origin?: string;
   kind: Kind;
@@ -52,6 +55,7 @@ export function decode(raw: string): Book {
     if (!v) throw Error("Invalid composition");
   }
   check(b.version === 1 && [b.items, b.links, b.route, b.order].every(Array.isArray));
+  check(b.items.length <= 2000 && b.links.length <= 10000);
   const ids = new Set<string>(),
     board = new Set<string>();
   for (const i of b.items) {
@@ -71,6 +75,15 @@ export function decode(raw: string): Book {
     );
     check([i.flowOnly, i.collapsed, i.checked].every((x) => x === undefined || typeof x === "boolean"));
     check(i.parent === undefined || typeof i.parent === "string");
+    if(i.kind === "Highlight") {
+      const h=i.highlight;
+      if(!h) throw Error("Missing highlight");
+      check(typeof h.name==="string" && h.name.length>0 && Number.isSafeInteger(h.start) &&
+        Number.isSafeInteger(h.end) && h.start>=0 && h.end>h.start && h.end-h.start===i.text.length);
+      check(h.modified===undefined || Number.isSafeInteger(h.modified));
+      if(h.path!==undefined) check(typeof h.path==="string" && !!h.path && h.body===undefined);
+      else check(typeof h.body==="string" && h.end<=h.body.length && h.body.slice(h.start,h.end)===i.text);
+    } else check(i.highlight===undefined);
     check(i.kind !== "Image" || typeof i.image === "string");
     check(i.origin === undefined || typeof i.origin === "string");
     check(i.depth === undefined || (Number.isInteger(i.depth) && i.depth >= 0 && i.depth <= 6));
@@ -110,7 +123,7 @@ export function snapshot(raw: string): Book {
   if (!Array.isArray(data?.items) || data.items.length > 500 || !Array.isArray(data.links) || data.links.length > 2000)
     throw Error("Invalid snapshot size");
   const book = decode(raw);
-  if (book.items.some((item) => item.kind === "File" || item.origin !== undefined))
+  if (book.items.some((item) => item.kind === "File" || item.highlight?.path !== undefined || item.origin !== undefined))
     throw Error("Source and agent references require the original workspace");
   return book;
 }
