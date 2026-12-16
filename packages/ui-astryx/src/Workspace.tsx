@@ -10,7 +10,11 @@ import {
   type PointerEvent,
   type KeyboardEvent,
 } from "react";
-import { HighlightViewer } from "./Highlight.tsx";
+import {describe,type FileSelection,type Passage} from "./Sources.tsx";
+export * from "./Sources.tsx";
+export * from "./PaneHeader.tsx";
+export * from "./ResizeHandle.tsx";
+export * from "./CodeView.tsx";
 import { type Highlight, emptyBook, connect, remove, decode, snapshot, kinds, type Item, type Book, type Kind } from "./composition.ts";
 import { NotebookShelf, localRoot, type NotebookEndpoint } from "./notebook-client.ts";
 import type { AttentionState } from "./semantic-surface.ts";
@@ -24,7 +28,10 @@ type Props = {
   proposals?: Proposal[];
   sources?: Source[];
   onDiscuss?: (question: string, focus: Pick<AttentionState, "surfaceId" | "refId">[]) => void;
-  fileSelection?: {path:string; text:string; start:number; end:number; consume:()=>void} | undefined;
+  fileSelection?: (FileSelection & {consume:()=>void}) | undefined;
+  reveal?: (passage?:Passage)=>void;
+  destination?: "main"|"right";
+  setDestination?:(side:"main"|"right")=>void;
   openFile?: (path: string) => void;
 };
 type Mode = "Freeform" | "Flow";
@@ -173,6 +180,7 @@ function Library(props: Props) {
       report("Cannot restore. Choose a self-contained snapshot under 4 MB without file or agent references and check storage space.");
     }
   }
+  const [destination,setDestination]=useState<"main"|"right">("main");
   const [split, setSplit] = useState(false);
   return (
     <div className="cw-library">
@@ -229,6 +237,9 @@ function Library(props: Props) {
         {error && <span role="alert">{error}</span>}
         {split && (
           <label>
+            <select aria-label="Insert excerpts into" value={destination} onChange={e=>setDestination(e.target.value==="right"?"right":"main")}>
+              <option value="main">Insert left</option><option value="right">Insert right</option>
+            </select>
             Right{" "}
             <select aria-label="Right composition" value={rightName} onChange={(e) => setRightName(e.target.value)}>
               <option value="">Same composition</option>
@@ -236,14 +247,14 @@ function Library(props: Props) {
             </select>
           </label>
         )}
-        <button aria-pressed={split} onClick={() => setSplit(!split)}>
+        <button aria-pressed={split} onClick={() => {setDestination("main");setSplit(!split)}}>
           {split ? "Close split" : "Split"}
         </button>
       </div>
       <div className="cw-panes">
-        <Pages key={key} {...props} storageKey={key} split={split && (!rightName || rightName === name)} />
+        <Pages key={key} {...props} destination={split?destination:"main"} setDestination={setDestination} storageKey={key} split={split && (!rightName || rightName === name)} />
         {split && rightName && rightName !== name && (
-          <Pages key={bookKey(rightName)} {...props} storageKey={bookKey(rightName)} secondary />
+          <Pages key={bookKey(rightName)} {...props} destination={split?destination:"main"} setDestination={setDestination} storageKey={bookKey(rightName)} secondary />
         )}
       </div>
     </div>
@@ -285,11 +296,11 @@ function Workspace({
   proposals = [],
   onDiscuss,
   openFile,
-  fileSelection,
+  fileSelection,reveal,destination,setDestination,
   shelf,
   shared,
   side,
-}: Props & { shared: ReturnType<typeof useBook>; side: string }) {
+}: Props & { shared: ReturnType<typeof useBook>; side: "main"|"right" }) {
   const { start, book, setBook, current, message, status, previous, undo, redo, editing, key } = shared;
   const viewportKey = key + (side === "main" ? "" : ":right") + ":view";
   const [mode, setMode] = useState<Mode>(side === "main" ? "Freeform" : "Flow");
@@ -302,7 +313,7 @@ function Workspace({
         if (area.current) area.current.scrollTop = scroll.current;
       });
   }
-  const [viewer,viewSource] = useState<Highlight | null | "pick">(null);
+
   const [review, setReview] = useState<Proposal | null>(null);
   useEffect(() => {
     if (review && !proposals.some((p) => p.source === review.source)) setReview(null);
@@ -462,18 +473,17 @@ function Workspace({
       edit(b=>Object.assign(byId(b,first.id),{kind:"Highlight",text:excerpt,highlight:h,w:340,h:208}));
       setMenu(false);
     } else add("Highlight",excerpt,undefined,undefined,undefined,undefined,h);
-    viewSource(null);
+
   }
   const handled=useRef<Props["fileSelection"]>(undefined);
   useEffect(()=>{
-    if(side!=="main" || !fileSelection || fileSelection===handled.current) return;
+    if(side!==(destination??"main") || !fileSelection || fileSelection===handled.current) return;
     handled.current=fileSelection;
-    const {path,start,end,text}=fileSelection;
-    addHighlight({name:path,path,start,end},text);
+    addHighlight(fileSelection.source,fileSelection.text);
     fileSelection.consume();
   },[fileSelection,side]);
   function insert(kind: Kind) {
-    if(kind==="Highlight"){ setMenu(false); viewSource("pick"); return; }
+    if(kind==="Highlight"){ setMenu(false); reveal?.(); return; }
     if (kind === "Image") {
       picker.current?.click();
       return;
@@ -574,7 +584,7 @@ function Workspace({
     const el = area.current;
     if (!el || flow) return;
     function wheel(e: WheelEvent) {
-      if (!el || ((e.target as Element).closest(".cw-content") && !e.ctrlKey)) return;
+      if (!el || (e.target as Element).closest(".cw-excerpt") || ((e.target as Element).closest(".cw-content") && !e.ctrlKey)) return;
       e.preventDefault();
       const r = el.getBoundingClientRect();
       zoom(Math.exp(-e.deltaY * 0.002), e.clientX - r.left, e.clientY - r.top);
@@ -651,7 +661,7 @@ function Workspace({
         items: book.items.map((o) =>
           resize
             ? o.id === i.id
-              ? { ...o, w: Math.max(128, i.w + dx), h: Math.max(84, i.h + dy) }
+              ? { ...o, w: Math.max(i.highlight?180:128, i.w + dx), h: Math.max(i.highlight?144:84, i.h + dy) }
               : o
             : moving.has(o.id)
               ? { ...o, x: o.x + dx, y: o.y + dy }
@@ -726,10 +736,11 @@ function Workspace({
       );
     if (i.kind === "Highlight" && i.highlight) {
       const h=i.highlight;
-      return <div className="cw-excerpt" onPointerDown={e=>e.stopPropagation()} onFocus={e=>e.stopPropagation()}>
-        <strong title={h.name}>{h.name}</strong>
-        <div data-edit={flow ? i.id : undefined} tabIndex={0} role="region" aria-label={"Highlighted text from "+h.name} onKeyDown={e=>e.stopPropagation()}>{i.text}</div>
-        <button disabled={!!h.path && !openFile} onClick={()=>h.path ? openFile?.(h.path) : viewSource(h)}>Open in Viewer</button>
+      return <div className="cw-excerpt" data-folded={flow && !!i.collapsed} onPointerDown={e=>e.stopPropagation()} onFocus={e=>e.stopPropagation()}>
+        <strong title={h.path??h.name}>{h.name}{h.revision && <small title={h.revision}> · {h.revision.slice(7,14)}</small>}</strong>
+        <div hidden={flow && !!i.collapsed} data-edit={flow ? i.id : undefined} tabIndex={0} role="region" aria-label={"Highlighted text from "+h.name} onKeyDown={e=>e.stopPropagation()}>{i.text}</div>
+        {flow && <button className="excerpt-size" onClick={()=>edit(b=>{const item=byId(b,i.id);item.collapsed=!item.collapsed})}>{i.collapsed?"Expand excerpt":"Collapse excerpt"}</button>}
+        <button disabled={!reveal && !(h.path && openFile)} onClick={()=>reveal ? reveal({source:h,excerpt:i.text}):h.path && openFile?.(h.path)}>Open in Viewer</button>
       </div>;
     }
     if (i.kind === "File")
@@ -877,7 +888,7 @@ function Workspace({
   const image = byId(book, preview);
   return (
     <section
-      className="cw"
+      className="cw" onPointerDownCapture={()=>setDestination?.(side)} onFocusCapture={()=>setDestination?.(side)}
       aria-label="Composition"
       onKeyDown={keys}
       onPaste={(e) => {
@@ -888,7 +899,6 @@ function Workspace({
         }
       }}
     >
-      {viewer && <HighlightViewer source={viewer==="pick"?undefined:viewer} close={()=>viewSource(null)} insert={addHighlight}/>}
       <div className="cw-tools">
         {(["Freeform", "Flow"] as const).map((m) => (
           <button
@@ -1055,7 +1065,7 @@ function Workspace({
                     ? "Explain this exploratory item and suggest revised wording:"
                     : "Explain the relationships between these exploratory items:") +
                     "\n" +
-                    active.map((i) => i.id + " • " + i.text).join("\n"),
+                    active.map((i) => key+"#"+i.id + " • " + (i.highlight ? describe(i.highlight,i.text) : i.text)).join("\n"),
                   active.map((i) => ({ surfaceId: key, refId: i.id })),
                 )
               }
@@ -1311,8 +1321,8 @@ function Workspace({
                         e.preventDefault();
                         edit((b) => {
                           const o = byId(b, i.id);
-                          o.w = Math.max(128, o.w + (e.key === "ArrowRight" ? 10 : e.key === "ArrowLeft" ? -10 : 0));
-                          o.h = Math.max(84, o.h + (e.key === "ArrowDown" ? 10 : e.key === "ArrowUp" ? -10 : 0));
+                          o.w = Math.max(o.highlight?180:128, o.w + (e.key === "ArrowRight" ? 10 : e.key === "ArrowLeft" ? -10 : 0));
+                          o.h = Math.max(o.highlight?144:84, o.h + (e.key === "ArrowDown" ? 10 : e.key === "ArrowUp" ? -10 : 0));
                         });
                       }
                     }}

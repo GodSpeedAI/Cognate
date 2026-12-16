@@ -8,7 +8,7 @@ for app in "$@"; do
   manifest="$dest/../package.json"
   jq '.exports["./notebooks"]="./src/notebooks.ts" | .exports["./composition"]="./src/Workspace.tsx"' "$manifest" > "$manifest.new"
   mv "$manifest.new" "$manifest"
-  for f in Highlight.tsx notebooks.ts notebook-client.ts composition.ts Workspace.tsx cobalt.ts composition-css.ts; do
+  for f in CodeView.tsx ResizeHandle.tsx PaneHeader.tsx Sources.tsx notebooks.ts notebook-client.ts composition.ts Workspace.tsx cobalt.ts composition-css.ts; do
     cp "$src/$f" "$dest/$f.new" && mv "$dest/$f.new" "$dest/$f"
   done
   for f in index.tsx styles.ts; do

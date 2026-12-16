@@ -106,3 +106,11 @@ Apache-2.0
 The current implementation targets a single operator per local browser profile. Keep it out of shared profiles. A named notebook contains a material list, Freeform placements and exploratory links, a route and ordered Flow references. Split panes share one book and undo history. Navigation is independent. Uploaded images are snapshots and count toward browser storage limits. Ordinary file references keep the workspace path. This feature is not a synchronization or settlement service.
 
 Before publication use `bash packages/ui-astryx/stage-composition.sh ../Horizon ../cognate-workbench` from Cognate with disposable consumer installs only. See Workbench's `scripts/composition.md` for a full integration run.
+
+### Secondary panes and source excerpts
+
+The composition entry point exports Workbench’s `PaneHeader`, `ResizeHandle`, `CodeView`, the shared `SourceReader` and `useDeviceFiles`. Keep the device hook mounted above any conditional tab portal. Keep handles in memory. These objects convey a browser-mediated file choice and must never be serialized into notebook data, provided by a model or substituted for host access checks.
+
+Wire `reveal` to the host Files tab and pass a fresh `fileSelection` with a consume callback for each insert. The active split pane receives the excerpt. The existing Highlight stores the captured text, a half-open UTF-16 range and a SHA-256 digest over the text representation. Browser device text normalizes newlines to LF. Workbench tree references retain their workspace path. Device excerpts attach the full read-only text revision for offline examination, as indicated before insertion. A notebook can therefore contain sensitive source text beyond the selected passage. Discuss serializes only the selected passage and locator. A digest detects change, it does not attest source authenticity.
+
+Reader preserves the current edit draft and displays the saved revision. A save checks the original decoded bytes again after acquiring write permission, writes through the selected handle and reads back the result. This is optimistic conflict protection. The browser offers no atomic compare-and-swap against other programs. Revert discards the in-memory draft. Access to a workspace tree or a saved attachment never grants disk write permission.

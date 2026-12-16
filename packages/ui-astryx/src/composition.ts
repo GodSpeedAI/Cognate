@@ -16,7 +16,7 @@ export const kinds = [
   "File",
 ] as const;
 export type Kind = (typeof kinds)[number];
-export type Highlight = {name:string; start:number; end:number; modified?:number; body?:string; path?:string};
+export type Highlight = {name:string; start:number; end:number; modified?:number; revision?:string; sourceId?:string; body?:string; path?:string};
 export type Item = {
   highlight?: Highlight;
   id: string;
@@ -81,6 +81,8 @@ export function decode(raw: string): Book {
       check(typeof h.name==="string" && h.name.length>0 && Number.isSafeInteger(h.start) &&
         Number.isSafeInteger(h.end) && h.start>=0 && h.end>h.start && h.end-h.start===i.text.length);
       check(h.modified===undefined || Number.isSafeInteger(h.modified));
+      check(h.revision===undefined || (typeof h.revision==="string" && /^sha256:[a-f0-9]{64}$/.test(h.revision)));
+      check(h.sourceId===undefined || (typeof h.sourceId==="string" && /^[a-z0-9-]{36}$/.test(h.sourceId)));
       if(h.path!==undefined) check(typeof h.path==="string" && !!h.path && h.body===undefined);
       else check(typeof h.body==="string" && h.end<=h.body.length && h.body.slice(h.start,h.end)===i.text);
     } else check(i.highlight===undefined);
