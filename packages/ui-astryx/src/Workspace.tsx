@@ -17,7 +17,7 @@ export * from "./PaneHeader.tsx";
 export * from "./ResizeHandle.tsx";
 export * from "./CodeView.tsx";
 import {anchor, route, caption, type Point} from "./branch-route.ts";
-import { sides, type Side, type Highlight, emptyBook, connect, remove, decode, snapshot, kinds, type Item, type Book, type Kind } from "./composition.ts";
+import { sides, encode, type Side, type Highlight, emptyBook, connect, remove, decode, snapshot, kinds, type Item, type Book, type Kind } from "./composition.ts";
 import { NotebookShelf, localRoot, type NotebookEndpoint } from "./notebook-client.ts";
 import type { AttentionState } from "./semantic-surface.ts";
 
@@ -45,12 +45,16 @@ const initial = { x: 0, y: 0, z: 1 };
 // Recovery lasts for this page only. Never overwrite a newer revision on remount.
 type Pending = { book: Book; baseline: string | null; error: string; message: string };
 const pending = new Map<string, Pending>();
+// A book key means a different notebook on a different shelf, so recovery state is scoped to the shelf.
+const pendingKeyOf = (key: string, shelf?: NotebookShelf) => (shelf ? shelf.id : 0) + "\u0000" + key;
 function read(key: string, shelf?:NotebookShelf): Pending {
-  const draft = pending.get(key);
+  const draft = pending.get(pendingKeyOf(key, shelf));
   if (draft) return draft;
   try {
     const baseline = (shelf ?? localStorage).getItem(key);
-    return { book: baseline === null ? emptyBook() : decode(baseline), baseline, error: "", message: "" };
+    const book = baseline === null ? emptyBook() : decode(baseline);
+    for (const link of book.links) link.id ??= uid();
+    return { book, baseline, error: "", message: "" };
   } catch {
     return { book: emptyBook(), baseline: null, message: "", error: "Cannot read local work. Saving disabled." };
   }
@@ -134,18 +138,28 @@ function Connected(props:Props & {endpoint:NotebookEndpoint}) {
   const [attempt,retry] = useState(0);
   useEffect(() => {
     let active = true;
+    // A different shelf must never be edited through the previous one's notebooks, baselines or history.
+    // Drop the old library now, show the loading state, and mount a fresh one when this shelf arrives.
+    ready(undefined);
+    fail(false);
     const db = new NotebookShelf(props.endpoint,localRoot(props.scope));
     db.load().then(s => { if(active) ready(s); }).catch(() => { if(active) fail(true); });
     return () => { active=false; };
   },[attempt,props.scope,props.endpoint.url,props.endpoint.token]);
   if (error) return <div role="alert">Could not open notebooks. Browser drafts are intact. <button onClick={() => {fail(false);retry(attempt+1)}}>Retry</button></div>;
   if (!shelf) return <p role="status">Opening notebooks…</p>;
-  return <Library {...props} shelf={shelf}/>;
+  return <Library key={shelf.id} {...props} shelf={shelf}/>;
 }
 
 function SaveState({shelf}:{shelf:NotebookShelf}) {
   const message = useSyncExternalStore(shelf.subscribe,shelf.state);
-  return <small role="status">{message}{shelf.failed() && <button onClick={() => shelf.retry()}>Retry save</button>}</small>;
+  return (
+    <small role="status">
+      {message}
+      {shelf.failed() && <button onClick={() => shelf.retry()}>Retry save</button>}
+      {shelf.conflicted() && <button onClick={() => shelf.overwrite()}>Overwrite with my draft</button>}
+    </small>
+  );
 }
 
 function Library(props: Props) {
@@ -263,12 +277,13 @@ function Library(props: Props) {
   );
 }
 function useBook(key: string, shelf?: NotebookShelf) {
+  const pendingKey = pendingKeyOf(key, shelf);
   const [start] = useState(() => read(key,shelf));
   const [book, setBook] = useState(start.book),
     current = useRef(book);
   const [message, status] = useState(start.message || start.error);
   const previous = useRef(start.baseline);
-  const [unsaved, setUnsaved] = useState(() => pending.has(key));
+  const [unsaved, setUnsaved] = useState(() => pending.has(pendingKey));
   useEffect(() => {
     if (!unsaved) return;
     function warn(event: BeforeUnloadEvent) {
@@ -281,7 +296,10 @@ function useBook(key: string, shelf?: NotebookShelf) {
   const undo = useRef<Book[]>([]),
     redo = useRef<Book[]>([]);
   const editing = useRef("");
-  return { start, book, setBook, current, message, status, unsaved, setUnsaved, previous, undo, redo, editing, key };
+  // Counts committed book changes (edits, undo, redo) from any pane. A gesture holding a preview compares
+  // it with the value it started from to learn that the book it was based on has been superseded.
+  const revision = useRef(0);
+  return { start, book, setBook, current, message, status, unsaved, setUnsaved, previous, undo, redo, editing, key, revision, pendingKey };
 }
 function Pages(props: Props & { storageKey: string; split?: boolean; secondary?: boolean }) {
   const shared = useBook(props.storageKey,props.shelf);
@@ -303,7 +321,7 @@ function Workspace({
   shared,
   side,
 }: Props & { shared: ReturnType<typeof useBook>; side: "main"|"right" }) {
-  const { start, book, setBook, current, message, status, previous, undo, redo, editing, key } = shared;
+  const { start, book, setBook, current, message, status, previous, undo, redo, editing, key, revision, pendingKey } = shared;
   const viewportKey = key + (side === "main" ? "" : ":right") + ":view";
   const [mode, setMode] = useState<Mode>(side === "main" ? "Freeform" : "Flow");
   const scroll = useRef(0);
@@ -327,7 +345,14 @@ function Workspace({
   }, [book]);
 
   const [selected, select] = useState<string[]>([]);
-  const [edge, setEdge] = useState(-1);
+  // The inspected relationship is tracked by identity, not array position: deleting another link
+  // (here or in the other pane) must not move the inspector onto a different one.
+  const [linkId, setLinkId] = useState("");
+  const edge = linkId ? book.links.findIndex((l) => l.id === linkId) : -1;
+  const setEdge = (index: number) => setLinkId(book.links[index]?.id ?? "");
+  useEffect(() => {
+    if (linkId && edge < 0) setLinkId("");
+  }, [linkId, edge]);
   const [menu, setMenu] = useState(false);
   const [help, toggleHelp] = useState(false);
   const [option, setOption] = useState(0);
@@ -397,7 +422,6 @@ function Workspace({
     pointer.current=e.pointerId;
     el.setPointerCapture(e.pointerId);
     el.focus({preventScroll:true});
-    dragOrigin.current=book;
     const start=anchor(item,side), r=el.getBoundingClientRect();
     let moved=false;
     gesture.current=(x,y,end)=>{
@@ -431,7 +455,7 @@ function Workspace({
   const source = (i: Item) => sources.find((s) => s.id === i.text);
   function save(b: Book) {
     function pause(message: string) {
-      pending.set(key, { book: b, baseline: previous.current, error: start.error, message });
+      pending.set(pendingKey, { book: b, baseline: previous.current, error: start.error, message });
       shared.setUnsaved(true);
       status(message);
     }
@@ -439,10 +463,16 @@ function Workspace({
     try {
       const stored = (shelf ?? localStorage).getItem(key);
       if (stored !== previous.current) return pause("Changed in another tab. Saving paused.");
-      const serialized = JSON.stringify(b);
+      let serialized: string;
+      try {
+        serialized = encode(b);
+      } catch (e) {
+        // The reader would reject this book. Keep the last readable one and say why.
+        return pause("Not saved • " + (e as Error).message);
+      }
       (shelf ?? localStorage).setItem(key, serialized);
       previous.current = serialized;
-      pending.delete(key);
+      pending.delete(pendingKey);
       shared.setUnsaved(false);
       status(shelf ? "" : "Saved locally");
     } catch {
@@ -451,7 +481,15 @@ function Workspace({
   }
   function display(b: Book) {
     current.current = b;
+    revision.current++;
     setBook(b);
+  }
+  /** Show a gesture's uncommitted result without touching the committed book or its revision. */
+  function showPreview(b: Book) {
+    setBook(b);
+  }
+  function discardPreview() {
+    setBook(current.current);
   }
   function remember(b: Book) {
     undo.current = [...undo.current.slice(-59), b];
@@ -535,21 +573,27 @@ function Workspace({
     choose([id]);
     focus(id);
   }
-  function addHighlight(h:Highlight, body = h.body ?? "") {
+  /** Returns false, leaving the selection unconsumed, when the excerpt cannot be stored. */
+  function addHighlight(h:Highlight, body = h.body ?? ""): boolean {
     const excerpt = body.slice(h.start,h.end);
-    if (!excerpt.trim()) return;
+    if (!excerpt.trim()) return true;
+    // A stored highlight must name its source (a scoped path) or carry its own text. Without either,
+    // reading the book back rejects it, so do not insert it and do not consume the selection.
+    if (h.path === undefined && h.body === undefined) {
+      status("Cannot add this excerpt: its source has no path or attached text.");
+      return false;
+    }
     if (flow && first?.kind==="Paragraph" && first.text==="/") {
       edit(b=>Object.assign(byId(b,first.id),{kind:"Highlight",text:excerpt,highlight:h,w:340,h:208}));
       setMenu(false);
     } else add("Highlight",excerpt,undefined,undefined,undefined,undefined,h);
-
+    return true;
   }
   const handled=useRef<Props["fileSelection"]>(undefined);
   useEffect(()=>{
     if(side!==(destination??"main") || !fileSelection || fileSelection===handled.current) return;
     handled.current=fileSelection;
-    addHighlight(fileSelection.source,fileSelection.text);
-    fileSelection.consume();
+    if(addHighlight(fileSelection.source,fileSelection.text)) fileSelection.consume();
   },[fileSelection,side]);
   function insert(kind: Kind) {
     if(kind==="Highlight"){ setMenu(false); reveal?.(); return; }
@@ -686,7 +730,6 @@ function Workspace({
       window.removeEventListener("blur",reset);
     };
   },[flow]);
-  const dragOrigin = useRef(book);
   function startDrag(e: PointerEvent, i?: Item, resize = false) {
     if ((e.button !== 0 && e.button !== 1) || !area.current || gesture.current) return;
     e.stopPropagation();
@@ -696,7 +739,6 @@ function Workspace({
       r = el.getBoundingClientRect(),
       x = e.clientX,
       y = e.clientY;
-    dragOrigin.current = book;
     el.setPointerCapture(e.pointerId);
     el.focus({preventScroll:true});
     if (!i) {
@@ -744,7 +786,17 @@ function Workspace({
     const moving = new Set(ids);
     for (const item of board) if (item.parent && moving.has(item.parent)) moving.add(item.id);
     let moved = false;
+    // The preview is built from the committed book as of pointer-down. If Undo, Redo or another pane
+    // changes that book meanwhile, the gesture is cancelled instead of overwriting the newer revision.
+    const base = current.current,
+      started = revision.current;
     gesture.current = (cx, cy, end) => {
+      if (revision.current !== started) {
+        gesture.current = null;
+        setPanning(false);
+        discardPreview();
+        return;
+      }
       const dx = (cx - x) / view.z,
         dy = (cy - y) / view.z;
       if (!moved && Math.hypot(dx, dy) < 2) {
@@ -753,8 +805,8 @@ function Workspace({
       }
       moved = true;
       const b = {
-        ...book,
-        items: book.items.map((o) =>
+        ...base,
+        items: base.items.map((o) =>
           resize
             ? o.id === i.id
               ? { ...o, w: Math.max(i.highlight?180:128, i.w + dx), h: Math.max(i.highlight?144:84, i.h + dy) }
@@ -764,11 +816,11 @@ function Workspace({
               : o,
         ),
       };
-      display(b);
       if (end) {
-        remember(book);
+        remember(base);
+        display(b);
         save(b);
-      }
+      } else showPreview(b);
     };
   }
   function reorder(id: string, index: number) {
@@ -790,7 +842,7 @@ function Workspace({
         setPanning(false);
         setDraft(null);
         marquee(null);
-        display(dragOrigin.current);
+        discardPreview();
         return;
       }
       if(panMode){
@@ -819,7 +871,7 @@ function Workspace({
       if(e.key==="Enter" || e.key==="F2" || (e.key.length===1 && e.key!==" ")) {
         e.preventDefault();
         nameInput.current?.select();
-        if(e.key.length===1)edit(b=>b.links[edge]!.label=e.key,"edge"+edge);
+        if(e.key.length===1)edit(b=>b.links[edge]!.label=e.key,"edge"+linkId);
         return;
       }
     }
@@ -1221,7 +1273,7 @@ function Workspace({
             placeholder="Name relationship"
             onKeyDown={e=>{if(e.key==="Enter") area.current?.focus({preventScroll:true})}}
             value={relation.label}
-            onChange={(e) => edit((b) => (b.links[edge]!.label = e.target.value), "edge" + edge)}
+            onChange={(e) => edit((b) => (b.links[edge]!.label = e.target.value), "edge" + linkId)}
           />
           {onDiscuss && <button onClick={()=>discuss([byId(book,relation.from),byId(book,relation.to)])}>Discuss</button>}
           <button aria-pressed={relation.dashed} onClick={() => edit((b) => (b.links[edge]!.dashed = !relation.dashed))}>
@@ -1269,7 +1321,7 @@ function Workspace({
           setDraft(null);
           setPanning(false);
           marquee(null);
-          display(dragOrigin.current);
+          discardPreview();
         }}
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {

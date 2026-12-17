@@ -1,6 +1,7 @@
 /** @jsxImportSource react */
 import { useEffect, useRef, useState } from "react";
 import { CodeView } from "./CodeView.tsx";
+import { assertWritableText } from "./explorer-model.ts";
 import type { Highlight } from "./composition.ts";
 
 export type Passage = { source: Highlight; excerpt: string };
@@ -247,6 +248,10 @@ async function read(file: File) {
   };
 }
 export async function saveDeviceRevision(handle: Handle, baseline: string | undefined, draft: string) {
+  // Apply the reader's rules before the file is touched: a draft it would reject must never replace the
+  // last readable revision, and a post-write check can no longer undo that.
+  assertWritableText(draft, 2_000_000);
+  if (draft.includes("\r")) throw Error("Draft line endings must be LF. Your draft is kept.");
   const before = await read(await handle.getFile());
   if (before.raw !== baseline) throw Error("File changed on disk. Your draft is kept. Reopen the file to compare.");
   if (/\r(?!\n)/.test(before.raw) || (/\r\n/.test(before.raw) && /(^|[^\r])\n/.test(before.raw)))

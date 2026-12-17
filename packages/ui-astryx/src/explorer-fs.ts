@@ -3,6 +3,7 @@
 // operator's browser permission prompt) mutate real local folders without coupling UI to a backend.
 
 import {
+  assertWritableText,
   baseName,
   compareEntries,
   joinRelPath,
@@ -139,10 +140,38 @@ async function fileVersion(file: File) {
     (n) => n.toString(16).padStart(2, "0"),
   ).join("");
 }
+/**
+ * Reject a new name that resolves to an existing entry under the volume's own case rules. A listing
+ * comparison is not enough: on a case-insensitive volume `Report.md` resolves to `report.md`, and
+ * `getFileHandle(name, { create: true })` would hand back that file for `createWritable()` to truncate.
+ * Asking the volume (a lookup without `create`) applies whatever rules it really has.
+ */
 async function ensureNew(root: BrowserDirectoryHandle, path: string) {
   const dir = await resolveDirHandle(root, parentRelPath(path));
-  for await (const [name] of dir.entries())
-    if (name === baseName(path)) throw Error("A resource with that name already exists.");
+  const name = baseName(path);
+  const exists = async (lookup: () => Promise<unknown>): Promise<boolean> => {
+    try {
+      await lookup();
+      return true;
+    } catch (err) {
+      const kind = (err as { name?: string } | null)?.name;
+      if (kind === "NotFoundError") return false;
+      // The name exists, but as the other kind of entry.
+      if (kind === "TypeMismatchError") return true;
+      throw err;
+    }
+  };
+  if ((await exists(() => dir.getFileHandle(name))) || (await exists(() => dir.getDirectoryHandle(name))))
+    throw Error("A resource with that name already exists.");
+  // Providers that cannot look a name up still get the exact-name check.
+  for await (const [entry] of dir.entries()) if (entry === name) throw Error("A resource with that name already exists.");
+}
+async function removeCreated(parent: BrowserDirectoryHandle, name: string) {
+  await parent.removeEntry(name, { recursive: true }).catch(() => {});
+}
+/** True when the text mixes CRLF with bare LF, which a single-ending rewrite would silently convert. */
+export function hasMixedLineEndings(text: string) {
+  return text.includes("\r\n") && /(^|[^\r])\n/.test(text);
 }
 const MAX_BROWSER_LIST_ENTRIES = 500;
 
@@ -171,6 +200,14 @@ async function resolveFileHandle(
   const name = baseName(norm);
   if (name === ".git" || name === ".cognate" || name === "..") throw new Error("Access to that path is refused.");
   return parent.getFileHandle(name, { create });
+}
+
+/** Refuse a folder copy up front when any descendant is protected, before anything is created. */
+async function assertNoProtectedDescendants(dir: BrowserDirectoryHandle): Promise<void> {
+  for await (const [name, handle] of dir.entries()) {
+    if (name === ".git" || name === ".cognate") throw Error("Folder contains protected resources.");
+    if (handle.kind === "directory") await assertNoProtectedDescendants(handle);
+  }
 }
 
 async function copyDirectoryRecursive(srcDir: BrowserDirectoryHandle, destDir: BrowserDirectoryHandle): Promise<void> {
@@ -254,6 +291,9 @@ export function createBrowserDirectoryFs(
       const slice = truncated ? buf.subarray(0, MAX_BROWSER_READ_BYTES) : buf;
       let text = new TextDecoder("utf-8", { fatal: !truncated }).decode(slice);
       if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+      // The editor works on LF text and `write` restores CRLF, so readers see LF text too: a saved
+      // excerpt then hashes the same before and after a save. The version stays a hash of raw bytes.
+      text = text.replace(/\r\n/g, "\n");
       return {
         size: file.size,
         text,
@@ -270,12 +310,18 @@ export function createBrowserDirectoryFs(
       await ensureWrite(rh);
       await ensureNew(rh, relPath);
       const fh = await resolveFileHandle(rh, relPath, true);
-      const writable = await fh.createWritable();
       try {
-        await writable.write(content);
-        await writable.close();
+        const writable = await fh.createWritable();
+        try {
+          await writable.write(content);
+          await writable.close();
+        } catch (err) {
+          await writable.abort().catch(() => {});
+          throw err;
+        }
       } catch (err) {
-        await writable.abort().catch(() => {});
+        // ensureNew proved the name was free, so the empty file is this call's own leftover.
+        await removeCreated(await resolveDirHandle(rh, parentRelPath(normalizeRelPath(relPath))), baseName(normalizeRelPath(relPath)));
         throw err;
       }
     },
@@ -288,6 +334,7 @@ export function createBrowserDirectoryFs(
     },
 
     async write(root, relPath, content, expectedVersion) {
+      assertWritableText(content, MAX_BROWSER_READ_BYTES);
       const rh = requireHandle(root);
       await ensureWrite(rh);
       const fh = await resolveFileHandle(rh, relPath, false);
@@ -295,6 +342,8 @@ export function createBrowserDirectoryFs(
       if (before.size > MAX_BROWSER_READ_BYTES || !expectedVersion || (await fileVersion(before)) !== expectedVersion)
         throw Error("File changed on disk. Your draft is kept.");
       const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await before.arrayBuffer());
+      if (hasMixedLineEndings(raw))
+        throw Error("This file mixes CRLF and LF line endings; saving would rewrite them. Your draft is kept.");
       const saved =
         (raw.startsWith("\ufeff") ? "\ufeff" : "") +
         (raw.includes("\r\n") ? content.replace(/\r?\n/g, "\r\n") : content);
@@ -341,19 +390,31 @@ export function createBrowserDirectoryFs(
         const f = await srcFile.getFile();
 
         const destFile = await resolveFileHandle(rh, destNorm, true);
-        const writable = await destFile.createWritable();
         try {
-          await writable.write(f);
-          await writable.close();
+          const writable = await destFile.createWritable();
+          try {
+            await writable.write(f);
+            await writable.close();
+          } catch (err) {
+            await writable.abort().catch(() => {});
+            throw err;
+          }
         } catch (err) {
-          await writable.abort().catch(() => {});
+          await removeCreated(await resolveDirHandle(rh, parentRelPath(destNorm)), baseName(destNorm));
           throw err;
         }
       } catch (err) {
         if ((err as Error).name !== "TypeMismatchError") throw err;
         const srcDir = await resolveDirHandle(rh, srcNorm, false);
+        await assertNoProtectedDescendants(srcDir);
         const destDir = await resolveDirHandle(rh, destNorm, true);
-        await copyDirectoryRecursive(srcDir, destDir);
+        try {
+          await copyDirectoryRecursive(srcDir, destDir);
+        } catch (copyErr) {
+          // ensureNew proved the destination was free, so everything under it is this copy's own.
+          await removeCreated(await resolveDirHandle(rh, parentRelPath(destNorm)), baseName(destNorm));
+          throw copyErr;
+        }
       }
     },
   };

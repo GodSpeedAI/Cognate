@@ -37,14 +37,14 @@ export type Item = {
 };
 export const sides = ["top", "right", "bottom", "left"] as const;
 export type Side = (typeof sides)[number];
-export type Edge = { side?: Side; from: string; to: string; label: string; dashed: boolean; directed: boolean };
+export type Edge = { id?: string; side?: Side; from: string; to: string; label: string; dashed: boolean; directed: boolean };
 export type Book = { version: 1; items: Item[]; order: string[]; links: Edge[]; route: string[] };
 export const emptyBook = (): Book => ({ version: 1, items: [], order: [], links: [], route: [] });
 export function connect(b: Book, from: string, to: string, side?: Side) {
   if (from === to || ![from, to].every((id) => b.items.some((i) => i.id === id && !i.flowOnly)))
     throw Error("Choose two different objects");
   if (b.links.some(e => e.from === from && e.to === to)) return;
-  b.links.push({ from, to, side, label: "", directed: true, dashed: false });
+  b.links.push({ id: crypto.randomUUID(), from, to, side, label: "", directed: true, dashed: false });
 }
 export function remove(b: Book, ids: string[]) {
   b.items = b.items.filter((i) => !ids.includes(i.id));
@@ -53,13 +53,34 @@ export function remove(b: Book, ids: string[]) {
   b.order = b.order.filter((id) => !ids.includes(id));
   b.route = b.route.filter((id) => !ids.includes(id));
 }
+export const MAX_ITEMS = 2000;
+export const MAX_LINKS = 10000;
+export const MAX_RAW = 8_000_000;
+/**
+ * Serialize a book for storage, enforcing every rule `decode` applies on the way back in. A book that
+ * would not reopen is refused here, with the limit it broke, rather than replacing the last readable one.
+ */
+export function encode(b: Book): string {
+  if (b.items.length > MAX_ITEMS)
+    throw Error(`A composition holds at most ${MAX_ITEMS} items; this edit would make ${b.items.length}.`);
+  if (b.links.length > MAX_LINKS)
+    throw Error(`A composition holds at most ${MAX_LINKS} relationships; this edit would make ${b.links.length}.`);
+  const raw = JSON.stringify(b);
+  if (raw.length > MAX_RAW) throw Error("This composition is too large to store. Remove an image or some items.");
+  try {
+    decode(raw);
+  } catch {
+    throw Error("This composition would not reopen. Undo the last change.");
+  }
+  return raw;
+}
 export function decode(raw: string): Book {
   const b: Book = JSON.parse(raw);
   function check(v: unknown) {
     if (!v) throw Error("Invalid composition");
   }
   check(b.version === 1 && [b.items, b.links, b.route, b.order].every(Array.isArray));
-  check(b.items.length <= 2000 && b.links.length <= 10000);
+  check(b.items.length <= MAX_ITEMS && b.links.length <= MAX_LINKS);
   const ids = new Set<string>(),
     board = new Set<string>();
   for (const i of b.items) {
@@ -112,7 +133,13 @@ export function decode(raw: string): Book {
   check(
     new Set(b.order).size === b.order.length && b.order.every((id) => ids.has(id)) && b.route.every((id) => board.has(id)),
   );
-  for (const e of b.links)
+  const linkIds = new Set<string>();
+  for (const e of b.links) {
+    // A relationship's identity survives edits that move or retarget it; older books may lack one.
+    if (e.id !== undefined) {
+      check(typeof e.id === "string" && /^[\w-]{1,64}$/.test(e.id) && !linkIds.has(e.id));
+      linkIds.add(e.id);
+    }
     check(
       board.has(e.from) &&
         board.has(e.to) &&
@@ -122,6 +149,7 @@ export function decode(raw: string): Book {
         typeof e.directed === "boolean" &&
         typeof e.dashed === "boolean",
     );
+  }
   return b;
 }
 

@@ -17,6 +17,27 @@ export interface CodeViewProps {
   readonly errorLine?: number | undefined;
 }
 
+const HIGHLIGHT_LANGUAGES = /^(js|jsx|ts|tsx|javascript|typescript|json|py|python|rs|rust|go)$/i;
+const TOKEN = /(\b(?:const|let|var|function|return|class|import|export|def|if|else|true|false|null|async|await|fn|pub|struct)\b|"(?:[^"\\]|\\.)*")/g;
+/**
+ * The string alternative rescans an unterminated string once per quote, so highlighting work grows
+ * quadratically with line length. Past this many characters a line renders as plain text.
+ */
+export const MAX_HIGHLIGHT_LINE = 2000;
+
+function highlightLine(v: string) {
+  if (v.length > MAX_HIGHLIGHT_LINE) return v;
+  return v.split(TOKEN).map((token, j) =>
+    j % 2 ? (
+      <span key={j} className={token.startsWith('"') ? "cv-string" : "cv-keyword"}>
+        {token}
+      </span>
+    ) : (
+      token
+    ),
+  );
+}
+
 export function CodeView({
   text,
   language,
@@ -40,6 +61,7 @@ export function CodeView({
       ))}
     </div>
   );
+  const highlighted = HIGHLIGHT_LANGUAGES.test(language ?? "");
   if (!onChange) {
     return (
       <div className={`cv${wrap ? " cv-wrap" : ""}`} role="region" aria-label={label} tabIndex={0}>
@@ -56,22 +78,7 @@ export function CodeView({
               const a = Math.max(0, markStart - offset),
                 b = Math.min(l.length, markEnd - offset);
               offset += l.length + 1;
-              const highlight = (v: string) =>
-                /^(js|jsx|ts|tsx|javascript|typescript|json|py|python|rs|rust|go)$/i.test(language ?? "")
-                  ? v
-                      .split(
-                        /(\b(?:const|let|var|function|return|class|import|export|def|if|else|true|false|null|async|await|fn|pub|struct)\b|"(?:[^"\\]|\\.)*")/g,
-                      )
-                      .map((token, j) =>
-                        j % 2 ? (
-                          <span key={j} className={token.startsWith('"') ? "cv-string" : "cv-keyword"}>
-                            {token}
-                          </span>
-                        ) : (
-                          token
-                        ),
-                      )
-                  : v;
+              const highlight = (v: string) => (highlighted ? highlightLine(v) : v);
               return (
                 <div key={i} data-line={i} className="cv-line">
                   {!l ? (

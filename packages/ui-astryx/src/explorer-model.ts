@@ -75,11 +75,27 @@ export interface ExplorerFileContent {
  * Canonical resource identity string: `${environmentId}::${rootId}::${relativePath}`.
  * Keeps local, remote, device, and multi-root resources strictly distinct even when
  * relative paths are identical (e.g. `README.md` in two roots or environments).
+ *
+ * The environment and root fields are escaped (`%` and `:`), so neither can contain the `::`
+ * separator and the first two separators always delimit them; the relative path follows verbatim.
  */
 export type ResourceId = string;
 
+const escapeIdField = (v: string) => v.replace(/%/g, "%25").replace(/:/g, "%3A");
+const unescapeIdField = (v: string) => v.replace(/%3A/g, ":").replace(/%25/g, "%");
+
+/** The `${environmentId}::${rootId}` key that identifies a root (collision-free, see {@link ResourceId}). */
+export function rootKeyOf(environmentId: string, rootId: string): string {
+  return `${escapeIdField(environmentId)}::${escapeIdField(rootId)}`;
+}
+
+/** Prefix shared by every ResourceId under one root. */
+export function resourceIdPrefix(environmentId: string, rootId: string): string {
+  return `${rootKeyOf(environmentId, rootId)}::`;
+}
+
 export function makeResourceId(environmentId: string, rootId: string, relPath: string): ResourceId {
-  return `${environmentId}::${rootId}::${normalizeRelPath(relPath)}`;
+  return `${resourceIdPrefix(environmentId, rootId)}${normalizeRelPath(relPath)}`;
 }
 
 export function parseResourceId(id: ResourceId): {
@@ -92,16 +108,54 @@ export function parseResourceId(id: ResourceId): {
   const second = id.indexOf("::", first + 2);
   if (second < 0) {
     return {
-      environmentId: id.slice(0, first),
-      rootId: id.slice(first + 2),
+      environmentId: unescapeIdField(id.slice(0, first)),
+      rootId: unescapeIdField(id.slice(first + 2)),
       relPath: "",
     };
   }
   return {
-    environmentId: id.slice(0, first),
-    rootId: id.slice(first + 2, second),
+    environmentId: unescapeIdField(id.slice(0, first)),
+    rootId: unescapeIdField(id.slice(first + 2, second)),
     relPath: id.slice(second + 2),
   };
+}
+
+/**
+ * The reader's text rules, applied to outgoing text so nothing is written that reading back would
+ * reject or represent differently: no NUL (read as binary), well-formed UTF-16 (a lone surrogate
+ * encodes to U+FFFD), and within the reader's byte limit.
+ */
+export function assertWritableText(text: string, maxBytes: number): void {
+  if (text.includes("\0")) throw Error("Text containing NUL characters cannot be saved.");
+  if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text))
+    throw Error("Text contains characters that cannot be saved as UTF-8.");
+  if (new TextEncoder().encode(text).length > maxBytes)
+    throw Error(`Text exceeds ${maxBytes >= 1_000_000 ? `${maxBytes / 1_000_000} MB` : `${maxBytes / 1024} KiB`}.`);
+}
+
+/** True when a visible row is, or (compacted into its chain) contains, the folder with this ResourceId. */
+export function rowHoldsId(row: ExplorerRow, id: ResourceId | null): boolean {
+  if (!id) return false;
+  return row.key === id || (row.segments?.some((s) => s.resourceId === id) ?? false);
+}
+
+/** The ResourceId a resource takes after `oldRelPath` is renamed to `newRelPath`, or undefined when unaffected. */
+export function remapResourceId(
+  id: ResourceId,
+  environmentId: string,
+  rootId: string,
+  oldRelPath: string,
+  newRelPath: string,
+): ResourceId | undefined {
+  const parsed = parseResourceId(id);
+  if (parsed.environmentId !== environmentId || parsed.rootId !== rootId) return undefined;
+  const oldNorm = normalizeRelPath(oldRelPath);
+  const newNorm = normalizeRelPath(newRelPath);
+  if (parsed.relPath === oldNorm) return makeResourceId(environmentId, rootId, newNorm);
+  const prefix = oldNorm ? `${oldNorm}/` : "";
+  if (prefix && parsed.relPath.startsWith(prefix))
+    return makeResourceId(environmentId, rootId, joinRelPath(newNorm, parsed.relPath.slice(prefix.length)));
+  return undefined;
 }
 
 export function normalizeRelPath(raw: string): string {
