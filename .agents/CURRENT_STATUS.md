@@ -1,23 +1,24 @@
-**Status revision:** 125
+**Status revision:** 126
 
-**Stage:** Notebook migration and CLI selection, release blocked
+**Stage:** Shared Explorer and excerpt integration, release blocked
 
-**Summary:** Added scoped notebook persistence, migration and file highlights.
+**Summary:** Shared Explorer, anchored SourceReader and document lifecycle in Astryx.
 
 **Verified:**
 
-- 28 UI tests and typecheck passed.
+- Typecheck and 37 UI tests passed. Two host Explorer and highlight journeys passed.
 
 **Limits:**
 
-- Host-scoped notebooks and staged SDK exports. No production release, governed co-editing proof or comprehensive experiential settlement.
-- See Horizon .agents/reports/composition/settlement.md on feat/compositional-workspace for verification scope and remaining blockers. Existing release and authority requirements still apply.
+- Staged SDK, trusted test folders and in-memory editor drafts. No production release, governed co-editing proof or comprehensive experiential settlement.
+- See Horizon .agents/reports/composition/secondary.md on feat/compositional-workspace for verification scope and remaining blockers. Existing release and authority requirements still apply.
 
-**Next:** Qualify conflict recovery, host attention resolution and capability-to-evidence interaction before release. Recheck both hosts with a compatible SDK distribution.
+**Next:** Verify draft recovery across workspace changes, remote provider access and multi-source attention before release. Recheck both hosts with a compatible SDK distribution.
 
 **Evidence:**
 
-- packages/ui-astryx/test/notebooks.test.ts
+- packages/ui-astryx/test/explorer.test.tsx
+- packages/ui-astryx/THIRD_PARTY_VSCODE.md
 
 **Spec:** Cognate surface/2 and existing host contracts, no normative revision
 
