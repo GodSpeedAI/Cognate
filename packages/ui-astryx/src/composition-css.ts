@@ -25,17 +25,31 @@ export const compositionCss = `
 .cw :focus-visible,.cw-switch :focus-visible {outline:2px solid var(--cg-accent);outline-offset:-2px}
 .cw-menu {max-height:150px;overflow:auto}
 .cw-board,.cw-page {position:relative;flex:1;min-height:0;background:var(--cg-bg);overflow:hidden}
-.cw-board {touch-action:none;cursor:grab;background-image:radial-gradient(var(--cg-border-strong) 1px,transparent 1.2px)}
+.cw-board {overflow:clip;touch-action:none;cursor:grab;background-image:radial-gradient(var(--cg-border-strong) 1px,transparent 1.2px)}
 .cw-world {transform-origin:0 0;position:absolute}
 .cw-links {overflow:visible;color:var(--cg-accent);position:absolute;z-index:1}
 .cw-links g {cursor:pointer}
+.cw-links g:hover .cw-edge {stroke-width:3}
+.cw-links.cw-draft {pointer-events:none;z-index:4}
+.cw-world > article[data-target=true] {outline:3px solid var(--cg-accent);outline-offset:3px}
+.cw .cw-board .cw-port {position:absolute;z-index:3;display:grid;place-items:center;min-height:0;width:24px;height:24px;padding:0;border:0;border-radius:50%;cursor:crosshair;background:transparent;touch-action:none;left:50%;top:50%}
+.cw .cw-board .cw-port[data-side=left] {left:-1px}
+.cw .cw-board .cw-port[data-side=right] {left:calc(100% + 1px)}
+.cw .cw-board .cw-port[data-side=top] {top:-1px}
+.cw .cw-board .cw-port[data-side=bottom] {top:calc(100% + 1px)}
+.cw-port:before {content:"";width:8px;height:8px;border-radius:50%;background:var(--cg-surface-raised);border:1.5px solid var(--cg-accent)}
+.cw-port:is(:hover,:focus-visible):before {background:var(--cg-accent);box-shadow:0 0 0 4px color-mix(in srgb,var(--cg-accent) 20%,transparent)}
+.cw-board[data-hand=true] * {cursor:grab!important}
+.cw-board[data-panning=true],.cw-board[data-panning=true] * {cursor:grabbing!important;user-select:none}
+.cw-tools button {white-space:nowrap}
+.cw:has(.cw-board)>.cw-tools input[aria-label=Relationship] {cursor:text;min-width:135px}
 .cw-links text {fill:var(--cg-text);paint-order:stroke;stroke:var(--cg-bg);stroke-width:5px}
 .cw-world > article {position:absolute;background:var(--cg-surface-raised);box-shadow:var(--cg-shadow);border:1px solid var(--cg-border-strong);border-radius:10px;cursor:auto;display:flex;flex-direction:column;z-index:2}
 .cw-world > article[data-kind=Frame] {z-index:0;background:var(--cg-hover);border-style:dashed;pointer-events:none}
 .cw-world > article[data-kind=Frame]>* {pointer-events:auto}
 .cw-world > article[data-kind=Frame] .cw-content {flex:none;height:32px;padding:0 10px}
 .cw-world > article[data-kind=Note] {background:color-mix(in oklch,var(--cg-surface-raised) 86%,var(--cg-accent))}
-.cw-world > article[data-kind=Shape] {border-radius:40px;text-align:center;overflow:hidden}
+.cw-world > article[data-kind=Shape] {border-radius:40px;text-align:center}
 .cw .cw-grip {flex:none;text-align:left;cursor:move;font-size:12px;color:var(--cg-text-muted);touch-action:none}
 .cw .cw-size {position:absolute;bottom:0;right:0;cursor:nwse-resize;color:var(--cg-accent);touch-action:none;padding:2px 5px}
 .cw-content {overflow:auto;min-height:0;flex:1;padding:6px 12px 14px;overflow-wrap:anywhere}

@@ -35,13 +35,16 @@ export type Item = {
   depth?: number;
   image?: string;
 };
-export type Edge = { from: string; to: string; label: string; dashed: boolean; directed: boolean };
+export const sides = ["top", "right", "bottom", "left"] as const;
+export type Side = (typeof sides)[number];
+export type Edge = { side?: Side; from: string; to: string; label: string; dashed: boolean; directed: boolean };
 export type Book = { version: 1; items: Item[]; order: string[]; links: Edge[]; route: string[] };
 export const emptyBook = (): Book => ({ version: 1, items: [], order: [], links: [], route: [] });
-export function connect(b: Book, from: string, to: string) {
+export function connect(b: Book, from: string, to: string, side?: Side) {
   if (from === to || ![from, to].every((id) => b.items.some((i) => i.id === id && !i.flowOnly)))
     throw Error("Choose two different objects");
-  b.links.push({ from, to, label: "relates to", directed: true, dashed: false });
+  if (b.links.some(e => e.from === from && e.to === to)) return;
+  b.links.push({ from, to, side, label: "", directed: true, dashed: false });
 }
 export function remove(b: Book, ids: string[]) {
   b.items = b.items.filter((i) => !ids.includes(i.id));
@@ -114,6 +117,7 @@ export function decode(raw: string): Book {
       board.has(e.from) &&
         board.has(e.to) &&
         e.from !== e.to &&
+        (e.side === undefined || sides.includes(e.side)) &&
         typeof e.label === "string" &&
         typeof e.directed === "boolean" &&
         typeof e.dashed === "boolean",

@@ -2,6 +2,7 @@
 import {
   useSyncExternalStore,
   useLayoutEffect,
+  useMemo,
   useState,
   useRef,
   useEffect,
@@ -15,7 +16,8 @@ export * from "./Sources.tsx";
 export * from "./PaneHeader.tsx";
 export * from "./ResizeHandle.tsx";
 export * from "./CodeView.tsx";
-import { type Highlight, emptyBook, connect, remove, decode, snapshot, kinds, type Item, type Book, type Kind } from "./composition.ts";
+import {anchor, route, caption, type Point} from "./branch-route.ts";
+import { sides, type Side, type Highlight, emptyBook, connect, remove, decode, snapshot, kinds, type Item, type Book, type Kind } from "./composition.ts";
 import { NotebookShelf, localRoot, type NotebookEndpoint } from "./notebook-client.ts";
 import type { AttentionState } from "./semantic-surface.ts";
 
@@ -347,7 +349,14 @@ function Workspace({
   const [box, marquee] = useState<null | { left: number; top: number; width: number; height: number }>(null);
 
   const [preview, show] = useState("");
-  const [linking, link] = useState("");
+  const [connecting, setConnecting] = useState<{item: Item; side: Side} | null>(null);
+  const [draft, setDraft] = useState<{start:Point; end:Point; target?:string} | null>(null);
+  const nameInput = useRef<HTMLInputElement>(null);
+  const [space, setHand] = useState(false);
+  const [panMode, setPanMode] = useState(false);
+  const hand = space || panMode;
+  const [panning, setPanning] = useState(false);
+  const pointer = useRef<number | null>(null);
   const [routeIndex, step] = useState(-1);
   const area = useRef<HTMLDivElement>(null),
     picker = useRef<HTMLInputElement>(null);
@@ -359,7 +368,66 @@ function Workspace({
   const active = selected.map((id) => byId(book, id)).filter(Boolean);
   const first = active[0],
     relation = book.links[edge];
-  const board = book.items.filter((i) => !i.flowOnly);
+  const board = useMemo(() => book.items.filter((i) => !i.flowOnly), [book.items]);
+  const paths = useMemo(() => flow ? [] : book.links.map(l =>
+    route(board, byId(book,l.from), byId(book,l.to), l.side)), [flow,book,board]);
+
+  function inspectLink(index:number) {
+    choose([]);
+    setEdge(index);
+    area.current?.focus({preventScroll:true});
+  }
+  function deleteBranch() {
+    if(!relation)return;
+    edit(b=>b.links.splice(edge,1));
+    choose([]);
+    area.current?.focus({preventScroll:true});
+  }
+  function join(item:Item, side:Side, target:string) {
+    const existing=book.links.findIndex(l=>l.from===item.id && l.to===target);
+    if (existing>=0) return inspectLink(existing);
+    edit(b=>connect(b,item.id,target,side));
+    choose([item.id]);
+  }
+  function beginLink(e:PointerEvent, item:Item, side:Side) {
+    const el=area.current;
+    if(!el || e.button!==0 || gesture.current)return;
+    e.preventDefault();
+    e.stopPropagation();
+    pointer.current=e.pointerId;
+    el.setPointerCapture(e.pointerId);
+    el.focus({preventScroll:true});
+    dragOrigin.current=book;
+    const start=anchor(item,side), r=el.getBoundingClientRect();
+    let moved=false;
+    gesture.current=(x,y,end)=>{
+      moved ||= Math.hypot(x-e.clientX,y-e.clientY)>4;
+      const hit=document.elementFromPoint(x,y)?.closest<HTMLElement>("[data-object]");
+      const target=hit && el.contains(hit) && hit.dataset.object!==item.id ? hit.dataset.object : undefined;
+      if(!end){
+        if(moved)setDraft({start,end:{x:(x-r.left-view.x)/view.z,y:(y-r.top-view.y)/view.z},target});
+        return;
+      }
+      setDraft(null);
+      if(!moved) openTargets(item,side);
+      else if(target) join(item,side,target);
+    };
+  }
+  function openTargets(item:Item,side:Side) {
+    choose([item.id]);
+    setConnecting({item,side});
+  }
+  function discuss(items:Item[]) {
+    const ids=items.map(i=>i.id);
+    const links=relation ? [relation] : book.links.filter(l=>ids.includes(l.from) || ids.includes(l.to));
+    const context=items.map(i=>key+"#"+i.id + " • " + (i.highlight ? describe(i.highlight,i.text) :
+      i.resource ? JSON.stringify({...i.resource,path:i.text}) : i.text));
+    if(links.length) context.push("Exploratory relationships (data): "+JSON.stringify(links.map(
+      ({from,to,label,directed})=>({from,to,label,directed}))));
+    onDiscuss?.((items.length===1 ? "Explain this exploratory item and suggest revised wording:" :
+      "Explain the relationships between these exploratory items:")+"\n"+context.join("\n"),
+      ids.map(refId=>({surfaceId:key,refId})));
+  }
   const source = (i: Item) => sources.find((s) => s.id === i.text);
   function save(b: Book) {
     function pause(message: string) {
@@ -415,18 +483,18 @@ function Workspace({
     save(next);
     select([]);
     setEdge(-1);
-    link("");
+    setConnecting(null);
     setMenu(false);
   }
   function choose(ids: string[]) {
     select(ids);
     setEdge(-1);
-    link("");
+    setConnecting(null);
     setMenu(false);
     editing.current = "";
   }
 
-  function add(kind: Kind, text = "", image?: string, at?: { x: number; y: number }, from?: Item, origin?: string, highlight?:Highlight, resource?:Item["resource"]) {
+  function add(kind: Kind, text = "", image?: string, at?: { x: number; y: number }, from?: {item:Item;side:Side}, origin?: string, highlight?:Highlight, resource?:Item["resource"]) {
     const id = uid();
     const n = current.current.items.filter((i) => !i.flowOnly).length % 8;
     const i: Item = {
@@ -462,7 +530,7 @@ function Workspace({
     edit((b) => {
       b.items.push(i);
       if (flow) b.order.splice(first ? b.order.indexOf(first.id) + 1 : b.order.length, 0, id);
-      if (from) connect(b, from.id, id);
+      if (from) connect(b, from.item.id, id, from.side);
     });
     choose([id]);
     focus(id);
@@ -585,6 +653,10 @@ function Workspace({
     const el = area.current;
     if (!el || flow) return;
     function wheel(e: WheelEvent) {
+      if (gesture.current) {
+        e.preventDefault();
+        return;
+      }
       if (!el || (e.target as Element).closest(".cw-excerpt") || ((e.target as Element).closest(".cw-content") && !e.ctrlKey)) return;
       e.preventDefault();
       const r = el.getBoundingClientRect();
@@ -593,28 +665,51 @@ function Workspace({
     el.addEventListener("wheel", wheel, { passive: false });
     return () => el.removeEventListener("wheel", wheel);
   }, [flow]);
+  useEffect(()=>{
+    if(flow)return;
+    function down(e:globalThis.KeyboardEvent){
+      if(e.code!=="Space" || e.altKey || e.metaKey || e.ctrlKey ||
+        (e.target as Element).closest("input,textarea,select,button,[contenteditable]"))return;
+      if(area.current?.matches(":hover, :focus-within")){
+        e.preventDefault();
+        setHand(true);
+      }
+    }
+    function reset(){setHand(false)}
+    function up(e:globalThis.KeyboardEvent){if(e.code==="Space")reset()}
+    window.addEventListener("keydown",down);
+    window.addEventListener("keyup",up);
+    window.addEventListener("blur",reset);
+    return ()=>{
+      window.removeEventListener("keydown",down);
+      window.removeEventListener("keyup",up);
+      window.removeEventListener("blur",reset);
+    };
+  },[flow]);
   const dragOrigin = useRef(book);
   function startDrag(e: PointerEvent, i?: Item, resize = false) {
-    if (e.button !== 0 || !area.current) return;
+    if ((e.button !== 0 && e.button !== 1) || !area.current || gesture.current) return;
     e.stopPropagation();
-    if (i && linking) {
-      if (linking !== i.id) {
-        edit((b) => connect(b, linking, i.id));
-        choose([i.id]);
-      }
-      return;
-    }
+    e.preventDefault();
+    pointer.current=e.pointerId;
     const el = area.current,
       r = el.getBoundingClientRect(),
       x = e.clientX,
       y = e.clientY;
     dragOrigin.current = book;
     el.setPointerCapture(e.pointerId);
-    el.focus();
+    el.focus({preventScroll:true});
     if (!i) {
-      choose([]);
+      const pan = hand || e.button===1 || !e.shiftKey;
+      setPanning(pan);
+      let moved=false;
       gesture.current = (cx, cy, end) => {
-        if (!e.shiftKey) {
+        if (pan) {
+          moved ||= Math.hypot(cx-x,cy-y)>2;
+          if(!moved){
+            if(end && !hand && e.button===0)choose([]);
+            return;
+          }
           setView({ ...view, x: view.x + cx - x, y: view.y + cy - y });
           return;
         }
@@ -690,6 +785,19 @@ function Workspace({
       return;
     }
     if (e.key === "Escape") {
+      if(gesture.current){
+        gesture.current=null;
+        setPanning(false);
+        setDraft(null);
+        marquee(null);
+        display(dragOrigin.current);
+        return;
+      }
+      if(panMode){
+        setPanMode(false);
+        area.current?.focus({preventScroll:true});
+        return;
+      }
       toggleHelp(false);
       choose([]);
       show("");
@@ -702,6 +810,19 @@ function Workspace({
       return;
     }
     if (typing) return;
+    if (relation && e.target===area.current && !cmd && !e.altKey) {
+      if(e.key==="Delete" || e.key==="Backspace"){
+        e.preventDefault();
+        deleteBranch();
+        return;
+      }
+      if(e.key==="Enter" || e.key==="F2" || (e.key.length===1 && e.key!==" ")) {
+        e.preventDefault();
+        nameInput.current?.select();
+        if(e.key.length===1)edit(b=>b.links[edge]!.label=e.key,"edge"+edge);
+        return;
+      }
+    }
     if (cmd && e.key === "a") choose(flow ? book.order : board.map((i) => i.id));
     else if (cmd && e.key === "d") duplicate(active);
     else if (cmd && e.key === "c") copy.current = active;
@@ -906,6 +1027,7 @@ function Workspace({
             key={m}
             aria-pressed={mode === m}
             onClick={() => {
+              setPanMode(false);
               switchMode(m);
               choose([]);
             }}
@@ -988,7 +1110,7 @@ function Workspace({
       )}
       {help && (
         <div className="cw-tools">
-          Shift-click handles to select together. Shift-drag empty space for a box. Arrows move a selection. Ctrl/⌘ D
+          Drag from a circle to another item, or click a circle for options. Click a line and type to name it, or press Delete to remove it. Shift-click handles to select together. Shift-drag empty space for a box. Arrows move a selection. Ctrl/⌘ D
           duplicates. In Flow, / opens Insert, arrows choose and Enter inserts. Esc leaves editing.
         </div>
       )}
@@ -1029,18 +1151,21 @@ function Workspace({
         <div className="cw-tools">
           {!flow && (
             <>
-              <button
-                aria-pressed={!!linking}
-                onClick={() => {
-                  if (active.length === 2) edit((b) => connect(b, first.id, active[1]!.id));
-                  else link(linking ? "" : first.id);
-                }}
-              >
-                {linking ? "Choose target handle" : "Connect"}
-              </button>
-              <button onClick={() => add("Note", "", undefined, { x: first.x + first.w + 80, y: first.y }, first)}>
-                Branch
-              </button>
+              {connecting && <>
+                <select autoFocus aria-label="Connect to" value="" onChange={e=>join(connecting.item,connecting.side,e.target.value)}>
+                  <option disabled value="">Connect to…</option>
+                  {board.filter(i=>i.id!==first.id).map(i=><option key={i.id} value={i.id}>{label(i)}</option>)}
+                </select>
+                <button onClick={()=>{
+                  const {side}=connecting;
+                  const p=anchor(first,side);
+                  add("Note","",undefined,{
+                    x:p.x+(side==="right"?80:side==="left"?-304:-112),
+                    y:p.y+(side==="bottom"?80:side==="top"?-224:-72)
+                  },connecting);
+                }}>New connected note</button>
+                <button onClick={()=>setConnecting(null)}>Cancel</button>
+              </>}
               <button onClick={arrange}>Frame</button>
               <button
                 onClick={() =>
@@ -1059,18 +1184,7 @@ function Workspace({
           )}
           <button onClick={project}>{flow ? "Show in Freeform" : "Add to Flow"}</button>
           {onDiscuss && (
-            <button
-              onClick={() =>
-                onDiscuss(
-                  (active.length === 1
-                    ? "Explain this exploratory item and suggest revised wording:"
-                    : "Explain the relationships between these exploratory items:") +
-                    "\n" +
-                    active.map((i) => key+"#"+i.id + " • " + (i.highlight ? describe(i.highlight,i.text) : i.resource?JSON.stringify({...i.resource,path:i.text}):i.text)).join("\n"),
-                  active.map((i) => ({ surfaceId: key, refId: i.id })),
-                )
-              }
-            >
+            <button onClick={()=>discuss(active)}>
               Discuss
             </button>
           )}
@@ -1082,6 +1196,7 @@ function Workspace({
       )}
       {relation && (
         <div className="cw-tools">
+          <button onClick={deleteBranch}>Delete branch</button>
           {(["from", "to"] as const).map((end) => (
             <select
               key={end}
@@ -1090,7 +1205,9 @@ function Workspace({
               onChange={(e) => edit((b) => (b.links[edge]![end] = e.target.value))}
             >
               {board
-                .filter((i) => i.id !== relation[end === "from" ? "to" : "from"])
+                .filter(i=>i.id!==relation[end==="from"?"to":"from"] &&
+                  !book.links.some((l,n)=>n!==edge && l.from===(end==="from"?i.id:relation.from)
+                    && l.to===(end==="to"?i.id:relation.to)))
                 .map((i) => (
                   <option key={i.id} value={i.id}>
                     {label(i)}
@@ -1099,10 +1216,14 @@ function Workspace({
             </select>
           ))}
           <input
+            ref={nameInput}
             aria-label="Relationship"
+            placeholder="Name relationship"
+            onKeyDown={e=>{if(e.key==="Enter") area.current?.focus({preventScroll:true})}}
             value={relation.label}
             onChange={(e) => edit((b) => (b.links[edge]!.label = e.target.value), "edge" + edge)}
           />
+          {onDiscuss && <button onClick={()=>discuss([byId(book,relation.from),byId(book,relation.to)])}>Discuss</button>}
           <button aria-pressed={relation.dashed} onClick={() => edit((b) => (b.links[edge]!.dashed = !relation.dashed))}>
             Dashed
           </button>
@@ -1111,14 +1232,6 @@ function Workspace({
             onClick={() => edit((b) => (b.links[edge]!.directed = !relation.directed))}
           >
             Arrow
-          </button>
-          <button
-            onClick={() => {
-              edit((b) => b.links.splice(edge, 1));
-              setEdge(-1);
-            }}
-          >
-            Unlink
           </button>
         </div>
       )}
@@ -1134,17 +1247,27 @@ function Workspace({
                 backgroundSize: 24 * view.z + "px " + 24 * view.z + "px",
               }
         }
-        onPointerDown={(e) => {
-          if (!flow) startDrag(e);
+        onAuxClick={e=>{if(!flow && e.button===1)e.preventDefault()}}
+        data-hand={hand}
+        data-panning={panning}
+        onPointerDownCapture={e=>{
+          if(!flow && (hand || e.button===1))startDrag(e);
         }}
-        onPointerMove={(e) => gesture.current?.(e.clientX, e.clientY, false)}
-        onPointerUp={(e) => {
-          gesture.current?.(e.clientX, e.clientY, true);
-          gesture.current = null;
+        onPointerDown={e=>{if(!flow)startDrag(e)}}
+        onPointerMove={e=>{
+          if(pointer.current===e.pointerId)gesture.current?.(e.clientX,e.clientY,false)
         }}
-        onPointerCancel={() => {
-          if (!gesture.current) return;
-          gesture.current = null;
+        onPointerUp={e=>{
+          if(pointer.current!==e.pointerId)return;
+          gesture.current?.(e.clientX,e.clientY,true);
+          gesture.current=null;
+          setPanning(false);
+        }}
+        onLostPointerCapture={e=>{
+          if(pointer.current!==e.pointerId || !gesture.current)return;
+          gesture.current=null;
+          setDraft(null);
+          setPanning(false);
           marquee(null);
           display(dragOrigin.current);
         }}
@@ -1257,48 +1380,40 @@ function Workspace({
             >
               <svg width="1" height="1" className="cw-links">
                 <defs>
-                  <marker id={marker} markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                  <marker id={marker} markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" viewBox="0 0 8 8" refX="10" refY="4" orient="auto">
                     <path d="M0,0 L8,4 L0,8Z" fill="currentColor" />
                   </marker>
                 </defs>
                 {book.links.map((l, n) => {
-                  const a = byId(book, l.from),
-                    b = byId(book, l.to);
-                  const x = a.x + a.w / 2,
-                    y = a.y + a.h / 2,
-                    dx = b.x + b.w / 2 - x,
-                    dy = b.y + b.h / 2 - y;
-                  const t = Math.min(b.w / 2 / Math.abs(dx || 0.001), b.h / 2 / Math.abs(dy || 0.001));
+                  const points=paths[n]!, center=caption(points);
+                  const d="M"+points.map(p=>p.x+","+p.y).join(" L");
                   return (
-                    <g
-                      key={n}
-                      onPointerDown={(e) => {
-                        e.stopPropagation();
-                        choose([]);
-                        setEdge(n);
-                      }}
-                    >
-                      <line
-                        x1={x}
-                        y1={y}
-                        x2={x + dx * (1 - t)}
-                        y2={y + dy * (1 - t)}
-                        stroke="currentColor"
-                        strokeWidth={edge === n ? 3 : 2}
-                        strokeDasharray={l.dashed ? "6 4" : undefined}
-                        markerEnd={l.directed ? "url(#" + marker + ")" : undefined}
-                      />
-                      <text x={x + dx / 2} y={y + dy / 2 - 5} textAnchor="middle">
-                        {l.label || "Edit link"}
-                      </text>
+                    <g key={n} onPointerDown={e=>{
+                      e.stopPropagation();
+                      if(e.button===0){
+                        e.preventDefault();
+                        inspectLink(n);
+                      }
+                    }}>
+                      <path d={d} fill="none" stroke="transparent" strokeWidth={16/view.z} />
+                      <path className="cw-edge" d={d} fill="none" stroke="currentColor"
+                        strokeWidth={edge===n?3:2} strokeDasharray={l.dashed?"6 4":undefined}
+                        markerEnd={l.directed?"url(#"+marker+")":undefined} />
+                      {l.label && <text x={center.x} y={center.y-5} textAnchor="middle">{l.label}</text>}
                     </g>
                   );
                 })}
               </svg>
+              {draft && <svg width="1" height="1" className="cw-links cw-draft">
+                <line x1={draft.start.x} y1={draft.start.y} x2={draft.end.x} y2={draft.end.y}
+                  stroke="currentColor" strokeWidth="2" markerEnd={"url(#"+marker+")"}/>
+              </svg>}
               {board.map((i) => (
                 <article
                   key={i.id}
                   data-kind={i.kind}
+                  data-object={i.id}
+                  data-target={draft?.target===i.id}
                   data-selected={selected.includes(i.id)}
                   style={{ left: i.x, top: i.y, width: i.w, height: i.h }}
                   onPointerDown={(e) => {
@@ -1322,6 +1437,14 @@ function Workspace({
                     ⋮⋮ {i.kind === "File" && source(i) ? "Reference" : i.kind}
                   </button>
                   <div className="cw-content">{content(i)}</div>
+                  {sides.map(side=><button key={side} type="button" className="cw-port"
+                    data-side={side}
+                    style={{transform:"translate(-50%, -50%) scale("+Math.min(2,1/view.z)+")"}}
+                    title="Drag to another item or click for options"
+                    aria-label={"Connect from "+side+" of "+label(i)}
+                    onPointerDown={e=>beginLink(e,i,side)}
+                    onClick={e=>{if(e.detail===0)openTargets(i,side)}}
+                  />)}
                   <button
                     className="cw-size"
                     aria-label={"Resize " + label(i)}
@@ -1372,8 +1495,7 @@ function Workspace({
               aria-label="Links"
               value={edge}
               onChange={(e) => {
-                choose([]);
-                setEdge(+e.target.value);
+                inspectLink(+e.target.value);
               }}
             >
               <option value={-1}>Links</option>
@@ -1395,7 +1517,12 @@ function Workspace({
               Next stop {routeIndex + 1}/{book.route.length}
             </button>
           )}
-          <small>Drag to pan · Shift to select</small>
+          <small>{panMode ? "Drag anywhere · Esc to exit" : "Drag circles to connect"}</small>
+          <button aria-pressed={panMode} title="Pan anywhere (hold Space or drag with the middle mouse button)"
+            onClick={()=>{
+              setPanMode(!panMode);
+              area.current?.focus({preventScroll:true});
+            }}>Pan</button>
           <button aria-label="Zoom out" onClick={() => zoom(0.8)}>
             −
           </button>
