@@ -1,5 +1,5 @@
-import "./setup-dom.ts";
-import { afterEach, describe, expect, test } from "bun:test";
+import { GlobalRegistrator } from "./setup-dom.ts";
+import { beforeAll, afterEach, describe, expect, test } from "bun:test";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import {
   buildVisibleRows,
@@ -15,6 +15,11 @@ import {
   type ExplorerRoot,
   type OpenDocumentTab,
 } from "../src/explorer.ts";
+
+// Files share one process and surfaces.test.tsx unregisters the DOM globals when it finishes.
+beforeAll(() => {
+  if (!GlobalRegistrator.isRegistered) GlobalRegistrator.register();
+});
 
 afterEach(() => {
   cleanup();

@@ -1,4 +1,4 @@
-import "./setup-dom.ts";
+import { GlobalRegistrator } from "./setup-dom.ts";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import {
@@ -12,6 +12,11 @@ import {
 } from "../src/explorer.ts";
 import { CompositionWorkspace } from "../src/Workspace.tsx";
 import { connect, emptyBook, type Book } from "../src/composition.ts";
+
+// Files share one process and surfaces.test.tsx unregisters the DOM globals when it finishes.
+beforeAll(() => {
+  if (!GlobalRegistrator.isRegistered) GlobalRegistrator.register();
+});
 
 afterEach(() => {
   cleanup();

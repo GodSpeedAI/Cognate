@@ -1,5 +1,5 @@
-import "./setup-dom.ts";
-import { afterEach, describe, expect, test } from "bun:test";
+import { GlobalRegistrator } from "./setup-dom.ts";
+import { beforeAll, afterEach, describe, expect, test } from "bun:test";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { CodeView, MAX_HIGHLIGHT_LINE } from "../src/CodeView.tsx";
 import {
@@ -20,6 +20,11 @@ import { MAX_ITEMS, decode, emptyBook, encode, connect } from "../src/compositio
 import { NotebookShelf, localRoot } from "../src/notebook-client.ts";
 import { saveDeviceRevision } from "../src/Sources.tsx";
 import { CompositionWorkspace } from "../src/Workspace.tsx";
+
+// Files share one process and surfaces.test.tsx unregisters the DOM globals when it finishes.
+beforeAll(() => {
+  if (!GlobalRegistrator.isRegistered) GlobalRegistrator.register();
+});
 
 afterEach(() => {
   cleanup();
