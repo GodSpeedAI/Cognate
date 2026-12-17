@@ -5,7 +5,7 @@ import type { Highlight } from "./composition.ts";
 
 export type Passage = { source: Highlight; excerpt: string };
 export type FileSelection = { source: Highlight; text: string };
-export type ViewerRequest = { passage?: Passage | undefined };
+export type ViewerRequest = { passage?: Passage | undefined; path?:string; resource?:import("./composition.ts").Item["resource"] };
 type Insert = ((s: FileSelection) => void) | undefined;
 export async function revision(text: string) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -198,6 +198,7 @@ export function SourceReader({
 export function describe(h: Highlight, excerpt: string) {
   return JSON.stringify({
     source: h.path ?? h.sourceId ?? h.name,
+    environment: h.environmentId, root: h.rootId,
     file: h.name,
     revision: h.revision ?? h.modified ?? "unversioned",
     start: h.start,

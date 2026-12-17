@@ -6,14 +6,14 @@ for app in "$@"; do
   dest="$app/node_modules/@godspeedai/cognate-ui-astryx/src"
   test -f "$dest/index.tsx"
   manifest="$dest/../package.json"
-  jq '.exports["./notebooks"]="./src/notebooks.ts" | .exports["./composition"]="./src/Workspace.tsx"' "$manifest" > "$manifest.new"
+  jq '.exports["./notebooks"]="./src/notebooks.ts" | .exports["./composition"]="./src/Workspace.tsx" | .exports["./explorer"]="./src/explorer.ts"' "$manifest" > "$manifest.new"
   mv "$manifest.new" "$manifest"
-  for f in CodeView.tsx ResizeHandle.tsx PaneHeader.tsx Sources.tsx notebooks.ts notebook-client.ts composition.ts Workspace.tsx cobalt.ts composition-css.ts; do
+  for f in CodeView.tsx ResizeHandle.tsx PaneHeader.tsx Sources.tsx notebooks.ts notebook-client.ts composition.ts Workspace.tsx cobalt.ts composition-css.ts explorer-model.ts explorer-fs.ts explorer-pane.tsx explorer-css.ts explorer.ts; do
     cp "$src/$f" "$dest/$f.new" && mv "$dest/$f.new" "$dest/$f"
   done
   for f in index.tsx styles.ts; do
-    sed '/^export .*from "\.\/\(Workspace.tsx\|cobalt.ts\|composition-css.ts\)"/d' "$dest/$f" > "$dest/$f.new"
-    grep '^export .*from "\./\(Workspace.tsx\|cobalt.ts\|composition-css.ts\)"' "$src/$f" >> "$dest/$f.new"
+    sed '/^export .*from "\.\/\(Workspace.tsx\|cobalt.ts\|composition-css.ts\|explorer-css.ts\)"/d' "$dest/$f" > "$dest/$f.new"
+    grep '^export .*from "\./\(Workspace.tsx\|cobalt.ts\|composition-css.ts\|explorer-css.ts\)"' "$src/$f" >> "$dest/$f.new"
     mv "$dest/$f.new" "$dest/$f"
   done
 done

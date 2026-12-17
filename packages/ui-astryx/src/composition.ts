@@ -16,9 +16,10 @@ export const kinds = [
   "File",
 ] as const;
 export type Kind = (typeof kinds)[number];
-export type Highlight = {name:string; start:number; end:number; modified?:number; revision?:string; sourceId?:string; body?:string; path?:string};
+export type Highlight = {name:string; start:number; end:number; modified?:number; revision?:string; sourceId?:string; body?:string; rootId?:string; environmentId?:string; path?:string};
 export type Item = {
   highlight?: Highlight;
+  resource?: {rootId:string;environmentId:string};
   id: string;
   origin?: string;
   kind: Kind;
@@ -75,6 +76,7 @@ export function decode(raw: string): Book {
     );
     check([i.flowOnly, i.collapsed, i.checked].every((x) => x === undefined || typeof x === "boolean"));
     check(i.parent === undefined || typeof i.parent === "string");
+    if(i.resource!==undefined)check(i.kind==="File" && [i.resource.rootId,i.resource.environmentId].every(v=>typeof v==="string"&&!!v&&v.length<=512));
     if(i.kind === "Highlight") {
       const h=i.highlight;
       if(!h) throw Error("Missing highlight");
@@ -83,6 +85,7 @@ export function decode(raw: string): Book {
       check(h.modified===undefined || Number.isSafeInteger(h.modified));
       check(h.revision===undefined || (typeof h.revision==="string" && /^sha256:[a-f0-9]{64}$/.test(h.revision)));
       check(h.sourceId===undefined || (typeof h.sourceId==="string" && /^[a-z0-9-]{36}$/.test(h.sourceId)));
+      if(h.rootId!==undefined || h.environmentId!==undefined) check(!!h.path && [h.rootId,h.environmentId].every(id=>typeof id==="string" && id.length>0 && id.length<=512));
       if(h.path!==undefined) check(typeof h.path==="string" && !!h.path && h.body===undefined);
       else check(typeof h.body==="string" && h.end<=h.body.length && h.body.slice(h.start,h.end)===i.text);
     } else check(i.highlight===undefined);

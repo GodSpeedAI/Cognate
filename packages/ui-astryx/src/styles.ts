@@ -6,3 +6,4 @@ export function stylesheetPaths(): readonly string[] {
 }
 export { cobaltCss } from "./cobalt.ts";
 export { compositionCss } from "./composition-css.ts";
+export { explorerCss } from "./explorer-css.ts";

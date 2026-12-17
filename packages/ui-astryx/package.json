@@ -16,12 +16,14 @@
     "access": "public"
   },
   "files": [
-    "src"
+    "src",
+    "THIRD_PARTY_VSCODE.md"
   ],
   "exports": {
     ".": "./src/index.tsx",
     "./notebooks": "./src/notebooks.ts",
     "./composition": "./src/Workspace.tsx",
+    "./explorer": "./src/explorer.ts",
     "./styles": "./src/styles.ts"
   },
   "dependencies": {

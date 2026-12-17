@@ -32,7 +32,7 @@ type Props = {
   reveal?: (passage?:Passage)=>void;
   destination?: "main"|"right";
   setDestination?:(side:"main"|"right")=>void;
-  openFile?: (path: string) => void;
+  openFile?: (path: string,resource?: Item["resource"]) => void;
 };
 type Mode = "Freeform" | "Flow";
 const uid = () => crypto.randomUUID();
@@ -426,7 +426,7 @@ function Workspace({
     editing.current = "";
   }
 
-  function add(kind: Kind, text = "", image?: string, at?: { x: number; y: number }, from?: Item, origin?: string, highlight?:Highlight) {
+  function add(kind: Kind, text = "", image?: string, at?: { x: number; y: number }, from?: Item, origin?: string, highlight?:Highlight, resource?:Item["resource"]) {
     const id = uid();
     const n = current.current.items.filter((i) => !i.flowOnly).length % 8;
     const i: Item = {
@@ -437,6 +437,7 @@ function Workspace({
       x: at?.x ?? (44 - view.x) / view.z + (n % 2) * 254,
       y: at?.y ?? (44 - view.y) / view.z + Math.floor(n / 2) * 168,
       ...(highlight ? {highlight} : {}),
+      ...(resource?{resource}:{}),
       w: highlight ? 340 : 224,
       h: highlight ? 208 : kind === "File" && sources.some((s) => s.id === text) ? 240 : 144,
       flowOnly: flow,
@@ -748,7 +749,7 @@ function Workspace({
         <>
           {source(i)?.view ??
             (openFile && !i.text.startsWith("surface:") ? (
-              <button onClick={() => openFile(i.text)}>{i.text}</button>
+              <button onClick={() => openFile(i.text,i.resource)}>{i.text}</button>
             ) : (
               <span>Source unavailable • {i.text}</span>
             ))}
@@ -1065,7 +1066,7 @@ function Workspace({
                     ? "Explain this exploratory item and suggest revised wording:"
                     : "Explain the relationships between these exploratory items:") +
                     "\n" +
-                    active.map((i) => key+"#"+i.id + " • " + (i.highlight ? describe(i.highlight,i.text) : i.text)).join("\n"),
+                    active.map((i) => key+"#"+i.id + " • " + (i.highlight ? describe(i.highlight,i.text) : i.resource?JSON.stringify({...i.resource,path:i.text}):i.text)).join("\n"),
                   active.map((i) => ({ surfaceId: key, refId: i.id })),
                 )
               }
@@ -1156,10 +1157,19 @@ function Workspace({
           if (file) void importImage(file);
           else if ((path && openFile) || sources.some((s) => s.id === ref)) {
             const r = e.currentTarget.getBoundingClientRect();
+            let resource: Item["resource"];
+            const raw = e.dataTransfer.getData("application/x-godspeed-explorer-item");
+            if(path && raw) {
+              try {
+                const data = JSON.parse(raw);
+                if(data.path!==path || ![data.rootId,data.environmentId].every(v=>typeof v==="string"&&!!v&&v.length<=512))return;
+                resource={rootId:data.rootId,environmentId:data.environmentId};
+              } catch {return}
+            }
             add("File", path && openFile ? path : ref, undefined, {
               x: (e.clientX - r.left - view.x) / view.z,
               y: (e.clientY - r.top - view.y) / view.z,
-            });
+            },undefined,undefined,undefined,resource);
           }
         }}
       >
@@ -1393,7 +1403,8 @@ function Workspace({
           <button aria-label="Zoom in" onClick={() => zoom(1.25)}>
             +
           </button>
-          <button onClick={() => fit(active.length ? active : board)}>{active.length ? "Fit selection" : "Fit all"}</button>
+          {active.length>0 && <button onClick={() => fit(active)}>Fit selection</button>}
+          <button onClick={() => fit(board)}>Fit all</button>
         </div>
       )}
       {image && (
