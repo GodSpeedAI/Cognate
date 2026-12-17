@@ -1,5 +1,5 @@
 import { GlobalRegistrator } from "./setup-dom.ts";
-import { beforeAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, afterEach, describe, expect, test } from "bun:test";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { CodeView, MAX_HIGHLIGHT_LINE } from "../src/CodeView.tsx";
 import {
@@ -22,8 +22,15 @@ import { saveDeviceRevision } from "../src/Sources.tsx";
 import { CompositionWorkspace } from "../src/Workspace.tsx";
 
 // Files share one process and surfaces.test.tsx unregisters the DOM globals when it finishes.
+// Whoever re-registers them also unregisters them, so they do not leak into later files either.
+let registeredHere = false;
 beforeAll(() => {
-  if (!GlobalRegistrator.isRegistered) GlobalRegistrator.register();
+  if (GlobalRegistrator.isRegistered) return;
+  GlobalRegistrator.register();
+  registeredHere = true;
+});
+afterAll(async () => {
+  if (registeredHere) await GlobalRegistrator.unregister();
 });
 
 afterEach(() => {
