@@ -27,8 +27,8 @@
     "./styles": "./src/styles.ts"
   },
   "dependencies": {
-    "@astryxdesign/core": "0.7.26",
-    "@astryxdesign/theme-neutral": "0.7.26",
+    "@astryxdesign/core": "0.7.28",
+    "@astryxdesign/theme-neutral": "0.7.28",
     "@godspeedai/cognate-client": "workspace:*",
     "@godspeedai/cognate-events": "workspace:*",
     "@godspeedai/cognate-kernel-api": "workspace:*",
