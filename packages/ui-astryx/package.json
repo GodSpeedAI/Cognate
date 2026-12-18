@@ -16,15 +16,19 @@
     "access": "public"
   },
   "files": [
-    "src"
+    "src",
+    "THIRD_PARTY_VSCODE.md"
   ],
   "exports": {
     ".": "./src/index.tsx",
+    "./notebooks": "./src/notebooks.ts",
+    "./composition": "./src/Workspace.tsx",
+    "./explorer": "./src/explorer.ts",
     "./styles": "./src/styles.ts"
   },
   "dependencies": {
-    "@astryxdesign/core": "0.6.3",
-    "@astryxdesign/theme-neutral": "0.6.3",
+    "@astryxdesign/core": "0.7.28",
+    "@astryxdesign/theme-neutral": "0.7.28",
     "@godspeedai/cognate-client": "workspace:*",
     "@godspeedai/cognate-events": "workspace:*",
     "@godspeedai/cognate-kernel-api": "workspace:*",

@@ -35,7 +35,10 @@ for (const tgz of tarballs) {
     const shipsTemplates = pkg.files?.join(",") === "src,templates";
     // Packages that validate against vendored contract schemas (runtime-api, realitytrace) also ship schemas/.
     const shipsSchemas = pkg.files?.join(",") === "src,schemas";
-    if (!pkg.files || (pkg.files.join(",") !== "src" && !shipsTemplates && !shipsSchemas)) problems.push(`files field is ${JSON.stringify(pkg.files)}, expected ["src"], ["src","templates"] or ["src","schemas"]`);
+    // ui-astryx ships its MIT attribution notice next to src/.
+    const shipsThirdPartyNotice = pkg.files?.join(",") === "src,THIRD_PARTY_VSCODE.md";
+    if (!pkg.files || (pkg.files.join(",") !== "src" && !shipsTemplates && !shipsSchemas && !shipsThirdPartyNotice)) problems.push(`files field is ${JSON.stringify(pkg.files)}, expected ["src"], ["src","templates"], ["src","schemas"] or ["src","THIRD_PARTY_VSCODE.md"]`);
+    if (shipsThirdPartyNotice && !existsSync(join(tmp, "package", "THIRD_PARTY_VSCODE.md"))) problems.push("THIRD_PARTY_VSCODE.md not shipped");
     if (shipsSchemas && !readdirSync(join(tmp, "package", "schemas")).some((f) => f.endsWith(".json"))) problems.push("schemas/ not shipped");
     if (shipsTemplates && !existsSync(join(tmp, "package", "templates", "starter", "common", "_gitignore"))) problems.push("templates/starter not shipped");
     if (!existsSync(join(tmp, "package", "LICENSE"))) problems.push("LICENSE not shipped");

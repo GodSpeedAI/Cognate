@@ -98,3 +98,25 @@ Without those stylesheets the components render and function, but not with Astry
 ## License
 
 Apache-2.0
+
+## Exploratory composition
+
+`CompositionWorkspace` is exported from the package and the `/composition` subpath. Serve `cobaltCss` and `compositionCss` from `/styles` in the application's stylesheet. Pass a stable local scope and only sources the current observer is entitled to see. Trusted host React views are resolved by ID. Source views are never serialized. Local edits are presentation state and do not dispatch runtime operations. Agent text requires explicit review and retains its source identifier.
+
+The current implementation targets a single operator per local browser profile. Keep it out of shared profiles. A named notebook contains a material list, Freeform placements and exploratory links, a route and ordered Flow references. Split panes share one book and undo history. Navigation is independent. Uploaded images are snapshots and count toward browser storage limits. Ordinary file references keep the workspace path. This feature is not a synchronization or settlement service.
+
+Before publication use `bash packages/ui-astryx/stage-composition.sh ../Horizon ../cognate-workbench` from Cognate with disposable consumer installs only. See Workbench's `scripts/composition.md` for a full integration run.
+
+### Secondary panes and source excerpts
+
+The composition entry point exports Workbench’s `PaneHeader`, `ResizeHandle`, `CodeView`, the shared `SourceReader` and `useDeviceFiles`. Keep the device hook mounted above any conditional tab portal. Keep handles in memory. These objects convey a browser-mediated file choice and must never be serialized into notebook data, provided by a model or substituted for host access checks.
+
+Wire `reveal` to the host Files tab and pass a fresh `fileSelection` with a consume callback for each insert. The active split pane receives the excerpt. The existing Highlight stores the captured text, a half-open UTF-16 range and a SHA-256 digest over the text representation. Browser device text normalizes newlines to LF. Workbench tree references retain their workspace path. Device excerpts attach the full read-only text revision for offline examination, as indicated before insertion. A notebook can therefore contain sensitive source text beyond the selected passage. Discuss serializes only the selected passage and locator. A digest detects change, it does not attest source authenticity.
+
+Reader preserves the current edit draft and displays the saved revision. A save checks the original decoded bytes again after acquiring write permission, writes through the selected handle and reads back the result. This is optimistic conflict protection. The browser offers no atomic compare-and-swap against other programs. Revert discards the in-memory draft. Access to a workspace tree or a saved attachment never grants disk write permission.
+
+## File Explorer
+
+Import ExplorerPane and the ExplorerFsPort types from the explorer subpath and include explorerCss from styles. The host passes authenticated roots, a provider and a stable persistenceKey scoped by the current workspace and execution environment. Declare only actual provider capabilities. Read-only workspace resources stay read-only regardless of device permission. The pane owns tab order, tree navigation, a virtualized viewport and in-memory drafts. Keep it mounted across shell tab changes. It uses the shared SourceReader and CodeView. Opening a scoped passage requires the matching root and environment. Device folder handles live only for this session.
+
+The browser provider asks for read access on mount and write access on the first mutation. It supports creating, copying, saving and removing files and creating or removing empty directories. It deliberately does not implement a move by recursively copying and deleting the source. Restore content through the provider, never from the tab metadata cache. See THIRD_PARTY_VSCODE.md for upstream references and the MIT notice.
