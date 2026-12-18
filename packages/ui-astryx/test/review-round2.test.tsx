@@ -14,7 +14,7 @@ import {
   type ExplorerEntry,
   type ExplorerFsPort,
 } from "../src/explorer.ts";
-import { createCommitGate, newDraft, retireSaved, SessionStore, typeInto } from "../src/explorer-session.ts";
+import { createWorkspaceModel, reduce, tabsOf, WorkspaceStore, type WorkspaceModel } from "../src/explorer-workspace-model.ts";
 
 let registeredHere = false;
 beforeAll(() => {
@@ -180,80 +180,85 @@ describe("mechanism B: adapter mutations have one owner", () => {
   });
 });
 
-describe("mechanism A: pane state has one owner", () => {
+describe("mechanism A: pane state has one owner (the workspace model)", () => {
+  const ENV = "local";
+  const base = (p: string, env = ENV, root = "r") => ({ id: `${env}::${root}::${p}`, environmentId: env, rootId: root, rootName: root, path: p, name: p });
+  const content = (text: string, version: string) => ({ size: text.length, text, binary: false, truncated: false, version });
+  /** A scope with one loaded tab. */
+  function loaded(scope: string, p: string, text: string, version: string, env = ENV, root = "r"): WorkspaceModel {
+    let m = reduce(createWorkspaceModel(scope), { t: "Open", scope, tab: base(p, env, root), reload: true, limit: 24 });
+    m = reduce(m, { t: "ReadStarted", scope, id: base(p, env, root).id });
+    return reduce(m, { t: "ReadDone", scope, id: base(p, env, root).id, token: m.clock, data: content(text, version) });
+  }
+
   test("1i: a draft is one value; reverting removes its baseline and the next edit captures the displayed version", () => {
-    const d1 = newDraft("typed", "v1");
-    const typed = typeInto(d1, "typed more", "v2");
-    expect(typed.rev).toBe(d1.rev);
-    expect(typed.base).toBe("v1");
-    // Revert deletes the entry. Nothing else remembers v1.
-    const afterRevert: Record<string, typeof d1> = {};
-    const d2 = typeInto(afterRevert["f"], "again", "v2");
-    expect(d2.base).toBe("v2");
-    expect(d2.rev).toBeGreaterThan(d1.rev);
+    const id = base("f").id;
+    let m = loaded("A", "f", "orig", "v1");
+    m = reduce(m, { t: "Edit", scope: "A", id, text: "typed" });
+    const d1 = tabsOf(m)[0]!.draft!;
+    m = reduce(m, { t: "Edit", scope: "A", id, text: "typed more" });
+    expect(tabsOf(m)[0]!.draft).toEqual({ ...d1, text: "typed more" });
+    m = reduce(m, { t: "Revert", scope: "A", id });
+    expect(tabsOf(m)[0]!.draft).toBeUndefined();
+    m = reduce(m, { t: "Edit", scope: "A", id, text: "again" });
+    expect(tabsOf(m)[0]!.draft!.rev).toBeGreaterThan(d1.rev);
+    expect(tabsOf(m)[0]!.draft!.base).toBe("v1");
   });
 
   test("1p: a save retires exactly the edit session it saved, never a newer draft", () => {
-    const saved = newDraft("one", "v1");
-    const newer = newDraft("two", "v2");
-    expect(retireSaved({ f: newer }, "f", saved, "v3")).toEqual({ f: newer });
-    expect(retireSaved({ f: saved }, "f", saved, "v3")).toEqual({});
+    const id = base("f").id;
+    let m = loaded("A", "f", "orig", "v1");
+    m = reduce(m, { t: "Edit", scope: "A", id, text: "one" });
+    m = reduce(m, { t: "SaveStarted", scope: "A", id });
+    const rev = tabsOf(m)[0]!.saving!.rev;
     // Typed while the save was in flight: kept, and based on the saved version from now on.
-    const typedMore = typeInto(saved, "one!", "v9");
-    expect(retireSaved({ f: typedMore }, "f", saved, "v3")).toEqual({ f: { ...typedMore, base: "v3" } });
+    m = reduce(m, { t: "Edit", scope: "A", id, text: "one!" });
+    m = reduce(m, { t: "SaveDone", scope: "A", id, rev, version: "v3" });
+    expect(tabsOf(m)[0]).toMatchObject({ draft: { text: "one!", base: "v3" }, data: { text: "one", version: "v3" } });
+    // A save of an older session finds nothing to retire.
+    const stale = reduce(m, { t: "SaveDone", scope: "A", id, rev: rev + 99, version: "v9" });
+    expect(stale).toBe(m);
   });
 
-  test("1p/1I: parked sessions keep drafts per scope and device tabs with their handles; a late save finds its draft wherever it is", () => {
-    const store = new SessionStore();
-    const handle = dirOf(folder(), false);
-    const tab = { id: "device::m::a.txt", environmentId: "device", rootId: "m", rootName: "m", path: "a.txt", name: "a.txt", data: { size: 1, text: "old", binary: false, truncated: false, version: "v1" } };
-    const dev: ExplorerRoot = { id: "m", name: "m", environmentId: "device", capabilities: FULL_LOCAL_CAPABILITIES };
-    const A = newDraft("draft A", "v1");
-    store.park("A", { drafts: { [tab.id]: A }, tabs: [tab], roots: [dev], handles: new Map([["m", handle]]) });
-    // Scope B has its own draft for the same resource id.
-    const B = newDraft("draft B", "v7");
-    store.park("B", { drafts: { [tab.id]: B }, tabs: [{ ...tab, environmentId: "local" }], roots: [], handles: new Map() });
-    // A's save lands while B is shown: B's draft and baseline are untouched, A's is retired in its own session.
-    store.retireParked("A", tab.id, A, "v2", "draft A");
-    expect(store.get("B").drafts[tab.id]).toBe(B);
-    expect(store.get("A").drafts[tab.id]).toBeUndefined();
-    const back = store.enter("A", new Set());
-    expect(back.device).toHaveLength(1);
-    expect(back.device[0]!.handle).toBe(handle);
-    expect(back.device[0]!.tab.data?.text).toBe("draft A");
-    expect(back.drafts).toEqual({});
-    // Coming back to B restores B's draft with its own baseline.
-    expect(store.enter("B", new Set([tab.id])).drafts[tab.id]).toBe(B);
+  test("1p/1I: scopes keep their own drafts and mounted-folder tabs; a late save lands in its own scope only", () => {
+    const dev = base("a.txt", "device", "m");
+    let m = loaded("A", "a.txt", "old", "v1", "device", "m");
+    m = reduce(m, { t: "Edit", scope: "A", id: dev.id, text: "draft A" });
+    m = reduce(m, { t: "SaveStarted", scope: "A", id: dev.id });
+    const rev = tabsOf(m, "A")[0]!.saving!.rev;
+    m = reduce(m, { t: "SwitchScope", to: "B", initial: [base("a.txt")] });
+    m = reduce(m, { t: "ReadStarted", scope: "B", id: base("a.txt").id });
+    m = reduce(m, { t: "ReadDone", scope: "B", id: base("a.txt").id, token: m.clock, data: content("b text", "v7") });
+    m = reduce(m, { t: "Edit", scope: "B", id: base("a.txt").id, text: "draft B" });
+    const b = m.scopes.get("B");
+    m = reduce(m, { t: "SaveDone", scope: "A", id: dev.id, rev, version: "v2" });
+    expect(m.scopes.get("B")).toBe(b);
+    expect(tabsOf(m, "A")[0]).toMatchObject({ draft: undefined, data: { text: "draft A", version: "v2" } });
+    expect(tabsOf(m, "B")[0]!.draft).toMatchObject({ text: "draft B", base: "v7" });
   });
 
-  test("1I: a dirty device tab is restored with its handle after switching scope and back", () => {
-    const store = new SessionStore();
-    const handle = dirOf(folder(), false);
-    const tab = { id: "device::m::a.txt", environmentId: "device", rootId: "m", rootName: "m", path: "a.txt", name: "a.txt", data: { size: 1, text: "old", binary: false, truncated: false, version: "v1" } };
-    const dev: ExplorerRoot = { id: "m", name: "m", environmentId: "device", capabilities: FULL_LOCAL_CAPABILITIES };
-    const d = newDraft("edited", "v1");
-    store.park("A", { drafts: { [tab.id]: d }, tabs: [tab], roots: [dev], handles: new Map([["m", handle]]) });
-    store.park("B", { drafts: {}, tabs: [], roots: [], handles: new Map() });
-    const back = store.enter("A", new Set());
-    expect(back.device.map((e) => e.handle)).toEqual([handle]);
-    expect(back.drafts[tab.id]).toBe(d);
-    // A clean tab is not kept.
-    store.park("A", { drafts: {}, tabs: [tab], roots: [dev], handles: new Map([["m", handle]]) });
-    expect(store.enter("A", new Set()).device).toEqual([]);
+  test("1I: a dirty device tab is restored with its draft after switching scope and back", () => {
+    const dev = base("a.txt", "device", "m");
+    let m = loaded("A", "a.txt", "old", "v1", "device", "m");
+    m = reduce(m, { t: "Edit", scope: "A", id: dev.id, text: "edited" });
+    m = reduce(reduce(m, { t: "SwitchScope", to: "B" }), { t: "SwitchScope", to: "A" });
+    expect(tabsOf(m, "A")[0]).toMatchObject({ id: dev.id, draft: { text: "edited", base: "v1" } });
   });
 
-  test("1M/1e: the commit gate drops results from another scope or an earlier epoch, including errors", () => {
-    const gate = createCommitGate("A");
-    const t = gate.ticket();
-    const log: string[] = [];
-    expect(gate.commit(t, () => log.push("same"))).toBe(true);
-    gate.enter("B");
-    expect(gate.commit(t, () => log.push("late A error"))).toBe(false);
-    gate.enter("A");
-    // Back in A, but a new epoch: an A result from before still does not apply.
-    expect(gate.commit(t, () => log.push("A after A-B-A"))).toBe(false);
-    expect(gate.commit(gate.ticket(), () => log.push("fresh"))).toBe(true);
-    expect(log).toEqual(["same", "fresh"]);
+  test("1M/1e: results addressed to a scope never reach another scope, whichever is shown, including errors", () => {
+    const store = new WorkspaceStore("A", [base("f")]);
+    const token = store.begin({ t: "RefreshStarted", scope: "A", id: base("f").id });
+    store.dispatch({ t: "SwitchScope", to: "B", initial: [base("f")] });
+    const b = store.getSnapshot().scopes.get("B");
+    store.dispatch({ t: "ReadFailed", scope: "A", id: base("f").id, token: token!, message: "ENOENT: no such file" });
+    expect(store.getSnapshot().scopes.get("B")).toBe(b);
+    // The ticket of a visit is not valid after leaving and coming back.
+    store.dispatch({ t: "SwitchScope", to: "A" });
+    const t = store.ticket();
+    store.dispatch({ t: "SwitchScope", to: "B" });
+    store.dispatch({ t: "SwitchScope", to: "A" });
+    expect(store.current(t)).toBe(false);
+    expect(store.commit(store.ticket(), () => {})).toBe(true);
   });
 });
 

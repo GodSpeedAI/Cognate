@@ -148,11 +148,13 @@ const inRoot = (t: OpenDocumentTab, environmentId: string, rootId: string) => t.
 export function moveBlock(m: WorkspaceModel, scope: ScopeKey, environmentId: string, rootId: string, from: string, to: string): string | undefined {
   const f = normalizeRelPath(from);
   const d = normalizeRelPath(to);
-  for (const t of tabsOf(m, scope)) {
-    if (!inRoot(t, environmentId, rootId)) continue;
-    if (under(t.path, f) && holdsWork(t)) return "Save or revert the affected drafts first.";
-    if (under(t.path, d) && t.saving) return `Save or revert ${t.name} first.`;
-  }
+  const tabs = tabsOf(m, scope).filter((t) => inRoot(t, environmentId, rootId));
+  for (const t of tabs) if (under(t.path, f) && holdsWork(t)) return "Save or revert the affected drafts first.";
+  // A destination tab with work of its own is never replaced: the user resolves it first. Edits made after this
+  // check, while the provider works, are kept at commit time instead (see `applyMove`).
+  const landing = new Set<string>([d]);
+  for (const t of tabs) if (under(t.path, f)) landing.add(t.path === f ? d : joinRelPath(d, t.path.slice(f ? f.length + 1 : 0)));
+  for (const t of tabs) if (!under(t.path, f) && landing.has(t.path) && holdsWork(t)) return `Save or revert ${t.name} first.`;
   return undefined;
 }
 
