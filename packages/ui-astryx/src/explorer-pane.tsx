@@ -1373,7 +1373,12 @@ export function ExplorerPane({
         });
       } catch (e) {
         store.dispatch({ t: "SaveFailed", scope, id: tab.id, rev: saving.rev, message: errText(e) });
-        store.commit(ticket, () => setOpError(errText(e)));
+        store.commit(ticket, () => {
+          // The open document states its own failed save. The pane speaks only when that document is not the one shown.
+          const left = store.getSnapshot().scopes.get(scope);
+          if (left?.activeTabId === tab.id && left.tabs.some((t) => t.id === tab.id && t.saveError)) return;
+          setOpError(`Could not save ${tab.name}: ${errText(e)}`);
+        });
       }
     },
     [rootByKey, fs, flashNotice, store],

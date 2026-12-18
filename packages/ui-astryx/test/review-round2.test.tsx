@@ -445,6 +445,28 @@ describe("mechanism A: pane level", () => {
     await click(ui.getByRole("button", { name: "Save" }));
     expect(fs.writes.at(-1)!.expected).toBe("v:  one");
   });
+
+  test("a failed save is stated once: on its document when shown, by name on the pane when another tab is", async () => {
+    const failing = async (shown: boolean) => {
+      const fs = paneFs({ "n.txt": "one", "o.txt": "other" });
+      let fail!: () => void;
+      fs.write = () => new Promise((_, reject) => { fail = () => reject(new Error("File changed on disk.")); });
+      persisted("S", ["n.txt", "o.txt"], "n.txt");
+      const ui = render(<ExplorerPane roots={[writable]} fs={fs} active persistenceKey="S" />);
+      await flush();
+      await click(ui.getByRole("button", { name: "Edit" }));
+      await typeText(ui);
+      await click(ui.getByRole("button", { name: "Save" }));
+      if (!shown) await click(ui.getByRole("tab", { name: /o\.txt/ }));
+      await act(async () => { fail(); await sleep(15); });
+      const alerts = ui.getAllByRole("alert").map((a) => a.textContent);
+      ui.unmount();
+      localStorage.clear();
+      return alerts;
+    };
+    expect(await failing(true)).toEqual(["Save failed: File changed on disk."]);
+    expect(await failing(false)).toEqual([expect.stringContaining("Could not save n.txt: File changed on disk.")]);
+  });
 });
 
 describe("mechanism B: pane level", () => {
