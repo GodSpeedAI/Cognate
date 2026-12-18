@@ -182,14 +182,18 @@ export class NotebookShelf {
       else this.setItem(key, this.rows.get(key)!.raw);
     }
   }
-  /** Explicit recovery: replace the server copy with this browser's draft. */
+  /**
+   * Explicit recovery: replace the server copy with this browser's draft. The command carries the precondition the
+   * user acted on: the conflict revision on screen when the button was pressed. If reconciliation replaced that
+   * conflict before the command runs, the newer conflict is kept and another request is needed.
+   */
   overwrite() {
-    for (const key of [...this.conflicts.keys()])
+    for (const [key, shown] of [...this.conflicts])
       void this.enqueue(key, async () => {
-        // Decided when it runs: an earlier queued operation may already have settled the conflict.
         const server = this.conflicts.get(key);
         const row = this.rows.get(key);
-        if (!server || !row) return;
+        // Decided when it runs: an earlier queued operation may already have settled or replaced the conflict.
+        if (!server || !row || server.version !== shown.version) return;
         this.conflicts.delete(key);
         this.errors.delete(key);
         row.version = server.version;

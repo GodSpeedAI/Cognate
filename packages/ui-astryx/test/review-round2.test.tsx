@@ -44,9 +44,11 @@ function dirOf(node: Node & { kind: "directory" }, ci: boolean, hooks: Hooks = {
     for (const k of node.children.keys()) if (ci ? k.toLowerCase() === name.toLowerCase() : k === name) return k;
     return undefined;
   };
-  const fileOf = (key: string, n: Node & { kind: "file" }): BrowserFileHandle => ({
+  const fileOf = (key: string, n: Node & { kind: "file" }): BrowserFileHandle & { node: Node } => ({
     kind: "file",
     name: key,
+    node: n,
+    isSameEntry: async (other: BrowserFileHandle) => (other as unknown as { node: Node }).node === n,
     getFile: async () => new File([n.data as BlobPart], key),
     createWritable: async () => {
       await hooks.createWritable?.(key);
@@ -149,6 +151,30 @@ describe("mechanism B: adapter mutations have one owner", () => {
     }));
     await expect(fs2.createFile!(root, "b.txt", "x")).rejects.toThrow(/disk full.*may remain/);
     expect(stuck.children.has("b.txt")).toBe(true);
+  });
+
+  test("4Z0y: a failed create never removes an entry another writer put at the name; it reports that the file may remain", async () => {
+    const top = folder();
+    const fs = createBrowserDirectoryFs(() => dirOf(top, false, {
+      createWritable: async () => {
+        top.children.set("n.txt", file("another writer's file"));
+        throw new Error("disk full");
+      },
+    }));
+    await expect(fs.createFile!(root, "n.txt", "x")).rejects.toThrow(/disk full.*may remain/);
+    expect(text(top.children.get("n.txt"))).toBe("another writer's file");
+  });
+
+  test("9D-3: rollback uses the parent handle captured at create time, so a lost parent lookup keeps the write error", async () => {
+    const top = folder({ sub: folder() });
+    const fs = createBrowserDirectoryFs(() => dirOf(top, false, {
+      createWritable: async () => {
+        // From here on the parent can no longer be looked up by path.
+        top.children.delete("sub");
+        throw new Error("disk full");
+      },
+    }));
+    await expect(fs.createFile!(root, "sub/n.txt", "x")).rejects.toThrow("disk full");
   });
 
   test("1B: a file with a bare CR is refused before the writable is opened; LF and CRLF files stay writable", async () => {
@@ -278,18 +304,35 @@ type PaneFs = ExplorerFsPort & {
   readGate?: (() => Promise<void>) | undefined;
   listGate?: Promise<void> | undefined;
   createError?: Error | undefined;
+  /** A failed create still leaves its file behind, as a provider that cannot clean up would. */
+  leaveFileOnError?: boolean | undefined;
+  listed: { rel: string; names: string[] }[];
 };
 function paneFs(files: Record<string, string>): PaneFs {
   const version = (rel: string) => "v:" + files[rel];
   const fs: PaneFs = {
     files,
     lists: 0,
+    listed: [],
     writes: [],
     async list(_r, rel) {
       fs.lists++;
       if (fs.listGate) await fs.listGate;
       const out: ExplorerEntry[] = [];
       for (const p of Object.keys(files)) if ((p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "") === rel) out.push({ name: p.split("/").pop()!, path: p, kind: "file" });
+      // Folders that hold files below this level, so nested fixtures have a row to open.
+      const prefix = rel ? rel + "/" : "";
+      const seen = new Set<string>();
+      for (const p of Object.keys(files)) {
+        if (!p.startsWith(prefix)) continue;
+        const rest = p.slice(prefix.length);
+        const dir = rest.split("/")[0]!;
+        if (rest.includes("/") && !seen.has(dir)) {
+          seen.add(dir);
+          out.push({ name: dir, path: prefix + dir, kind: "directory" });
+        }
+      }
+      fs.listed.push({ rel, names: out.map((e) => e.name) });
       return { entries: out };
     },
     async read(_r, rel) {
@@ -299,7 +342,10 @@ function paneFs(files: Record<string, string>): PaneFs {
       return { size: t.length, text: t, binary: false, truncated: false, version: version(rel) };
     },
     async createFile(_r, rel) {
-      if (fs.createError) throw fs.createError;
+      if (fs.createError) {
+        if (fs.leaveFileOnError) files[rel] = "";
+        throw fs.createError;
+      }
       files[rel] = "";
     },
     async rename(_r, from, to) {
@@ -401,17 +447,35 @@ describe("mechanism A: pane level", () => {
 });
 
 describe("mechanism B: pane level", () => {
-  test("07: a failed New File refreshes its parent so a leftover is visible", async () => {
-    const fs = paneFs({});
+  test("07/9D_b: a failed New File in a nested folder lists that folder again, and the leftover file appears under it", async () => {
+    const fs = paneFs({ "sub/x.txt": "1", "top.txt": "2" });
     fs.createError = new Error("disk full. The incomplete file may remain");
+    fs.leaveFileOnError = true;
     const ui = render(<ExplorerPane roots={[writable]} fs={fs} active />);
     await flush();
-    const before = fs.lists;
+    await act(async () => { fireEvent.contextMenu(ui.getByTitle("sub")); await sleep(10); });
+    await click(ui.getByRole("menuitem", { name: /^New File/ }));
+    fs.listed.length = 0;
+    await submitName(ui, "New file name", "left.txt");
+    // The affected folder is listed again (not just the root), and the leftover is in that listing and on screen.
+    expect(fs.listed.some((l) => l.rel === "sub" && l.names.includes("left.txt"))).toBe(true);
+    expect(fs.listed.every((l) => l.rel !== "" || !l.names.includes("left.txt"))).toBe(true);
+    expect(ui.container.textContent).toContain("may remain");
+    expect(ui.getAllByTitle(/left\.txt/).length).toBeGreaterThan(0);
+  });
+
+  test("9D_J: New File at the tab limit says the file was created but could not be opened", async () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 24; i++) files[`f${i}.txt`] = String(i);
+    const fs = paneFs(files);
+    persisted("A", Object.keys(files));
+    const ui = render(<ExplorerPane roots={[writable]} fs={fs} active persistenceKey="A" />);
+    await flush();
     await act(async () => { fireEvent.contextMenu(ui.getByTitle("w")); await sleep(10); });
     await click(ui.getByRole("menuitem", { name: /^New File/ }));
-    await submitName(ui, "New file name", "a.txt");
-    expect(fs.lists).toBeGreaterThan(before + 0);
-    expect(ui.container.textContent).toContain("may remain");
+    await submitName(ui, "New file name", "extra.txt");
+    expect(fs.files["extra.txt"]).toBe("");
+    expect(ui.container.textContent).toMatch(/Created extra\.txt, but it could not be opened/);
   });
 
   test("1W: renaming onto a retained deleted tab retires it so ids stay unique; a dirty destination is refused", async () => {

@@ -137,6 +137,8 @@ class Sim {
   bases = new Map<string, Set<string | undefined>>();
   /** The newest version this scope saved for a tab, with the identity of the file it wrote. */
   lastSaved = new Map<string, { version: number; fid: number }>();
+  /** The newest listing token started per (scope|dir); entering a scope forgets its own. */
+  listLatest = new Map<string, number>();
 
   constructor() {
     for (const p of FILES) this.fs.put(p, `init ${p}`, "ext");
@@ -305,6 +307,7 @@ class Sim {
     const to = SCOPES[i % SCOPES.length]!;
     if (to === this.active) return;
     this.dispatch({ t: "SwitchScope", to });
+    for (const k of [...this.listLatest.keys()]) if (k.startsWith(`${String(to)}|`)) this.listLatest.delete(k);
     this.ensureReads(to);
     this.list(to, "");
   }
@@ -312,7 +315,15 @@ class Sim {
     const token = this.begin({ t: "ListStarted", scope, dir: idOf(dir) });
     if (token === undefined) return;
     const entries = this.fs.list(dir);
-    this.pending.push(() => void this.dispatch({ t: "ListDone", scope, dir: idOf(dir), token, entries, truncated: false }));
+    const key = `${String(scope)}|${dir}`;
+    this.listLatest.set(key, token);
+    this.pending.push(() => {
+      const before = this.model.scopes.get(scope)?.dirs[idOf(dir)];
+      this.dispatch({ t: "ListDone", scope, dir: idOf(dir), token, entries, truncated: false });
+      // 9D_H: only the newest listing started for a directory, in the visit it started in, may apply.
+      const after = this.model.scopes.get(scope)?.dirs[idOf(dir)];
+      if (this.listLatest.get(key) !== token && after !== before) throw new Error(`a superseded listing of "${dir}" was applied to ${String(scope)}`);
+    });
   }
   extWrite(i: number) {
     const files = [...this.fs.files.keys()];
@@ -351,10 +362,17 @@ class Sim {
       }
     }
     // 2. Nothing typed is lost unless it was saved or equals what the tab displays.
-    for (const e of this.ledger.values()) {
+    for (const [key, e] of [...this.ledger]) {
       const tabs = tabsOf(this.model, e.scope);
-      const held = tabs.some((t) => t.draft?.rev === e.rev && t.draft.text === e.text);
-      const displayed = tabs.some((t) => t.draft?.rev === e.rev && t.data?.text === e.text);
+      const mine = tabs.find((t) => t.draft?.rev === e.rev);
+      // A draft that equals its document with no save in flight holds nothing: it is resolved.
+      if (mine && mine.draft!.text === mine.data?.text && !mine.saving) {
+        this.ledger.delete(key);
+        continue;
+      }
+      const held = mine?.draft?.text === e.text;
+      // Text equal to what a tab displays is not a loss: nothing differs from the document.
+      const displayed = tabs.some((t) => t.data?.text === e.text);
       if (!held && !displayed) throw new Error(`typed text "${e.text}" (rev ${e.rev}, scope ${String(e.scope)}) was lost`);
     }
     // 6. A failed save stays visible on its draft until edit, revert or another save.
@@ -400,14 +418,24 @@ class Sim {
 }
 
 type Cmd = { k: string; a: number; b: number };
-const KINDS = ["open", "open", "open", "edit", "edit", "editSame", "revert", "save", "save", "refresh", "deliver", "deliver", "deliver", "extWrite", "extDelete", "extCreate", "move", "move", "del", "switch", "list", "close"] as const;
+const KINDS = ["open", "open", "open", "reload", "reload", "edit", "edit", "editSame", "revert", "save", "save", "refresh", "deliver", "deliver", "deliver", "extWrite", "extDelete", "extCreate", "move", "move", "del", "switch", "list", "close"] as const;
 const cmdArb: fc.Arbitrary<Cmd> = fc.record({ k: fc.constantFrom(...KINDS), a: fc.nat(1000), b: fc.nat(1000) });
 
 function run(cmds: readonly Cmd[]) {
+  try {
+    runInner(cmds);
+  } catch (e) {
+    // fast-check prints the shrunk commands but not the violated invariant.
+    console.error("explorer-model invariant violated:", (e as Error).message);
+    throw e;
+  }
+}
+function runInner(cmds: readonly Cmd[]) {
   const sim = new Sim();
   for (const { k, a, b } of cmds) {
     switch (k) {
       case "open": sim.open(FILES[a % FILES.length]!, b % 2 === 0); break;
+      case "reload": sim.open(sim.tabs()[a % Math.max(1, sim.tabs().length)]?.path ?? FILES[a % FILES.length]!, true); break;
       case "edit": sim.edit(a, false); break;
       case "editSame": sim.edit(a, true); break;
       case "revert": sim.revert(a); break;
@@ -431,10 +459,10 @@ function run(cmds: readonly Cmd[]) {
 
 describe("explorer workspace model: stateful property against a fake filesystem", () => {
   test("interleavings of edits, saves, refreshes, moves, scope switches and out-of-order completions keep every invariant", () => {
-    fc.assert(fc.property(fc.array(cmdArb, { minLength: 1, maxLength: 80 }), (cmds) => run(cmds)), { numRuns: 1500 });
+    fc.assert(fc.property(fc.array(cmdArb, { minLength: 1, maxLength: 80 }), (cmds) => run(cmds)), { numRuns: 5000 });
   });
   test("longer sessions", () => {
-    fc.assert(fc.property(fc.array(cmdArb, { minLength: 60, maxLength: 220 }), (cmds) => run(cmds)), { numRuns: 300 });
+    fc.assert(fc.property(fc.array(cmdArb, { minLength: 60, maxLength: 220 }), (cmds) => run(cmds)), { numRuns: 1000, ...(process.env.FC_SEED ? { seed: Number(process.env.FC_SEED) } : {}) });
   });
 });
 

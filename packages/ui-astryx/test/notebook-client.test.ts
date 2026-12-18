@@ -70,6 +70,31 @@ describe("mechanism C: one writer per notebook key", () => {
     }
   });
 
+  test("9D_V: an overwrite queued behind a retry that finds a newer conflict is dropped, and the newer conflict stays", async () => {
+    const s = server([{ name: "Notebook", raw, version: 1 }], 20);
+    try {
+      const key = localRoot("pre");
+      const shelf = await new NotebookShelf({ url: "http://x" }, key).load();
+      s.rows.set("Notebook", { name: "Notebook", raw: note("A"), version: 2 });
+      shelf.setItem(key, note("mine"));
+      await wait(150);
+      expect(shelf.conflicted()).toBe(true);
+      shelf.retry();
+      shelf.overwrite(); // clicked while the conflict on screen was A at v2
+      s.rows.set("Notebook", { name: "Notebook", raw: note("B"), version: 3 }); // another client writes before the retry reads
+      await wait(250);
+      expect(s.rows.get("Notebook")).toEqual({ name: "Notebook", raw: note("B"), version: 3 });
+      expect(shelf.conflicted()).toBe(true);
+      // A fresh request against the newer conflict is honoured.
+      shelf.overwrite();
+      await wait(150);
+      expect(s.rows.get("Notebook")!.raw).toBe(note("mine"));
+      expect(shelf.conflicted()).toBe(false);
+    } finally {
+      s.restore();
+    }
+  });
+
   test("1x: the first operation to finish does not mark the notebook idle while another is still queued", async () => {
     const s = server([{ name: "Notebook", raw, version: 1 }], 20);
     try {

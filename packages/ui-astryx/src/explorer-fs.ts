@@ -112,6 +112,7 @@ export interface BrowserFileHandle {
   readonly kind: "file";
   readonly name: string;
   getFile(): Promise<File>;
+  isSameEntry?(other: BrowserFileHandle): Promise<boolean>;
   createWritable(): Promise<{
     write(data: string | Uint8Array | Blob): Promise<void>;
     close(): Promise<void>;
@@ -168,15 +169,25 @@ async function ensureNew(root: BrowserDirectoryHandle, path: string) {
 }
 /**
  * Undo a single file this operation created. Never recursive: a directory tree is never removed on
- * failure, because a handle cannot prove that everything under it is ours. When even this cleanup fails
- * the caller learns that the file may remain; when it works the original error is kept.
+ * failure, because a handle cannot prove that everything under it is ours. `parent` and `created` are the
+ * handles captured when the file was created, so cleanup looks nothing up again; where the provider can
+ * compare entries, a name that now resolves to a different entry (another writer's file) is left alone.
+ * When cleanup is refused or fails the caller learns that the file may remain; when it works the original
+ * error is kept.
  */
-async function removeCreatedFile(parent: BrowserDirectoryHandle, name: string, original: unknown): Promise<never> {
+async function removeCreatedFile(
+  parent: BrowserDirectoryHandle,
+  name: string,
+  created: BrowserFileHandle,
+  original: unknown,
+): Promise<never> {
+  const why = original instanceof Error ? original.message : String(original);
+  const remains = Error(`${why} The incomplete file "${name}" may remain; refresh the folder and remove it.`);
   try {
+    if (created.isSameEntry && !(await created.isSameEntry(await parent.getFileHandle(name)))) throw remains;
     await parent.removeEntry(name, { recursive: false });
   } catch {
-    const why = original instanceof Error ? original.message : String(original);
-    throw Error(`${why} The incomplete file "${name}" may remain; refresh the folder and remove it.`);
+    throw remains;
   }
   throw original;
 }
@@ -343,6 +354,7 @@ export function createBrowserDirectoryFs(
       const rh = requireHandle(root);
       await ensureWrite(rh);
       await ensureNew(rh, relPath);
+      const parent = await resolveDirHandle(rh, parentRelPath(normalizeRelPath(relPath)));
       const fh = await resolveFileHandle(rh, relPath, true);
       try {
         const writable = await fh.createWritable();
@@ -355,11 +367,7 @@ export function createBrowserDirectoryFs(
         }
       } catch (err) {
         // ensureNew proved the name was free inside this adapter's queue, so this one file is ours.
-        await removeCreatedFile(
-          await resolveDirHandle(rh, parentRelPath(normalizeRelPath(relPath))),
-          baseName(normalizeRelPath(relPath)),
-          err,
-        );
+        await removeCreatedFile(parent, baseName(normalizeRelPath(relPath)), fh, err);
       }
     }),
 
@@ -431,6 +439,7 @@ export function createBrowserDirectoryFs(
       }
       if (srcFile) {
         const f = await srcFile.getFile();
+        const destParent = await resolveDirHandle(rh, parentRelPath(destNorm));
         const destFile = await resolveFileHandle(rh, destNorm, true);
         try {
           const writable = await destFile.createWritable();
@@ -442,7 +451,7 @@ export function createBrowserDirectoryFs(
             throw err;
           }
         } catch (err) {
-          await removeCreatedFile(await resolveDirHandle(rh, parentRelPath(destNorm)), baseName(destNorm), err);
+          await removeCreatedFile(destParent, baseName(destNorm), destFile, err);
         }
         return;
       }
