@@ -41,7 +41,7 @@ import {
   makeResourceId,
   normalizeRelPath,
   parentRelPath,
-  remapResourceId,
+  parseResourceId,
   resourceIdPrefix,
   rootKeyOf,
   rowHoldsId,
@@ -55,11 +55,13 @@ import {
   type ResourceId,
 } from "./explorer-model.ts";
 import {
+  activeTabs,
   canSave,
   draftsOf,
   holdsWork,
   moveBlock,
   needsRead,
+  needsUnloadWarning,
   openOutcome,
   ownsRead,
   tabsOf,
@@ -307,6 +309,12 @@ type DeleteConfirmState = {
   readonly kind: "file" | "directory" | "symlink";
 };
 
+/** The one root an open request names: by environment when given, else the only root with that id. */
+function resolveOpenRoot(roots: readonly ExplorerRoot[], req: ExplorerOpenRequest): ExplorerRoot | undefined {
+  const matches = roots.filter((r) => r.id === req.rootId && (!req.environmentId || r.environmentId === req.environmentId));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 type OpenResult = "present" | "limit" | "dirty" | "loaded";
 
 export function ExplorerPane({
@@ -334,16 +342,22 @@ export function ExplorerPane({
   }, [hostFs]);
   const canMount = typeof window !== "undefined" && "showDirectoryPicker" in window;
   async function mountFolder() {
+    // The result belongs to the workspace visit that asked for it: checked after every await, before anything is published.
+    const ticket = store.ticket();
     try {
       const handle = await (
         window as unknown as { showDirectoryPicker(): Promise<BrowserDirectoryHandle> }
       ).showDirectoryPicker();
-      for (const existing of handles.current.values()) {
-        if (await handle.isSameEntry?.(existing)) {
+      if (!store.current(ticket)) return;
+      for (const existing of [...handles.current.values()]) {
+        const same = await handle.isSameEntry?.(existing);
+        if (!store.current(ticket)) return;
+        if (same) {
           flashNotice("Folder already open");
           return;
         }
       }
+      if (!store.current(ticket)) return;
       const id = crypto.randomUUID();
       handles.current.set(id, handle);
       setFolders((prev) => [
@@ -358,7 +372,7 @@ export function ExplorerPane({
         },
       ]);
     } catch (error) {
-      if ((error as Error).name !== "AbortError") setOpError(errText(error));
+      if ((error as Error).name !== "AbortError") store.commit(ticket, () => setOpError(errText(error)));
     }
   }
   const storageKey = persistenceKey ? `godspeed.explorer.v1:${persistenceKey}` : undefined;
@@ -367,7 +381,7 @@ export function ExplorerPane({
   // The one model of tabs, drafts, saves and listings. Every async result is an event addressed to the scope
   // that started it; nothing below writes that state any other way.
   const storeRef = useRef<WorkspaceStore | null>(null);
-  if (!storeRef.current) storeRef.current = new WorkspaceStore(storageKey, restored?.openTabs ?? []);
+  if (!storeRef.current) storeRef.current = new WorkspaceStore(storageKey, restored?.openTabs ?? [], { activeTabId: restored?.activeTabId, selectedId: restored?.selectedId });
   const store = storeRef.current;
   const model = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const scopeModel = model.scopes.get(model.active);
@@ -376,13 +390,30 @@ export function ExplorerPane({
   const drafts = useMemo(() => draftsOf(openTabs), [openTabs]);
   const gate = store;
   const [expanded, setExpanded] = useState<ReadonlySet<ResourceId>>(() => new Set(restored?.expanded ?? []));
-  const [selectedId, setSelectedId] = useState<ResourceId | null>(() => restored?.selectedId ?? null);
+  // The shown tab and the selection live in the scope model, so a settled move remaps them with their tab.
+  const selectedId = scopeModel?.selectedId ?? null;
+  const setSelectedId = useCallback(
+    (v: ResourceId | null | ((cur: ResourceId | null) => ResourceId | null)) => {
+      const scope = store.active;
+      const cur = store.getSnapshot().scopes.get(scope)?.selectedId ?? null;
+      store.dispatch({ t: "Select", scope, id: typeof v === "function" ? v(cur) : v });
+    },
+    [store],
+  );
   const [filterInput, setFilterInput] = useState(() => restored?.filter ?? "");
   const [filter, setFilter] = useState(() => restored?.filter ?? "");
   const [showHidden, setShowHidden] = useState(() => restored?.showHidden ?? true);
   const [compactFolders, setCompactFolders] = useState(() => restored?.compactFolders ?? true);
 
-  const [activeTabId, setActiveTabId] = useState<ResourceId | null>(() => restored?.activeTabId ?? null);
+  const activeTabId = scopeModel?.activeTabId ?? null;
+  const setActiveTabId = useCallback(
+    (v: ResourceId | null | ((cur: ResourceId | null) => ResourceId | null)) => {
+      const scope = store.active;
+      const cur = store.getSnapshot().scopes.get(scope)?.activeTabId ?? null;
+      store.dispatch({ t: "Activate", scope, id: typeof v === "function" ? v(cur) : v });
+    },
+    [store],
+  );
   const [nowrap, setNowrap] = useState<ReadonlySet<ResourceId>>(new Set());
   const wrap = !activeTabId || !nowrap.has(activeTabId);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -435,19 +466,22 @@ export function ExplorerPane({
     deviceByScope.current.set(previousScope, { folders: [...foldersRef.current], handles: new Map(handles.current) });
     loadedRootsRef.current = new Set();
     const next = storageKey ? loadPersistedExplorerState(storageKey) : undefined;
-    store.dispatch({ t: "SwitchScope", to: storageKey, initial: next?.openTabs ?? [] });
+    store.dispatch({
+      t: "SwitchScope",
+      to: storageKey,
+      initial: next?.openTabs ?? [],
+      seed: { activeTabId: next?.activeTabId, selectedId: next?.selectedId },
+    });
     const device = deviceByScope.current.get(storageKey);
     handles.current.clear();
     for (const [id, h] of device?.handles ?? []) handles.current.set(id, h);
     setFolders(device?.folders ?? []);
     showDevice(false);
     setExpanded(new Set(next?.expanded ?? []));
-    setSelectedId(next?.selectedId ?? null);
     setFilterInput(next?.filter ?? "");
     setFilter(next?.filter ?? "");
     setShowHidden(next?.showHidden ?? true);
     setCompactFolders(next?.compactFolders ?? true);
-    setActiveTabId(tabsOf(store.getSnapshot()).some((t) => t.id === next?.activeTabId) ? (next?.activeTabId ?? null) : null);
     setGitStatusByResource({});
     setInlineOp(null);
     setContextMenu(null);
@@ -623,10 +657,7 @@ export function ExplorerPane({
       showDevice(true);
       return;
     }
-    const root = roots.find(
-      (r) =>
-        r.id === openRequest.rootId && (!openRequest.environmentId || r.environmentId === openRequest.environmentId),
-    );
+    const root = resolveOpenRoot(roots, openRequest);
     showDevice(false);
     if (!root) {
       setActiveTabId(null);
@@ -878,18 +909,20 @@ export function ExplorerPane({
 
   // Tab closing operations
   const dirty = openTabs.filter((t) => isDirtyTab(t));
+  // The page-exit warning covers every scope's unsaved work, parked drafts included; badges stay on the shown one.
+  const unloadWarning = needsUnloadWarning(model);
   useEffect(() => {
-    if (!dirty.length) return;
+    if (!unloadWarning) return;
     const warn = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = true;
     };
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty.length]);
+  }, [unloadWarning]);
   const protect = useCallback(
     (matches: (tab: TabModel) => boolean) => {
-      if (!tabsOf(store.getSnapshot()).some((t) => matches(t) && holdsWork(t))) return false;
+      if (!activeTabs(store.getSnapshot()).some((t) => matches(t) && holdsWork(t))) return false;
       setOpError("Save or revert the affected drafts first.");
       return true;
     },
@@ -1047,17 +1080,14 @@ export function ExplorerPane({
   );
   /**
    * The provider has moved `from` to `to`. The model learns it whichever scope is shown (the file did move) and
-   * decides any collision with open destination tabs on its state at this moment. Screen state that holds ids
-   * (active tab, selection, editing) follows only when the scope that started the move is still the one shown.
+   * decides any collision with open destination tabs on its state at this moment, and remaps the scope's active tab
+   * and selection with them. Only UI-local state (editing) and the notice follow the original visit.
    */
   const commitMove = useCallback(
     (ticket: Ticket, root: ExplorerRoot, from: string, to: string, token: number) => {
       store.dispatch({ t: "MoveCommitted", scope: ticket.scope, token, environmentId: root.environmentId, rootId: root.id, from, to });
       const idMap = store.getSnapshot().scopes.get(ticket.scope)?.lastIdMap;
       store.commit(ticket, () => {
-        const remap = (id: ResourceId) => remapResourceId(id, root.environmentId, root.id, from, to);
-        setActiveTabId((cur) => (cur ? (idMap?.get(cur) ?? cur) : cur));
-        setSelectedId((cur) => (cur ? (remap(cur) ?? cur) : cur));
         setEditingTabId((cur) => (cur ? (idMap?.get(cur) ?? cur) : cur));
       });
     },
@@ -1103,8 +1133,18 @@ export function ExplorerPane({
         setInlineOp(null);
         const outcome = await openDocument(inlineOp.root, newPath, true);
         store.commit(ticket, () => {
-          if (outcome === "limit") setOpError(`Created ${cleanName}, but it could not be opened: close a document before opening another.`);
-          else flashNotice(`Created ${cleanName}`);
+          switch (outcome) {
+            case "limit":
+              setOpError(`Created ${cleanName}, but it could not be opened: close a document before opening another.`);
+              break;
+            case "dirty":
+              setOpError(`Created ${cleanName}, but its open tab has unsaved changes: save or revert them to reload it.`);
+              break;
+            case "loaded":
+            case "present":
+              flashNotice(`Created ${cleanName}`);
+              break;
+          }
         });
       } else if (inlineOp.kind === "create-dir") {
         if (!fs.createDirectory) throw new Error("Creating folders is not authorized in this workspace.");
@@ -1374,16 +1414,20 @@ export function ExplorerPane({
 
   // Determine the active target root & parent dir for toolbar "New File" / "New Folder" buttons
   const activeTarget = useMemo(() => {
-    const selectedRow = selectedId ? rows[activeRowIndex] : undefined;
-    if (selectedRow) {
+    // The target is the selection itself, never the keyboard row: a hidden selection has no target, and a
+    // compact folder row targets the segment that was selected.
+    const selectedRow = selectedId ? rows.find((r) => rowHoldsId(r, selectedId)) : undefined;
+    if (selectedRow && selectedId) {
       const parentPath =
-        selectedRow.kind === "directory" || selectedRow.kind === "root"
-          ? selectedRow.path
-          : parentRelPath(selectedRow.path);
+        selectedRow.key !== selectedId
+          ? parseResourceId(selectedId).relPath
+          : selectedRow.kind === "directory" || selectedRow.kind === "root"
+            ? selectedRow.path
+            : parentRelPath(selectedRow.path);
       return { root: selectedRow.root, parentPath };
     }
     return roots[0] ? { root: roots[0], parentPath: "" } : undefined;
-  }, [rows, activeRowIndex, roots, selectedId]);
+  }, [rows, roots, selectedId]);
 
   // Virtualization window for large trees
   const virtualized = rows.length > VIRTUALIZE_THRESHOLD;
@@ -1396,11 +1440,13 @@ export function ExplorerPane({
   const bottomSpacer = virtualized ? Math.max(0, (rows.length - endIdx) * ROW_HEIGHT) : 0;
 
   const activeDocRoot = activeTab ? rootByKey.get(rootKeyOf(activeTab.environmentId, activeTab.rootId)) : undefined;
+  const requestRoot = openRequest ? resolveOpenRoot(roots, openRequest) : undefined;
   const activeDocPassage =
     openRequest &&
     activeTab &&
-    (!openRequest.environmentId || openRequest.environmentId === activeTab.environmentId) &&
-    openRequest.rootId === activeTab.rootId &&
+    requestRoot !== undefined &&
+    requestRoot.environmentId === activeTab.environmentId &&
+    requestRoot.id === activeTab.rootId &&
     normalizeRelPath(openRequest.path) === activeTab.path
       ? openRequest.passage
       : undefined;
@@ -2043,6 +2089,7 @@ export function ExplorerPane({
                 <button
                   type="button"
                   className="gxp-btn"
+                  disabled={activeTab.loading && !activeDraft}
                   onClick={() => {
                     // A new edit session starts from the version on screen; a restored draft keeps its own.
                     store.dispatch({ t: "Edit", scope: store.active, id: activeTab.id, text: activeDraft?.text ?? activeTab.data?.text ?? "" });

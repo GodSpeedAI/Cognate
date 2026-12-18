@@ -221,14 +221,14 @@ describe("mechanism A: pane state has one owner (the workspace model)", () => {
     const id = base("f").id;
     let m = loaded("A", "f", "orig", "v1");
     m = reduce(m, { t: "Edit", scope: "A", id, text: "typed" });
-    const d1 = tabsOf(m)[0]!.draft!;
+    const d1 = tabsOf(m, "A")[0]!.draft!;
     m = reduce(m, { t: "Edit", scope: "A", id, text: "typed more" });
-    expect(tabsOf(m)[0]!.draft).toEqual({ ...d1, text: "typed more" });
+    expect(tabsOf(m, "A")[0]!.draft).toEqual({ ...d1, text: "typed more" });
     m = reduce(m, { t: "Revert", scope: "A", id });
-    expect(tabsOf(m)[0]!.draft).toBeUndefined();
+    expect(tabsOf(m, "A")[0]!.draft).toBeUndefined();
     m = reduce(m, { t: "Edit", scope: "A", id, text: "again" });
-    expect(tabsOf(m)[0]!.draft!.rev).toBeGreaterThan(d1.rev);
-    expect(tabsOf(m)[0]!.draft!.base).toBe("v1");
+    expect(tabsOf(m, "A")[0]!.draft!.rev).toBeGreaterThan(d1.rev);
+    expect(tabsOf(m, "A")[0]!.draft!.base).toBe("v1");
   });
 
   test("1p: a save retires exactly the edit session it saved, never a newer draft", () => {
@@ -236,11 +236,11 @@ describe("mechanism A: pane state has one owner (the workspace model)", () => {
     let m = loaded("A", "f", "orig", "v1");
     m = reduce(m, { t: "Edit", scope: "A", id, text: "one" });
     m = reduce(m, { t: "SaveStarted", scope: "A", id });
-    const rev = tabsOf(m)[0]!.saving!.rev;
+    const rev = tabsOf(m, "A")[0]!.saving!.rev;
     // Typed while the save was in flight: kept, and based on the saved version from now on.
     m = reduce(m, { t: "Edit", scope: "A", id, text: "one!" });
     m = reduce(m, { t: "SaveDone", scope: "A", id, rev, version: "v3" });
-    expect(tabsOf(m)[0]).toMatchObject({ draft: { text: "one!", base: "v3" }, data: { text: "one", version: "v3" } });
+    expect(tabsOf(m, "A")[0]).toMatchObject({ draft: { text: "one!", base: "v3" }, data: { text: "one", version: "v3" } });
     // A save of an older session finds nothing to retire.
     const stale = reduce(m, { t: "SaveDone", scope: "A", id, rev: rev + 99, version: "v9" });
     expect(stale).toBe(m);

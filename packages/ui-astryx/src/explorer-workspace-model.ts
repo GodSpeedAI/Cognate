@@ -13,6 +13,7 @@ import {
   type ExplorerDirState,
   type ExplorerEntry,
   type ExplorerFileContent,
+  remapResourceId,
   type OpenDocumentTab,
   type ResourceId,
 } from "./explorer-model.ts";
@@ -57,6 +58,10 @@ export type ScopeModel = {
   readonly locks: readonly MoveLock[];
   /** Old id to new id of the last committed move, for remapping UI state that holds ids. */
   readonly lastIdMap: ReadonlyMap<ResourceId, ResourceId>;
+  /** The shown document tab (null: the tree). Lives here so a settled move remaps it with its tab. */
+  readonly activeTabId: ResourceId | null;
+  /** The selected tree resource. Remapped with moves, like the active tab. */
+  readonly selectedId: ResourceId | null;
 };
 
 export type WorkspaceModel = {
@@ -74,10 +79,19 @@ export type BaseTab = Pick<
 >;
 
 const EMPTY_IDMAP: ReadonlyMap<ResourceId, ResourceId> = new Map();
-const emptyScope = (tabs: readonly TabModel[] = []): ScopeModel => ({ tabs, dirs: {}, locks: [], lastIdMap: EMPTY_IDMAP });
+export type ScopeSeed = { readonly activeTabId?: ResourceId | null | undefined; readonly selectedId?: ResourceId | null | undefined };
+const emptyScope = (tabs: readonly TabModel[] = [], seed: ScopeSeed = {}): ScopeModel => ({
+  tabs,
+  dirs: {},
+  locks: [],
+  lastIdMap: EMPTY_IDMAP,
+  // A restored active tab that is not among the restored tabs is dropped.
+  activeTabId: seed.activeTabId && tabs.some((t) => t.id === seed.activeTabId) ? seed.activeTabId : null,
+  selectedId: seed.selectedId ?? null,
+});
 
-export function createWorkspaceModel(active: ScopeKey, tabs: readonly BaseTab[] = []): WorkspaceModel {
-  return { scopes: new Map([[active, emptyScope(tabs.map((t) => ({ ...t })))]]), active, epoch: 0, clock: 0 };
+export function createWorkspaceModel(active: ScopeKey, tabs: readonly BaseTab[] = [], seed: ScopeSeed = {}): WorkspaceModel {
+  return { scopes: new Map([[active, emptyScope(tabs.map((t) => ({ ...t })), seed)]]), active, epoch: 0, clock: 0 };
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -106,7 +120,9 @@ export type WorkspaceEvent =
   | (Addr & Tok & { t: "MoveAborted" })
   | (Addr & { t: "Deleted"; environmentId: string; rootId: string; path: string })
   | (Addr & { t: "Close"; ids: readonly ResourceId[] })
-  | { t: "SwitchScope"; to: ScopeKey; initial?: readonly BaseTab[] };
+  | (Addr & { t: "Activate"; id: ResourceId | null })
+  | (Addr & { t: "Select"; id: ResourceId | null })
+  | { t: "SwitchScope"; to: ScopeKey; initial?: readonly BaseTab[]; seed?: ScopeSeed };
 
 // ---------------------------------------------------------------------------------------------------
 // Queries (pure)
@@ -115,7 +131,15 @@ export const isDirty = (t: TabModel): boolean => t.draft !== undefined && t.draf
 /** A tab whose user-visible work must survive: unsaved text, or a save still in flight. */
 export const holdsWork = (t: TabModel): boolean => isDirty(t) || t.saving !== undefined;
 export const scopeOf = (m: WorkspaceModel, scope: ScopeKey): ScopeModel | undefined => m.scopes.get(scope);
-export const tabsOf = (m: WorkspaceModel, scope: ScopeKey = m.active): readonly TabModel[] => m.scopes.get(scope)?.tabs ?? [];
+/** The tabs of exactly this scope. `undefined` is the unkeyed scope, never "the active one". */
+export const tabsOf = (m: WorkspaceModel, scope: ScopeKey): readonly TabModel[] => m.scopes.get(scope)?.tabs ?? [];
+/** The tabs of the scope on screen. */
+export const activeTabs = (m: WorkspaceModel): readonly TabModel[] => tabsOf(m, m.active);
+/** The page-exit warning is decided from the whole model: unsaved text or a save in flight in ANY scope. */
+export const needsUnloadWarning = (m: WorkspaceModel): boolean => {
+  for (const s of m.scopes.values()) if (s.tabs.some(holdsWork)) return true;
+  return false;
+};
 export const draftsOf = (tabs: readonly TabModel[]): Readonly<Record<ResourceId, Draft>> => {
   const out: Record<ResourceId, Draft> = {};
   for (const t of tabs) if (t.draft) out[t.id] = t.draft;
@@ -131,7 +155,8 @@ export type OpenOutcome = "load" | "present" | "limit" | "dirty";
 /** What `Open` will do, so the caller can report it. */
 export function openOutcome(m: WorkspaceModel, scope: ScopeKey, id: ResourceId, reload: boolean, limit: number): OpenOutcome {
   const tab = findTab(m, scope, id);
-  if (tab && tab.data && !tab.error && !reload) return "present";
+  // A stale or deleted tab is not a cache hit, unless it holds a draft: the draft is protected first.
+  if (tab && tab.data && !tab.error && !reload && (isDirty(tab) || !(tab.stale || tab.deleted))) return "present";
   if (!tab && (m.scopes.get(scope)?.tabs.length ?? 0) >= limit) return "limit";
   if (tab && isDirty(tab)) return "dirty";
   return "load";
@@ -142,12 +167,24 @@ export const ownsRead = (m: WorkspaceModel, scope: ScopeKey, id: ResourceId, tok
   findTab(m, scope, id)?.read?.token === token;
 
 const under = (path: string, base: string) => path === base || (base !== "" && path.startsWith(`${base}/`));
+const overlaps = (a: string, b: string) => a === "" || b === "" || under(a, b) || under(b, a);
 const inRoot = (t: OpenDocumentTab, environmentId: string, rootId: string) => t.environmentId === environmentId && t.rootId === rootId;
+
+/** One move in flight per affected path, in any scope: the provider has one file tree per root. */
+function moveBlockedByLock(m: WorkspaceModel, environmentId: string, rootId: string, from: string, to: string): boolean {
+  const f = normalizeRelPath(from);
+  const d = normalizeRelPath(to);
+  for (const s of m.scopes.values())
+    for (const l of s.locks)
+      if (l.environmentId === environmentId && l.rootId === rootId && (overlaps(f, l.from) || overlaps(f, l.to) || overlaps(d, l.from) || overlaps(d, l.to))) return true;
+  return false;
+}
 
 /** Why a move may not start: unsaved or saving work under the source, or a save in flight under the destination. */
 export function moveBlock(m: WorkspaceModel, scope: ScopeKey, environmentId: string, rootId: string, from: string, to: string): string | undefined {
   const f = normalizeRelPath(from);
   const d = normalizeRelPath(to);
+  if (moveBlockedByLock(m, environmentId, rootId, f, d)) return "Another move is still in progress there.";
   const tabs = tabsOf(m, scope).filter((t) => inRoot(t, environmentId, rootId));
   for (const t of tabs) if (under(t.path, f) && holdsWork(t)) return "Save or revert the affected drafts first.";
   // A destination tab with work of its own is never replaced: the user resolves it first. Edits made after this
@@ -203,8 +240,17 @@ export function reduce(m: WorkspaceModel, ev: WorkspaceEvent): WorkspaceModel {
       const existing = m.scopes.get(ev.to);
       const scopes = new Map(m.scopes);
       // Entering clears listings (they are re-listed) and drops their tokens; tabs, drafts and in-flight reads stay.
-      scopes.set(ev.to, existing ? { ...existing, dirs: {} } : emptyScope((ev.initial ?? []).map((t) => ({ ...t }))));
+      scopes.set(ev.to, existing ? { ...existing, dirs: {} } : emptyScope((ev.initial ?? []).map((t) => ({ ...t })), ev.seed));
       return { ...m, scopes, active: ev.to, epoch: m.epoch + 1 };
+    }
+
+    case "Activate": {
+      const s = m.scopes.get(ev.scope);
+      return s && s.activeTabId !== ev.id ? withScope(m, ev.scope, { ...s, activeTabId: ev.id }) : m;
+    }
+    case "Select": {
+      const s = m.scopes.get(ev.scope);
+      return s && s.selectedId !== ev.id ? withScope(m, ev.scope, { ...s, selectedId: ev.id }) : m;
     }
 
     case "Open": {
@@ -255,6 +301,8 @@ export function reduce(m: WorkspaceModel, ev: WorkspaceEvent): WorkspaceModel {
     case "Edit": {
       const cur = findTab(m, ev.scope, ev.id);
       if (!cur?.data) return m;
+      // An edit never starts on a document that is being reloaded; an existing draft keeps accepting text.
+      if (cur.loading && !cur.draft) return m;
       if (cur.draft) {
         if (cur.draft.text === ev.text && !cur.saveError) return m;
         return mapTab(m, ev.scope, ev.id, (t) => ({ ...t, draft: { ...cur.draft!, text: ev.text }, saveError: undefined }));
@@ -330,6 +378,7 @@ export function reduce(m: WorkspaceModel, ev: WorkspaceEvent): WorkspaceModel {
     case "MoveStarted": {
       const s = m.scopes.get(ev.scope);
       if (!s) return m;
+      if (moveBlockedByLock(m, ev.environmentId, ev.rootId, ev.from, ev.to)) return m;
       const token = m.clock + 1;
       const lock: MoveLock = { token, environmentId: ev.environmentId, rootId: ev.rootId, from: normalizeRelPath(ev.from), to: normalizeRelPath(ev.to) };
       return { ...withScope(m, ev.scope, { ...s, locks: [...s.locks, lock] }), clock: token };
@@ -343,14 +392,18 @@ export function reduce(m: WorkspaceModel, ev: WorkspaceEvent): WorkspaceModel {
       const s = m.scopes.get(ev.scope);
       if (!s) return m;
       const { tabs, idMap } = applyMove(s.tabs, ev.environmentId, ev.rootId, ev.from, ev.to);
-      return withScope(m, ev.scope, { ...s, tabs, locks: s.locks.filter((l) => l.token !== ev.token), lastIdMap: idMap });
+      // The shown tab and the selection follow the move whichever visit settles it, only where they still point
+      // at a moved resource; anything the user chose since is left alone.
+      const activeTabId = s.activeTabId ? (idMap.get(s.activeTabId) ?? s.activeTabId) : s.activeTabId;
+      const selectedId = s.selectedId ? (remapResourceId(s.selectedId, ev.environmentId, ev.rootId, ev.from, ev.to) ?? s.selectedId) : s.selectedId;
+      return withScope(m, ev.scope, { ...s, tabs, activeTabId, selectedId, locks: s.locks.filter((l) => l.token !== ev.token), lastIdMap: idMap });
     }
 
     case "Deleted": {
       const s = m.scopes.get(ev.scope);
       if (!s) return m;
       const p = normalizeRelPath(ev.path);
-      const tabs = s.tabs.map((t) => (inRoot(t, ev.environmentId, ev.rootId) && under(t.path, p) ? { ...t, deleted: true, stale: true } : t));
+      const tabs = s.tabs.map((t) => (inRoot(t, ev.environmentId, ev.rootId) && under(t.path, p) ? { ...t, deleted: true, stale: true, read: undefined, loading: false } : t));
       return withScope(m, ev.scope, { ...s, tabs });
     }
 
@@ -455,8 +508,8 @@ export type Ticket = { readonly scope: ScopeKey; readonly epoch: number };
 export class WorkspaceStore {
   private model: WorkspaceModel;
   private readonly listeners = new Set<() => void>();
-  constructor(active: ScopeKey, tabs: readonly BaseTab[] = []) {
-    this.model = createWorkspaceModel(active, tabs);
+  constructor(active: ScopeKey, tabs: readonly BaseTab[] = [], seed: ScopeSeed = {}) {
+    this.model = createWorkspaceModel(active, tabs, seed);
   }
   getSnapshot = (): WorkspaceModel => this.model;
   subscribe = (listener: () => void): (() => void) => {

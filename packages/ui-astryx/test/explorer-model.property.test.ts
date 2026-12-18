@@ -23,7 +23,9 @@ import {
   openOutcome,
   ownsRead,
   reduce,
+  needsUnloadWarning,
   tabsOf,
+  activeTabs,
   type BaseTab,
   type ScopeKey,
   type TabModel,
@@ -119,7 +121,8 @@ class FakeFs {
 
 const FILES = ["a.txt", "b.txt", "d1/n.txt", "d1/m.txt", "d2/n.txt", "d1/s/x.txt"];
 const DESTS = ["a.txt", "b.txt", "c.txt", "d1", "d2", "d3", "d4", "d1/n.txt", "d2/n.txt", "d2/q.txt", "d3/n.txt", "d1/s", "d2/s"];
-const SCOPES: ScopeKey[] = ["A", "B"];
+// The unkeyed scope is a scope of its own: it parks and returns like any other.
+const SCOPES: ScopeKey[] = ["A", "B", undefined];
 
 // ---------------------------------------------------------------------------------------------------
 // Simulation
@@ -161,8 +164,8 @@ class Sim {
   get active(): ScopeKey {
     return this.model.active;
   }
-  tabs(scope: ScopeKey = this.active): readonly TabModel[] {
-    return tabsOf(this.model, scope);
+  tabs(...scope: [ScopeKey?]): readonly TabModel[] {
+    return tabsOf(this.model, scope.length ? scope[0] : this.active);
   }
 
   // --- reads --------------------------------------------------------------------------------------
@@ -209,7 +212,12 @@ class Sim {
     const had = t.draft;
     this.dispatch({ t: "Edit", scope, id: t.id, text });
     const after = this.tabs().find((x) => x.id === t.id)!;
-    const rev = after.draft!.rev;
+    // A document that is being reloaded refuses a new edit session.
+    if (!after.draft) {
+      if (t.loading && !had) return;
+      throw new Error("an edit on a settled tab started no draft");
+    }
+    const rev = after.draft.rev;
     if (!had) this.bases.set(`${String(scope)}|${rev}`, new Set([t.data!.version]));
     for (const [k, f] of this.failures) if (f.scope === scope && f.rev === rev) this.failures.delete(k);
     const key = `${String(scope)}|${rev}`;
@@ -361,6 +369,13 @@ class Sim {
           throw new Error(`tab ${t.id} in ${String(scope)} shows v${t.data.version}, older than its own save v${saved.version}`);
       }
     }
+    // 7. The page-exit warning is on exactly when some scope holds a draft or a save in flight.
+    const unsaved = [...this.model.scopes.values()].some((s) => s.tabs.some((t) => (t.draft !== undefined && t.draft.text !== t.data?.text) || t.saving !== undefined));
+    if (needsUnloadWarning(this.model) !== unsaved) throw new Error(`beforeunload needed=${needsUnloadWarning(this.model)} but unsaved work in some scope is ${unsaved}`);
+    // 8. No two moves in flight overlap on the same root.
+    const locks = [...this.model.scopes.values()].flatMap((s) => s.locks);
+    const ov = (a: string, b: string) => a === "" || b === "" || a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+    for (const x of locks) for (const y of locks) if (x !== y && [x.from, x.to].some((a) => [y.from, y.to].some((b) => ov(a, b)))) throw new Error(`overlapping moves in flight: ${x.from}>${x.to} and ${y.from}>${y.to}`);
     // 2. Nothing typed is lost unless it was saved or equals what the tab displays.
     for (const [key, e] of [...this.ledger]) {
       const tabs = tabsOf(this.model, e.scope);
@@ -663,5 +678,116 @@ describe("named review findings", () => {
     expect(deleteBlock(m, "A", ENV, ROOT, "d")).toBeDefined();
     expect(moveBlock(m, "A", ENV, ROOT, "x", "e")).toBeUndefined();
     expect(holdsWork(tab(m, "d/a.txt") as TabModel)).toBe(true);
+  });
+});
+
+describe("round 4: pane state lives in the model, and the reducer rules that were missing", () => {
+  const move = (m: WorkspaceModel, from: string, to: string, scope: ScopeKey = "A") => {
+    const [n, token] = start(m, { t: "MoveStarted", scope, environmentId: ENV, rootId: ROOT, from, to });
+    return { n, token, commit: (x: WorkspaceModel) => reduce(x, { t: "MoveCommitted", scope, token, environmentId: ENV, rootId: ROOT, from, to }) };
+  };
+
+  test("CQAm: the active tab and the selection follow a move that settles after A to B to A", () => {
+    let m = opened(["a.txt", "b.txt"]);
+    m = reduce(m, { t: "Activate", scope: "A", id: idOf("a.txt") });
+    m = reduce(m, { t: "Select", scope: "A", id: idOf("a.txt") });
+    const mv = move(m, "a.txt", "c.txt");
+    m = reduce(reduce(mv.n, { t: "SwitchScope", to: "B" }), { t: "SwitchScope", to: "A" });
+    m = mv.commit(m);
+    const s = m.scopes.get("A")!;
+    expect(s.activeTabId).toBe(idOf("c.txt"));
+    expect(s.selectedId).toBe(idOf("c.txt"));
+    expect(tab(m, "c.txt", "A")).toBeDefined();
+  });
+
+  test("CQAm: a tab the user chose after returning is not changed by the settling move", () => {
+    let m = opened(["a.txt", "b.txt"]);
+    m = reduce(m, { t: "Activate", scope: "A", id: idOf("a.txt") });
+    const mv = move(m, "a.txt", "c.txt");
+    m = reduce(mv.n, { t: "Activate", scope: "A", id: idOf("b.txt") });
+    m = mv.commit(m);
+    expect(m.scopes.get("A")!.activeTabId).toBe(idOf("b.txt"));
+  });
+
+  test("CQAm: a restored active tab that is not among the restored tabs is dropped", () => {
+    const m = createWorkspaceModel("A", [baseTab("a.txt")], { activeTabId: idOf("zzz"), selectedId: idOf("a.txt") });
+    expect(m.scopes.get("A")).toMatchObject({ activeTabId: null, selectedId: idOf("a.txt") });
+  });
+
+  test("CQAe: the page-exit warning is on while any scope holds a draft or a save, off when none does", () => {
+    let m = opened(["a.txt"]);
+    expect(needsUnloadWarning(m)).toBe(false);
+    m = reduce(m, { t: "Edit", scope: "A", id: idOf("a.txt"), text: "typed" });
+    m = reduce(m, { t: "SwitchScope", to: "B" }); // B is clean and shown; A's draft is parked
+    expect(activeTabs(m)).toEqual([]);
+    expect(needsUnloadWarning(m)).toBe(true);
+    m = reduce(m, { t: "Revert", scope: "A", id: idOf("a.txt") });
+    expect(needsUnloadWarning(m)).toBe(false);
+    m = reduce(m, { t: "Edit", scope: "A", id: idOf("a.txt"), text: "typed" });
+    m = reduce(m, { t: "SaveStarted", scope: "A", id: idOf("a.txt") });
+    expect(needsUnloadWarning(m)).toBe(true);
+  });
+
+  test("CQBP: a stale or deleted tab is not a cache hit; a stale tab with a draft is", () => {
+    let m = opened(["a.txt", "b.txt"]);
+    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "a.txt" });
+    expect(openOutcome(m, "A", idOf("a.txt"), false, 24)).toBe("load");
+    expect(openOutcome(m, "A", idOf("b.txt"), false, 24)).toBe("present");
+    let r: number;
+    [m, r] = start(m, { t: "RefreshStarted", scope: "A", id: idOf("b.txt") });
+    m = reduce(m, { t: "ReadDone", scope: "A", id: idOf("b.txt"), token: r, data: doc("changed", "v2") });
+    expect(tab(m, "b.txt")!.stale).toBe(true);
+    expect(openOutcome(m, "A", idOf("b.txt"), false, 24)).toBe("load");
+    m = reduce(m, { t: "Edit", scope: "A", id: idOf("b.txt"), text: "mine" });
+    expect(openOutcome(m, "A", idOf("b.txt"), false, 24)).toBe("present");
+    expect(openOutcome(m, "A", idOf("b.txt"), true, 24)).toBe("dirty");
+  });
+
+  test("CQBZ: Deleted drops read ownership and settles loading; the old read is ignored", () => {
+    let m = reduce(createWorkspaceModel("A"), { t: "Open", scope: "A", tab: baseTab("a.txt"), reload: true, limit: 24 });
+    let rd: number;
+    [m, rd] = start(m, { t: "ReadStarted", scope: "A", id: idOf("a.txt") });
+    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "a.txt" });
+    expect(tab(m, "a.txt")).toMatchObject({ loading: false, read: undefined, deleted: true });
+    expect(needsRead(tab(m, "a.txt")!)).toBe(false);
+    const after = reduce(m, { t: "ReadDone", scope: "A", id: idOf("a.txt"), token: rd, data: doc("ghost", "v1") });
+    expect(after).toBe(m);
+    expect(tab(after, "a.txt")!.data).toBeUndefined();
+  });
+
+  test("CQA1: a move that overlaps one in flight is refused, in either direction, until it settles", () => {
+    let m = opened(["d/a.txt", "e/b.txt"]);
+    const first = move(m, "d", "x");
+    m = first.n;
+    expect(moveBlock(m, "A", ENV, ROOT, "d/a.txt", "y")).toBeDefined(); // descendant of a held source
+    expect(moveBlock(m, "A", ENV, ROOT, "z", "x/q")).toBeDefined(); // destination under a held destination
+    expect(moveBlock(m, "A", ENV, ROOT, ".", "w")).toBeDefined(); // ancestor of everything
+    expect(moveBlock(m, "A", ENV, ROOT, "e/b.txt", "w")).toBeUndefined();
+    expect(reduce(m, { t: "MoveStarted", scope: "A", environmentId: ENV, rootId: ROOT, from: "d/a.txt", to: "y" })).toBe(m);
+    // Another scope on the same root is held too.
+    expect(moveBlock(reduce(m, { t: "SwitchScope", to: "B" }), "B", ENV, ROOT, "d", "q")).toBeDefined();
+    m = first.commit(m);
+    expect(moveBlock(m, "A", ENV, ROOT, "x", "d")).toBeUndefined();
+  });
+
+  test("CQBA: an edit cannot start on a loading tab; an existing draft keeps taking text", () => {
+    let m = opened(["a.txt"]);
+    m = reduce(m, { t: "Open", scope: "A", tab: baseTab("a.txt"), reload: true, limit: 24 }); // reload: loading, text retained
+    expect(tab(m, "a.txt")!.loading).toBe(true);
+    expect(reduce(m, { t: "Edit", scope: "A", id: idOf("a.txt"), text: "typed" })).toBe(m);
+    const drafted = reduce(opened(["a.txt"]), { t: "Edit", scope: "A", id: idOf("a.txt"), text: "one" });
+    const reloading = reduce(drafted, { t: "RefreshStarted", scope: "A", id: idOf("a.txt") });
+    const typed = reduce({ ...reloading, scopes: new Map([["A", { ...reloading.scopes.get("A")!, tabs: reloading.scopes.get("A")!.tabs.map((t) => ({ ...t, loading: true })) }]]) }, { t: "Edit", scope: "A", id: idOf("a.txt"), text: "two" });
+    expect(tab(typed, "a.txt")!.draft!.text).toBe("two");
+  });
+
+  test("CQBG: tabsOf names a scope exactly; the unkeyed scope is not the active one", () => {
+    let m = createWorkspaceModel(undefined, [baseTab("u.txt")]);
+    m = reduce(m, { t: "SwitchScope", to: "B", initial: [baseTab("b.txt")] });
+    expect(tabsOf(m, undefined).map((t) => t.path)).toEqual(["u.txt"]);
+    expect(tabsOf(m, "B").map((t) => t.path)).toEqual(["b.txt"]);
+    expect(activeTabs(m).map((t) => t.path)).toEqual(["b.txt"]);
+    m = reduce(m, { t: "SwitchScope", to: undefined });
+    expect(activeTabs(m).map((t) => t.path)).toEqual(["u.txt"]);
   });
 });
