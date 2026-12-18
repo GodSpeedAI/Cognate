@@ -15,16 +15,36 @@ const digest = async (raw: string) =>
     n.toString(16).padStart(2, "0"),
   ).join("");
 let shelves = 0;
+/** A short non-reversible fingerprint (cyrb53). Lets a draft be tied to a principal without storing the token. */
+const fingerprint = (text: string) => {
+  let a = 0xdeadbeef,
+    b = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 2654435761);
+    b = Math.imul(b ^ c, 1597334677);
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+};
+export type ShelfSnapshot = { message: string; failed: boolean; conflicted: boolean };
 
 // One serial writer per notebook. A later gesture can replace the waiting snapshot, never an in-flight one.
 export class NotebookShelf {
   private rows = new Map<string, Row>();
-  private busy = new Set<string>();
+  /** The per-key operation queues. A key is busy exactly while its queue is non-empty. */
+  private tails = new Map<string, Promise<void>>();
+  private depth = new Map<string, number>();
+  private flushWaiting = new Set<string>();
+  private snap: ShelfSnapshot = { message: "", failed: false, conflicted: false };
   private errors = new Map<string, string>();
   /** Server copies that refused a write because their revision moved on. */
   private conflicts = new Map<string, Row>();
   /** Distinguishes shelves, so page-lifetime recovery state is never shared between them. */
   readonly id = ++shelves;
+  /** Stable across shelf instances: scope, endpoint and principal. Never contains the token itself. */
+  readonly identity: string;
   private listeners = new Set<() => void>();
   private headers: Record<string, string> = { "content-type": "application/json" };
   constructor(
@@ -32,6 +52,30 @@ export class NotebookShelf {
     private root: string,
   ) {
     if (endpoint.token) this.headers.authorization = "Bearer " + endpoint.token;
+    this.identity = [root, endpoint.url, endpoint.token ? fingerprint(endpoint.token) : ""].join("\u0000");
+  }
+  private get busy() {
+    return this.depth.size > 0;
+  }
+  /** The only way to run work for a key. Operations for one key never overlap. */
+  private enqueue(key: string, op: () => Promise<void>) {
+    this.depth.set(key, (this.depth.get(key) ?? 0) + 1);
+    const run = (this.tails.get(key) ?? Promise.resolve()).then(async () => {
+      try {
+        await op();
+      } finally {
+        const left = (this.depth.get(key) ?? 1) - 1;
+        if (left > 0) this.depth.set(key, left);
+        else {
+          this.depth.delete(key);
+          this.tails.delete(key);
+        }
+        this.notify();
+      }
+    });
+    this.tails.set(key, run.catch(() => {}));
+    this.notify();
+    return run;
   }
   getItem(key: string) {
     return this.rows.get(key)?.raw ?? null;
@@ -45,7 +89,17 @@ export class NotebookShelf {
       this.listeners.delete(cb);
     };
   };
-  state = () => [...this.errors.values()][0] || (this.busy.size ? "Saving…" : "Saved to database");
+  state = () => [...this.errors.values()][0] || (this.busy ? "Saving…" : "Saved to database");
+  /** One object per state: useSyncExternalStore sees the same reference until something changes. */
+  snapshot = (): ShelfSnapshot => {
+    const message = this.state(),
+      failed = this.failed(),
+      conflicted = this.conflicted();
+    const cur = this.snap;
+    if (cur.message !== message || cur.failed !== failed || cur.conflicted !== conflicted)
+      this.snap = { message, failed, conflicted };
+    return this.snap;
+  };
   failed() {
     return this.errors.size > 0;
   }
@@ -53,7 +107,7 @@ export class NotebookShelf {
     return this.conflicts.size > 0;
   }
   private notify() {
-    if (this.busy.size || this.errors.size) window.addEventListener("beforeunload", warn);
+    if (this.busy || this.errors.size) window.addEventListener("beforeunload", warn);
     else window.removeEventListener("beforeunload", warn);
     for (const cb of this.listeners) cb();
   }
@@ -114,32 +168,39 @@ export class NotebookShelf {
     const row = this.rows.get(key) ?? { name: this.name(key), raw, version: 0 };
     row.raw = raw;
     this.rows.set(key, row);
-    if (!this.busy.has(key)) void this.flush(key, row);
+    // A flush that has not started yet will send the newest raw, so one waiting flush is enough.
+    if (this.flushWaiting.has(key)) return;
+    this.flushWaiting.add(key);
+    void this.enqueue(key, async () => {
+      this.flushWaiting.delete(key);
+      await this.flush(key, row);
+    });
   }
   retry() {
     for (const key of [...this.errors.keys()]) {
-      if (this.conflicts.has(key)) void this.reconcile(key);
+      if (this.conflicts.has(key)) void this.enqueue(key, () => this.reconcile(key));
       else this.setItem(key, this.rows.get(key)!.raw);
     }
   }
   /** Explicit recovery: replace the server copy with this browser's draft. */
   overwrite() {
-    for (const [key, server] of [...this.conflicts]) {
-      const row = this.rows.get(key);
-      this.conflicts.delete(key);
-      this.errors.delete(key);
-      if (!row) continue;
-      row.version = server.version;
-      void this.flush(key, row);
-    }
-    this.notify();
+    for (const key of [...this.conflicts.keys()])
+      void this.enqueue(key, async () => {
+        // Decided when it runs: an earlier queued operation may already have settled the conflict.
+        const server = this.conflicts.get(key);
+        const row = this.rows.get(key);
+        if (!server || !row) return;
+        this.conflicts.delete(key);
+        this.errors.delete(key);
+        row.version = server.version;
+        await this.flush(key, row);
+      });
   }
-  /** After a refused write, learn what the server holds before sending anything again. */
+  /** After a refused write, learn what the server holds before sending anything again. Runs inside the key's queue. */
   private async reconcile(key: string) {
     const row = this.rows.get(key);
     if (!row) return;
     const mine = row.raw;
-    this.busy.add(key);
     this.notify();
     try {
       const res = await fetch(this.endpoint.url, { headers: this.headers, cache: "no-store" });
@@ -151,7 +212,7 @@ export class NotebookShelf {
         this.conflicts.delete(key);
         this.errors.delete(key);
         // Typed while we were asking: that edit still needs its own write.
-        if (row.raw !== mine) queueMicrotask(() => void this.flush(key, row));
+        if (row.raw !== mine) this.setItem(key, row.raw);
       } else if (server && server.version !== row.version) {
         this.conflicts.set(key, server);
         this.errors.set(key, row.name + " changed elsewhere. Your draft is kept; overwrite the other copy only if you mean to.");
@@ -161,13 +222,11 @@ export class NotebookShelf {
       }
     } catch {
       this.errors.set(key, row.name + " was not saved. Check the connection or download a copy before reloading.");
-    } finally {
-      this.busy.delete(key);
-      this.notify();
     }
   }
+  /** Runs inside the key's queue. While a conflict is recorded, learn the server state instead of sending. */
   private async flush(key: string, row: Row) {
-    this.busy.add(key);
+    if (this.conflicts.has(key)) return this.reconcile(key);
     this.errors.delete(key);
     this.notify();
     try {
@@ -178,14 +237,7 @@ export class NotebookShelf {
       } while (row.raw !== sent);
     } catch (err) {
       this.errors.set(key, row.name + " was not saved. Check the connection or download a copy before reloading.");
-      if (err instanceof Conflict) {
-        this.busy.delete(key);
-        await this.reconcile(key);
-        return;
-      }
-    } finally {
-      this.busy.delete(key);
-      this.notify();
+      if (err instanceof Conflict) await this.reconcile(key);
     }
   }
 }

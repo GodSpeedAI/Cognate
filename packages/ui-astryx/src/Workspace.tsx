@@ -45,8 +45,9 @@ const initial = { x: 0, y: 0, z: 1 };
 // Recovery lasts for this page only. Never overwrite a newer revision on remount.
 type Pending = { book: Book; baseline: string | null; error: string; message: string };
 const pending = new Map<string, Pending>();
-// A book key means a different notebook on a different shelf, so recovery state is scoped to the shelf.
-const pendingKeyOf = (key: string, shelf?: NotebookShelf) => (shelf ? shelf.id : 0) + "\u0000" + key;
+// A book key means a different notebook on a different shelf. Recovery state is scoped to the shelf's authority
+// (scope, endpoint, principal fingerprint), so it survives a shelf being rebuilt but never crosses authorities.
+const pendingKeyOf = (key: string, shelf?: NotebookShelf) => (shelf ? shelf.identity : "") + "\u0001" + key;
 function read(key: string, shelf?:NotebookShelf): Pending {
   const draft = pending.get(pendingKeyOf(key, shelf));
   if (draft) return draft;
@@ -152,12 +153,12 @@ function Connected(props:Props & {endpoint:NotebookEndpoint}) {
 }
 
 function SaveState({shelf}:{shelf:NotebookShelf}) {
-  const message = useSyncExternalStore(shelf.subscribe,shelf.state);
+  const { message, failed, conflicted } = useSyncExternalStore(shelf.subscribe, shelf.snapshot);
   return (
     <small role="status">
       {message}
-      {shelf.failed() && <button onClick={() => shelf.retry()}>Retry save</button>}
-      {shelf.conflicted() && <button onClick={() => shelf.overwrite()}>Overwrite with my draft</button>}
+      {failed && <button onClick={() => shelf.retry()}>Retry save</button>}
+      {conflicted && <button onClick={() => shelf.overwrite()}>Overwrite with my draft</button>}
     </small>
   );
 }
