@@ -387,7 +387,7 @@ export function ExplorerPane({
   const storeRef = useRef<WorkspaceStore | null>(null);
   if (!storeRef.current) storeRef.current = new WorkspaceStore(storageKey, restored?.openTabs ?? [], { activeTabId: restored?.activeTabId, selectedId: restored?.selectedId });
   const store = storeRef.current;
-  const model = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const model = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const scopeModel = model.scopes.get(model.active);
   const dirs = scopeModel?.dirs ?? EMPTY_DIRS;
   const openTabs: readonly TabModel[] = scopeModel?.tabs ?? NO_TABS;

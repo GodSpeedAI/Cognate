@@ -154,7 +154,7 @@ function Connected(props:Props & {endpoint:NotebookEndpoint}) {
 }
 
 function SaveState({shelf}:{shelf:NotebookShelf}) {
-  const { message, failed, conflicted } = useSyncExternalStore(shelf.subscribe, shelf.snapshot);
+  const { message, failed, conflicted } = useSyncExternalStore(shelf.subscribe, shelf.snapshot, shelf.snapshot);
   return (
     <small role="status">
       {message}
