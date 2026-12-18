@@ -205,7 +205,10 @@ export function canSave(m: WorkspaceModel, scope: ScopeKey, id: ResourceId): boo
   const s = m.scopes.get(scope);
   const t = s?.tabs.find((x) => x.id === id);
   if (!s || !t || !t.data || !t.draft || t.saving || t.draft.text === t.data.text) return false;
-  return !s.locks.some((l) => inRoot(t, l.environmentId, l.rootId) && (under(t.path, l.from) || under(t.path, l.to)));
+  // A move reserves its paths in every scope: the provider has one file tree per root.
+  for (const other of m.scopes.values())
+    if (other.locks.some((l) => inRoot(t, l.environmentId, l.rootId) && (under(t.path, l.from) || under(t.path, l.to)))) return false;
+  return true;
 }
 
 const looksDeleted = (msg: string) => /no such file|ENOENT|not found/i.test(msg);

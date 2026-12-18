@@ -770,6 +770,18 @@ describe("round 4: pane state lives in the model, and the reducer rules that wer
     expect(moveBlock(m, "A", ENV, ROOT, "x", "d")).toBeUndefined();
   });
 
+  test("GDw7q: a move in another scope on the same root reserves its paths against saves", () => {
+    let m = opened(["d/a.txt", "e/c.txt"], "B");
+    m = reduce(m, { t: "SwitchScope", to: "A" });
+    m = move(m, "d", "x", "A").n;
+    m = reduce(m, { t: "SwitchScope", to: "B" });
+    m = reduce(m, { t: "Edit", scope: "B", id: idOf("d/a.txt"), text: "mine" });
+    m = reduce(m, { t: "Edit", scope: "B", id: idOf("e/c.txt"), text: "other" });
+    expect(canSave(m, "B", idOf("d/a.txt"))).toBe(false); // under A's pending move
+    expect(reduce(m, { t: "SaveStarted", scope: "B", id: idOf("d/a.txt") })).toBe(m);
+    expect(canSave(m, "B", idOf("e/c.txt"))).toBe(true); // unrelated path stays savable
+  });
+
   test("CQBA: an edit cannot start on a loading tab; an existing draft keeps taking text", () => {
     let m = opened(["a.txt"]);
     m = reduce(m, { t: "Open", scope: "A", tab: baseTab("a.txt"), reload: true, limit: 24 }); // reload: loading, text retained

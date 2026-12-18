@@ -525,9 +525,15 @@ export function ExplorerPane({
     return m;
   }, [roots]);
 
-  /** List a directory for `scope` (the one shown unless a caller that started elsewhere says otherwise). */
+  /**
+   * List a directory for the shown scope, or for the scope a caller started in when it passes one.
+   * The scope is taken from the argument count, not a default parameter: an explicit `undefined` is
+   * the unkeyed scope and must never be read as "whatever is shown now".
+   */
   const loadDir = useCallback(
-    async (root: ExplorerRoot, relPath: string, scope: ScopeKey = store.active) => {
+    async (...args: [root: ExplorerRoot, relPath: string] | [root: ExplorerRoot, relPath: string, scope: ScopeKey]) => {
+      const [root, relPath] = args;
+      const scope: ScopeKey = args.length === 3 ? args[2] : store.active;
       // No listing is started for a scope that is not shown: it is listed afresh when it is entered.
       if (scope !== store.active) return;
       const norm = normalizeRelPath(relPath);
@@ -650,6 +656,11 @@ export function ExplorerPane({
 
   // Never reinterpret an unmounted or remote source against the first available root.
   const handled = useRef<ExplorerOpenRequest | undefined>(undefined);
+  // The root a request resolved to when it was handled; its passage binds to that root only, even if
+  // the roots change while the same request object stays set.
+  const [boundRequest, setBoundRequest] = useState<
+    { readonly request: ExplorerOpenRequest; readonly environmentId: string; readonly rootId: string } | undefined
+  >(undefined);
   useEffect(() => {
     if (!openRequest || !active || handled.current === openRequest) return;
     if (!openRequest.path) {
@@ -665,6 +676,7 @@ export function ExplorerPane({
       return;
     }
     handled.current = openRequest;
+    setBoundRequest({ request: openRequest, environmentId: root.environmentId, rootId: root.id });
     setOpError(null);
     setEditingTabId(null);
     void openDocument(root, openRequest.path, true);
@@ -1440,13 +1452,13 @@ export function ExplorerPane({
   const bottomSpacer = virtualized ? Math.max(0, (rows.length - endIdx) * ROW_HEIGHT) : 0;
 
   const activeDocRoot = activeTab ? rootByKey.get(rootKeyOf(activeTab.environmentId, activeTab.rootId)) : undefined;
-  const requestRoot = openRequest ? resolveOpenRoot(roots, openRequest) : undefined;
+  const requestRoot = openRequest && boundRequest?.request === openRequest ? boundRequest : undefined;
   const activeDocPassage =
     openRequest &&
     activeTab &&
     requestRoot !== undefined &&
     requestRoot.environmentId === activeTab.environmentId &&
-    requestRoot.id === activeTab.rootId &&
+    requestRoot.rootId === activeTab.rootId &&
     normalizeRelPath(openRequest.path) === activeTab.path
       ? openRequest.passage
       : undefined;
