@@ -56,6 +56,15 @@ import {
   type OpenDocumentTab,
   type ResourceId,
 } from "./explorer-model.ts";
+import {
+  createCommitGate,
+  newDraft,
+  retireSaved,
+  SessionStore,
+  typeInto,
+  type Draft,
+  type Drafts,
+} from "./explorer-session.ts";
 
 const ROW_HEIGHT = 26;
 const VIRTUALIZE_THRESHOLD = 120;
@@ -382,8 +391,10 @@ export function ExplorerPane({
 
   // Inline document editing state (when root supports `fs.write`)
   const [editingTabId, setEditingTabId] = useState<ResourceId | null>(null);
-  const [drafts, setDrafts] = useState<Readonly<Record<ResourceId, string>>>({});
+  const [drafts, setDrafts] = useState<Drafts>({});
   const [savingTabId, setSavingTabId] = useState<ResourceId | null>(null);
+  const savingRef = useRef<ResourceId | null>(null);
+  savingRef.current = savingTabId;
 
   // Scroll preservation for Explorer tree & per-document viewport
   const explorerScrollTopRef = useRef<number>(restored?.scrollTop ?? 0);
@@ -395,25 +406,24 @@ export function ExplorerPane({
   const [treeViewportH, setTreeViewportH] = useState(480);
 
   // Stale-response rejection. Every read takes a token from one monotonic counter that is never reset,
-  // so a token cannot repeat across scope changes; `scopeEpochRef` additionally fences every async
-  // completion (reads, saves, renames, moves) to the scope that started it.
+  // so a token cannot repeat across scope changes. Every async result then commits through `gate`
+  // with a ticket taken before its first await, so a result for a scope no longer shown is dropped.
   const reqCounterRef = useRef(0);
-  const scopeEpochRef = useRef(0);
+  const gateRef = useRef(createCommitGate(storageKey));
+  const gate = gateRef.current;
   const dirSeqRef = useRef<Map<ResourceId, number>>(new Map());
   const fileSeqRef = useRef<Map<ResourceId, number>>(new Map());
-  // Unsaved drafts survive a scope switch in memory, keyed by the scope they were typed in, with the
-  // file version each one was based on so a restored draft cannot overwrite a newer file silently.
-  const stashedDraftsRef = useRef<
-    Map<string | undefined, { drafts: Record<ResourceId, string>; bases: Record<ResourceId, string | undefined> }>
-  >(new Map());
-  const draftBaseRef = useRef<Map<ResourceId, string | undefined>>(new Map());
+  // One in-memory session per scope: its drafts (text and baseline together) and its mounted-folder tabs
+  // with their handles. Switching scope swaps the active session; nothing is moved or deleted.
+  const sessionsRef = useRef(new SessionStore());
+  const foldersRef = useRef<readonly ExplorerRoot[]>([]);
+  foldersRef.current = folders;
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
   const openTabsRef = useRef<readonly OpenDocumentTab[]>([]);
   openTabsRef.current = openTabs;
   const loadedRootsRef = useRef<Set<string>>(new Set());
   const restartReadsRef = useRef<Set<ResourceId>>(new Set());
-  const scopeIdRef = useRef<string | undefined>(storageKey);
 
   // Debounce filter input
   useEffect(() => {
@@ -423,39 +433,27 @@ export function ExplorerPane({
 
   // Reset state cleanly when persistence scope changes (e.g. switching Cognate workspace)
   useEffect(() => {
-    if (scopeIdRef.current === storageKey) return;
-    const previousScope = scopeIdRef.current;
-    scopeIdRef.current = storageKey;
-    scopeEpochRef.current += 1;
+    if (gate.scope === storageKey) return;
+    const previousScope = gate.scope;
+    gate.enter(storageKey);
     loadedRootsRef.current = new Set();
     dirSeqRef.current.clear();
     fileSeqRef.current.clear();
     restartReadsRef.current.clear();
-    // Keep unsaved drafts under the scope they belong to, and bring back any kept for the new one.
-    const keep: Record<ResourceId, string> = {};
-    const bases: Record<ResourceId, string | undefined> = {};
-    for (const t of openTabsRef.current) {
-      const d = draftsRef.current[t.id];
-      if (d !== undefined && d !== t.data?.text) {
-        keep[t.id] = d;
-        bases[t.id] = draftBaseRef.current.has(t.id) ? draftBaseRef.current.get(t.id) : t.data?.version;
-      }
-    }
-    if (Object.keys(keep).length) stashedDraftsRef.current.set(previousScope, { drafts: keep, bases });
-    else stashedDraftsRef.current.delete(previousScope);
-    draftBaseRef.current.clear();
+    // Park what this scope keeps (drafts, dirty mounted-folder tabs with their handles); bring back the new scope's.
+    sessionsRef.current.park(previousScope, {
+      drafts: draftsRef.current,
+      tabs: openTabsRef.current,
+      roots: foldersRef.current,
+      handles: handles.current,
+    });
     const next = storageKey ? loadPersistedExplorerState(storageKey) : undefined;
-    const back = stashedDraftsRef.current.get(storageKey);
-    stashedDraftsRef.current.delete(storageKey);
-    const restoredDrafts: Record<ResourceId, string> = {};
-    for (const t of next?.openTabs ?? []) {
-      const d = back?.drafts[t.id];
-      if (d === undefined) continue;
-      restoredDrafts[t.id] = d;
-      draftBaseRef.current.set(t.id, back?.bases[t.id]);
-    }
-    setFolders([]);
+    const persistedTabs = (next?.openTabs ?? []).map((t) => ({ ...t }));
+    const back = sessionsRef.current.enter(storageKey, new Set(persistedTabs.map((t) => t.id)));
+    const restoredDrafts = back.drafts;
     handles.current.clear();
+    for (const e of back.device) handles.current.set(e.root.id, e.handle);
+    setFolders(back.device.map((e) => e.root).filter((r, i, all) => all.findIndex((o) => o.id === r.id) === i));
     showDevice(false);
     setDirs({});
     setExpanded(new Set(next?.expanded ?? []));
@@ -464,7 +462,7 @@ export function ExplorerPane({
     setFilter(next?.filter ?? "");
     setShowHidden(next?.showHidden ?? true);
     setCompactFolders(next?.compactFolders ?? true);
-    setOpenTabs((next?.openTabs ?? []).map((t) => ({ ...t })));
+    setOpenTabs([...persistedTabs, ...back.device.map((e) => e.tab)]);
     setActiveTabId(next?.activeTabId ?? null);
     setInlineOp(null);
     setContextMenu(null);
@@ -480,7 +478,7 @@ export function ExplorerPane({
 
   // Persist scoped state
   useEffect(() => {
-    if (!storageKey || scopeIdRef.current !== storageKey) return;
+    if (!storageKey || gate.scope !== storageKey) return;
     savePersistedExplorerState(storageKey, {
       expanded: [...expanded],
       openTabs: openTabs
@@ -540,20 +538,23 @@ export function ExplorerPane({
   const loadGitStatus = useCallback(
     async (root: ExplorerRoot) => {
       if (!root.capabilities.gitStatus || !fs.gitStatus) return;
+      const ticket = gate.ticket();
       try {
         const map = await fs.gitStatus(root);
-        setGitStatusByResource((prev) => {
-          const next = { ...prev };
-          for (const [rel, st] of Object.entries(map)) {
-            next[makeResourceId(root.environmentId, root.id, rel)] = st;
-          }
-          return next;
-        });
+        gate.commit(ticket, () =>
+          setGitStatusByResource((prev) => {
+            const next = { ...prev };
+            for (const [rel, st] of Object.entries(map)) {
+              next[makeResourceId(root.environmentId, root.id, rel)] = st;
+            }
+            return next;
+          }),
+        );
       } catch {
         /* git status is optional decoration; never fabricate on error */
       }
     },
-    [fs],
+    [fs, gate],
   );
 
   // Lazy load roots only when the Files panel is visible
@@ -587,7 +588,8 @@ export function ExplorerPane({
     async (root: ExplorerRoot, id: ResourceId, norm: string) => {
       const seq = ++reqCounterRef.current;
       fileSeqRef.current.set(id, seq);
-      const current = () => fileSeqRef.current.get(id) === seq;
+      const ticket = gate.ticket();
+      const current = () => fileSeqRef.current.get(id) === seq && gate.current(ticket);
       try {
         const data = await fs.read(root, norm);
         if (!current()) return;
@@ -605,7 +607,7 @@ export function ExplorerPane({
         );
       }
     },
-    [fs],
+    [fs, gate],
   );
 
   const openDocument = useCallback(
@@ -626,7 +628,7 @@ export function ExplorerPane({
         setOpError("Close a document before opening another.");
         return;
       }
-      if (existing?.data && drafts[id] !== undefined && drafts[id] !== existing.data.text) {
+      if (existing?.data && drafts[id] !== undefined && drafts[id]!.text !== existing.data.text) {
         setOpError("Save or revert your draft before reloading this file.");
         return;
       }
@@ -883,27 +885,39 @@ export function ExplorerPane({
     for (const tab of openTabs) {
       const root = rootByKey.get(rootKeyOf(tab.environmentId, tab.rootId));
       if (!root) continue;
+      // One ticket (scope and epoch) and one request token per read: a late answer from another scope, or
+      // from a read that a newer one superseded, changes neither the tabs nor the error banner.
+      const ticket = gate.ticket();
+      const seq = ++reqCounterRef.current;
+      fileSeqRef.current.set(tab.id, seq);
+      const own = () => fileSeqRef.current.get(tab.id) === seq;
       void fs
         .read(root, tab.path)
         .then((latest) => {
-          setOpenTabs((prev) =>
-            prev.map((t) => {
-              if (t.id !== tab.id) return t;
-              const changed =
-                t.data !== undefined &&
-                ((latest.version !== undefined && t.data.version !== undefined && latest.version !== t.data.version) ||
-                  latest.text !== t.data.text);
-              return changed ? { ...t, stale: true, deleted: false } : { ...t, deleted: false };
-            }),
-          );
+          gate.commit(ticket, () => {
+            if (!own()) return;
+            setOpenTabs((prev) =>
+              prev.map((t) => {
+                if (t.id !== tab.id) return t;
+                const changed =
+                  t.data !== undefined &&
+                  ((latest.version !== undefined && t.data.version !== undefined && latest.version !== t.data.version) ||
+                    latest.text !== t.data.text);
+                return changed ? { ...t, stale: true, deleted: false } : { ...t, deleted: false };
+              }),
+            );
+          });
         })
         .catch((error) => {
-          const deleted = /no such file|ENOENT|not found/i.test(errText(error));
-          setOpError("Could not refresh " + tab.name + ": " + errText(error));
-          setOpenTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...t, deleted, stale: true } : t)));
+          gate.commit(ticket, () => {
+            if (!own()) return;
+            const deleted = /no such file|ENOENT|not found/i.test(errText(error));
+            setOpError("Could not refresh " + tab.name + ": " + errText(error));
+            setOpenTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...t, deleted, stale: true } : t)));
+          });
         });
     }
-  }, [roots, expanded, loadDir, loadGitStatus, openTabs, rootByKey, fs, flashNotice]);
+  }, [roots, expanded, loadDir, loadGitStatus, openTabs, rootByKey, fs, flashNotice, gate]);
 
   const revealInExplorer = useCallback(
     async (root: ExplorerRoot, relPath: string) => {
@@ -935,7 +949,7 @@ export function ExplorerPane({
   );
 
   // Tab closing operations
-  const dirty = openTabs.filter((t) => drafts[t.id] !== undefined && drafts[t.id] !== t.data?.text);
+  const dirty = openTabs.filter((t) => drafts[t.id] !== undefined && drafts[t.id]!.text !== t.data?.text);
   useEffect(() => {
     if (!dirty.length) return;
     const warn = (event: BeforeUnloadEvent) => {
@@ -949,7 +963,7 @@ export function ExplorerPane({
     (matches: (tab: OpenDocumentTab) => boolean) => {
       if (
         !openTabs.some(
-          (t) => matches(t) && (savingTabId === t.id || (drafts[t.id] !== undefined && drafts[t.id] !== t.data?.text)),
+          (t) => matches(t) && (savingTabId === t.id || (drafts[t.id] !== undefined && drafts[t.id]!.text !== t.data?.text)),
         )
       )
         return false;
@@ -1039,10 +1053,11 @@ export function ExplorerPane({
 
   const absolutePathFor = (root: ExplorerRoot, relPath: string): string => {
     if (!root.rootPath) return relPath || root.name;
+    // The root row copies the path as given ("/" stays "/", "C:\\" stays "C:\\"); only a join strips separators.
+    if (!relPath) return root.rootPath;
     let end = root.rootPath.length;
     while (end > 0 && (root.rootPath[end - 1] === "/" || root.rootPath[end - 1] === "\\")) end--;
-    const base = root.rootPath.slice(0, end);
-    return relPath ? `${base}/${relPath}` : base;
+    return `${root.rootPath.slice(0, end)}/${relPath}`;
   };
 
   // Inline create / rename start & commit
@@ -1096,26 +1111,49 @@ export function ExplorerPane({
    * are invalidated and restarted under the new one.
    */
   const applyRename = useCallback(
-    (root: ExplorerRoot, from: string, to: string) => {
+    (root: ExplorerRoot, from: string, to: string, retire: readonly ResourceId[] = []) => {
       const remap = (id: ResourceId) => remapResourceId(id, root.environmentId, root.id, from, to);
+      // A clean tab already open at the destination is retired by the rename, so ids stay unique.
+      for (const id of retire) fileSeqRef.current.delete(id);
       for (const t of openTabsRef.current) {
         const moved = remap(t.id);
         if (!moved) continue;
         fileSeqRef.current.delete(t.id);
         restartReadsRef.current.add(moved);
       }
-      setOpenTabs((prev) => reconcileTabsOnRename(prev, root.environmentId, root.id, from, to).tabs);
+      setOpenTabs((prev) =>
+        reconcileTabsOnRename(
+          prev.filter((t) => !retire.includes(t.id)),
+          root.environmentId,
+          root.id,
+          from,
+          to,
+        ).tabs,
+      );
       setActiveTabId((cur) => (cur ? (remap(cur) ?? cur) : cur));
       setSelectedId((cur) => (cur ? (remap(cur) ?? cur) : cur));
       setEditingTabId((cur) => (cur ? (remap(cur) ?? cur) : cur));
       setDrafts((prev) => {
-        const next: Record<ResourceId, string> = {};
-        for (const [id, text] of Object.entries(prev)) next[remap(id) ?? id] = text;
+        const next: Record<ResourceId, Draft> = {};
+        for (const [id, draft] of Object.entries(prev)) if (!retire.includes(id)) next[remap(id) ?? id] = draft;
         return next;
       });
     },
     [],
   );
+  /**
+   * Before the provider moves anything onto `to`: refuse when a tab open at that id holds unsaved work, and
+   * otherwise name the clean tab (including a retained deleted one) to retire with the rename.
+   */
+  const destinationTabs = useCallback((root: ExplorerRoot, to: string): ResourceId[] => {
+    const id = makeResourceId(root.environmentId, root.id, normalizeRelPath(to));
+    const tab = openTabsRef.current.find((t) => t.id === id);
+    if (!tab) return [];
+    const draft = draftsRef.current[id];
+    if (savingRef.current === id || (draft !== undefined && draft.text !== tab.data?.text))
+      throw Error(`Save or revert ${tab.name} first.`);
+    return [id];
+  }, []);
   useEffect(() => {
     if (!restartReadsRef.current.size) return;
     for (const t of openTabs) {
@@ -1136,24 +1174,33 @@ export function ExplorerPane({
     const cleanName = rawVal.trim();
     setInlineBusy(true);
     setInlineErr(null);
+    const ticket = gate.ticket();
     try {
       if (inlineOp.kind === "create-file") {
         if (!fs.createFile) throw new Error("Creating files is not authorized in this workspace.");
         const newPath = joinRelPath(inlineOp.parentPath, cleanName);
-        await fs.createFile(inlineOp.root, newPath, "");
+        try {
+          await fs.createFile(inlineOp.root, newPath, "");
+        } catch (err) {
+          // Whatever the failure left behind must be visible, so the parent is listed again.
+          void loadDir(inlineOp.root, inlineOp.parentPath);
+          throw err;
+        }
         await loadDir(inlineOp.root, inlineOp.parentPath);
+        if (!gate.current(ticket)) return;
         setInlineOp(null);
         await openDocument(inlineOp.root, newPath, true);
-        flashNotice(`Created ${cleanName}`);
+        gate.commit(ticket, () => flashNotice(`Created ${cleanName}`));
       } else if (inlineOp.kind === "create-dir") {
         if (!fs.createDirectory) throw new Error("Creating folders is not authorized in this workspace.");
         const newPath = joinRelPath(inlineOp.parentPath, cleanName);
         await fs.createDirectory(inlineOp.root, newPath);
         await loadDir(inlineOp.root, inlineOp.parentPath);
-        const newId = makeResourceId(inlineOp.root.environmentId, inlineOp.root.id, newPath);
-        setSelectedId(newId);
-        setInlineOp(null);
-        flashNotice(`Created folder ${cleanName}`);
+        gate.commit(ticket, () => {
+          setSelectedId(makeResourceId(inlineOp.root.environmentId, inlineOp.root.id, newPath));
+          setInlineOp(null);
+          flashNotice(`Created folder ${cleanName}`);
+        });
       } else {
         if (cleanName === inlineOp.initialName) {
           setInlineOp(null);
@@ -1163,21 +1210,23 @@ export function ExplorerPane({
         const parent = parentRelPath(inlineOp.targetPath);
         const nextPath = joinRelPath(parent, cleanName);
         protectPath(inlineOp.root, inlineOp.targetPath);
-        const epoch = scopeEpochRef.current;
+        const retire = destinationTabs(inlineOp.root, nextPath);
         await fs.rename(inlineOp.root, inlineOp.targetPath, nextPath);
-        if (scopeEpochRef.current !== epoch) return;
+        if (!gate.current(ticket)) return;
         await loadDir(inlineOp.root, parent);
-        applyRename(inlineOp.root, inlineOp.targetPath, nextPath);
-        setSelectedId(makeResourceId(inlineOp.root.environmentId, inlineOp.root.id, nextPath));
-        setInlineOp(null);
-        flashNotice(`Renamed to ${cleanName}`);
+        gate.commit(ticket, () => {
+          applyRename(inlineOp.root, inlineOp.targetPath, nextPath, retire);
+          setSelectedId(makeResourceId(inlineOp.root.environmentId, inlineOp.root.id, nextPath));
+          setInlineOp(null);
+          flashNotice(`Renamed to ${cleanName}`);
+        });
       }
     } catch (e) {
-      setInlineErr(errText(e));
+      gate.commit(ticket, () => setInlineErr(errText(e)));
     } finally {
       setInlineBusy(false);
     }
-  }, [inlineOp, inlineBusy, inlineValue, fs, loadDir, openDocument, applyRename, protectPath, flashNotice]);
+  }, [inlineOp, inlineBusy, inlineValue, fs, loadDir, openDocument, applyRename, protectPath, destinationTabs, flashNotice, gate]);
 
   // Execute confirmed delete
   const confirmDelete = useCallback(async () => {
@@ -1185,17 +1234,20 @@ export function ExplorerPane({
     const { root, path, kind, name } = deleteConfirm;
     setDeleteConfirm(null);
     setOpError(null);
+    const ticket = gate.ticket();
     try {
       if (!fs.delete) throw new Error("Deleting resources is not authorized in this workspace.");
       protectPath(root, path);
       await fs.delete(root, path, kind);
       await loadDir(root, parentRelPath(path));
-      setOpenTabs((prev) => reconcileTabsOnDelete(prev, root.environmentId, root.id, path));
-      flashNotice(`Deleted ${name}`);
+      gate.commit(ticket, () => {
+        setOpenTabs((prev) => reconcileTabsOnDelete(prev, root.environmentId, root.id, path));
+        flashNotice(`Deleted ${name}`);
+      });
     } catch (e) {
-      setOpError(errText(e));
+      gate.commit(ticket, () => setOpError(errText(e)));
     }
-  }, [deleteConfirm, fs, loadDir, protectPath, flashNotice]);
+  }, [deleteConfirm, fs, loadDir, protectPath, flashNotice, gate]);
 
   // Paste from internal clipboard (copy or cut/move)
   const pasteInto = useCallback(
@@ -1207,29 +1259,38 @@ export function ExplorerPane({
       }
       const destPath = joinRelPath(destDirPath, baseName(clipboard.path));
       setOpError(null);
+      const ticket = gate.ticket();
       try {
         if (clipboard.mode === "copy") {
           if (!destRoot.capabilities.copy || !fs.copy) throw new Error("Copying is not authorized in this workspace.");
-          await fs.copy(destRoot, clipboard.path, destPath);
+          try {
+            await fs.copy(destRoot, clipboard.path, destPath);
+          } catch (err) {
+            // A failed copy can leave a partial result behind: list the destination again so it is visible.
+            void loadDir(destRoot, destDirPath);
+            throw err;
+          }
           await loadDir(destRoot, destDirPath);
-          flashNotice(`Copied ${baseName(clipboard.path)}`);
+          gate.commit(ticket, () => flashNotice(`Copied ${baseName(clipboard.path)}`));
         } else {
           if (!destRoot.capabilities.move || !fs.rename) throw new Error("Moving is not authorized in this workspace.");
           protectPath(destRoot, clipboard.path);
-          const epoch = scopeEpochRef.current;
+          const retire = destinationTabs(destRoot, destPath);
           await fs.rename(destRoot, clipboard.path, destPath);
-          if (scopeEpochRef.current !== epoch) return;
+          if (!gate.current(ticket)) return;
           await loadDir(destRoot, parentRelPath(clipboard.path));
           await loadDir(destRoot, destDirPath);
-          applyRename(destRoot, clipboard.path, destPath);
-          setClipboard(null);
-          flashNotice(`Moved ${baseName(clipboard.path)}`);
+          gate.commit(ticket, () => {
+            applyRename(destRoot, clipboard.path, destPath, retire);
+            setClipboard(null);
+            flashNotice(`Moved ${baseName(clipboard.path)}`);
+          });
         }
       } catch (e) {
-        setOpError(errText(e));
+        gate.commit(ticket, () => setOpError(errText(e)));
       }
     },
-    [clipboard, fs, loadDir, applyRename, protectPath, flashNotice],
+    [clipboard, fs, loadDir, applyRename, protectPath, destinationTabs, flashNotice, gate],
   );
 
   // Move via Drag-and-Drop within the same writable root
@@ -1255,20 +1316,23 @@ export function ExplorerPane({
         return;
       }
       setOpError(null);
+      const ticket = gate.ticket();
       try {
         protectPath(targetRow.root, dragged.path);
-        const epoch = scopeEpochRef.current;
+        const retire = destinationTabs(targetRow.root, destPath);
         await fs.rename(targetRow.root, dragged.path, destPath);
-        if (scopeEpochRef.current !== epoch) return;
+        if (!gate.current(ticket)) return;
         await loadDir(targetRow.root, parentRelPath(dragged.path));
         await loadDir(targetRow.root, destDir);
-        applyRename(targetRow.root, dragged.path, destPath);
-        flashNotice(`Moved ${baseName(dragged.path)}`);
+        gate.commit(ticket, () => {
+          applyRename(targetRow.root, dragged.path, destPath, retire);
+          flashNotice(`Moved ${baseName(dragged.path)}`);
+        });
       } catch (err) {
-        setOpError(errText(err));
+        gate.commit(ticket, () => setOpError(errText(err)));
       }
     },
-    [fs, loadDir, applyRename, protectPath, flashNotice],
+    [fs, loadDir, applyRename, protectPath, destinationTabs, flashNotice, gate],
   );
 
   // Save inline document edits when root supports `fs.write`
@@ -1276,48 +1340,36 @@ export function ExplorerPane({
     async (tab: OpenDocumentTab) => {
       const root = rootByKey.get(rootKeyOf(tab.environmentId, tab.rootId));
       const draft = drafts[tab.id];
-      if (!root || draft === undefined || !fs.write || savingTabId || draft === tab.data?.text) return;
+      if (!root || draft === undefined || !fs.write || savingTabId || draft.text === tab.data?.text) return;
       setSavingTabId(tab.id);
       setOpError(null);
-      const epoch = scopeEpochRef.current;
-      const scopeKey = scopeIdRef.current;
+      const ticket = gate.ticket();
       try {
-        const base = draftBaseRef.current.has(tab.id) ? draftBaseRef.current.get(tab.id) : tab.data?.version;
-        const res = await fs.write(root, tab.path, draft, base);
-        draftBaseRef.current.delete(tab.id);
-        if (scopeEpochRef.current !== epoch) {
-          // The workspace scope changed mid-save: the write landed, but this scope's tabs are gone.
-          // Retire the stashed draft so coming back does not offer a draft that is already on disk.
-          const kept = stashedDraftsRef.current.get(scopeKey);
-          if (kept?.drafts[tab.id] === draft) delete kept.drafts[tab.id];
-          return;
+        const res = await fs.write(root, tab.path, draft.text, draft.base);
+        const version = res?.version ?? tab.data?.version;
+        // The write landed, whichever scope is shown now. Retire exactly the edit session that was saved,
+        // wherever it lives: shown, or kept for a scope that was left (and possibly came back).
+        if (gate.scope === ticket.scope) {
+          setOpenTabs((prev) =>
+            prev.map((t) =>
+              t.id === tab.id && t.data
+                ? { ...t, data: { ...t.data, text: draft.text, version }, stale: false, dirty: false }
+                : t,
+            ),
+          );
+          setDrafts((prev) => retireSaved(prev, tab.id, draft, version));
+          setEditingTabId((cur) => (cur === tab.id && draftsRef.current[tab.id]?.rev === draft.rev ? null : cur));
+          flashNotice(`Saved ${tab.name}`);
+        } else {
+          sessionsRef.current.retireParked(ticket.scope, tab.id, draft, version, draft.text);
         }
-        setOpenTabs((prev) =>
-          prev.map((t) =>
-            t.id === tab.id && t.data
-              ? {
-                  ...t,
-                  data: { ...t.data, text: draft, version: res?.version ?? t.data.version },
-                  stale: false,
-                  dirty: false,
-                }
-              : t,
-          ),
-        );
-        setDrafts((prev) => {
-          const next = { ...prev };
-          if (next[tab.id] === draft) delete next[tab.id];
-          return next;
-        });
-        setEditingTabId((cur) => (cur === tab.id ? null : cur));
-        flashNotice(`Saved ${tab.name}`);
       } catch (e) {
-        if (scopeEpochRef.current === epoch) setOpError(errText(e));
+        gate.commit(ticket, () => setOpError(errText(e)));
       } finally {
         setSavingTabId(null);
       }
     },
-    [rootByKey, drafts, fs, savingTabId, flashNotice],
+    [rootByKey, drafts, fs, savingTabId, flashNotice, gate],
   );
 
   // Activate a row (toggle folder or open file)
@@ -1478,7 +1530,7 @@ export function ExplorerPane({
           {openTabs.map((tab) => {
             const isSelected = !device && tab.id === activeTabId;
             const subtitle = tabSubtitles[tab.id];
-            const isDirty = drafts[tab.id] !== undefined && drafts[tab.id] !== tab.data?.text;
+            const isDirty = drafts[tab.id] !== undefined && drafts[tab.id]!.text !== tab.data?.text;
             const tooltip = `${tab.environmentLabel ? `[${tab.environmentLabel}] ` : ""}${tab.rootName}/${tab.path}`;
             return (
               <div
@@ -2046,7 +2098,7 @@ export function ExplorerPane({
                   <button
                     type="button"
                     className="gxp-btn gxp-btn-primary"
-                    disabled={!!savingTabId || activeDraft === activeTab.data.text}
+                    disabled={!!savingTabId || activeDraft?.text === activeTab.data.text}
                     onClick={() => void saveDocument(activeTab)}
                   >
                     {savingTabId === activeTab.id ? "Saving…" : "Save"}
@@ -2077,7 +2129,8 @@ export function ExplorerPane({
                   onClick={() => {
                     setDrafts((prev) => ({
                       ...prev,
-                      [activeTab.id]: prev[activeTab.id] ?? activeTab.data?.text ?? "",
+                      // A new edit session starts from the version on screen; a restored draft keeps its own.
+                      [activeTab.id]: prev[activeTab.id] ?? newDraft(activeTab.data?.text ?? "", activeTab.data?.version),
                     }));
                     setEditingTabId(activeTab.id);
                   }}
@@ -2157,10 +2210,12 @@ export function ExplorerPane({
             </div>
           ) : isEditingActive ? (
             <CodeView
-              text={activeDraft!}
+              text={activeDraft!.text}
               label={`Edit ${activeTab.name}`}
               language={activeTab.data.language}
-              onChange={(next) => setDrafts((prev) => ({ ...prev, [activeTab.id]: next }))}
+              onChange={(next) =>
+                setDrafts((prev) => ({ ...prev, [activeTab.id]: typeInto(prev[activeTab.id], next, activeTab.data?.version) }))
+              }
               onSave={() => void saveDocument(activeTab)}
             />
           ) : (
