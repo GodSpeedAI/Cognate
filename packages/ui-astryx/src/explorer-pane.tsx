@@ -2136,7 +2136,7 @@ export function ExplorerPane({
                 <button
                   type="button"
                   className="gxp-btn"
-                  disabled={activeTab.loading && !activeDraft}
+                  disabled={(activeTab.loading || activeTab.deleted) && !activeDraft}
                   onClick={() => {
                     // A new edit session starts from the version on screen; a restored draft keeps its own.
                     store.dispatch({ t: "Edit", scope: store.active, id: activeTab.id, text: activeDraft?.text ?? activeTab.data?.text ?? "" });

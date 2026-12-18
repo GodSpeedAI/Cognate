@@ -197,7 +197,7 @@ describe("a shelf's lifetime owns its obligations", () => {
     const s = server([{ name: "Notebook", raw, version: 1 }], 30);
     try {
       const key = localRoot("owner");
-      const old = await new NotebookShelf({ url: "http://x" }, key).load();
+      const old = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       old.setItem(key, note("first"));
       await wait(5); // first write in flight
       old.setItem(key, note("second")); // would be sent by the same flush after the first lands
@@ -207,7 +207,7 @@ describe("a shelf's lifetime owns its obligations", () => {
       expect(s.rows.get("Notebook")!.raw).toBe(note("first"));
       expect(unloadBlocked()).toBe(true); // the unsent draft guards the page while nobody holds it
 
-      const next = await new NotebookShelf({ url: "http://x" }, key).load();
+      const next = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       expect(next.getItem(key)).toBe(note("second"));
       expect(next.failed()).toBe(true); // shown, not sent
       await wait(60);
@@ -250,13 +250,13 @@ describe("a shelf's lifetime owns its obligations", () => {
     const s = server([{ name: "Notebook", raw, version: 1 }], 30);
     try {
       const key = localRoot("landed");
-      const old = await new NotebookShelf({ url: "http://x" }, key).load();
+      const old = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       old.setItem(key, note("only"));
       await wait(5);
       old.close();
       await wait(80);
       expect(s.rows.get("Notebook")!.raw).toBe(note("only"));
-      const next = await new NotebookShelf({ url: "http://x" }, key).load();
+      const next = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       expect(next.failed()).toBe(false);
       expect(unloadBlocked()).toBe(false);
     } finally {
@@ -302,8 +302,8 @@ describe("parked drafts keep their lineage", () => {
     const s = gated({ name: "Notebook", raw, version: 1 });
     try {
       const key = localRoot("lineage-1");
-      const a = await new NotebookShelf({ url: "http://x" }, key).load();
-      const b = await new NotebookShelf({ url: "http://x" }, key).load();
+      const a = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
+      const b = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       s.hold({ post: true });
       a.setItem(key, note("from a"));
       await wait(5); // a's write is in flight
@@ -315,7 +315,7 @@ describe("parked drafts keep their lineage", () => {
       await wait(30);
       expect(s.rows.get("Notebook")!.raw).toBe(note("from a"));
       expect(unloadBlocked()).toBe(true); // b's draft is still parked
-      const c = await new NotebookShelf({ url: "http://x" }, key).load();
+      const c = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       expect(c.getItem(key)).toBe(note("from b"));
       c.retry();
       await wait(40);
@@ -334,16 +334,16 @@ describe("parked drafts keep their lineage", () => {
     const s = gated({ name: "Notebook", raw, version: 1 });
     try {
       const key = localRoot("lineage-2");
-      const a = await new NotebookShelf({ url: "http://x" }, key).load();
-      const b = await new NotebookShelf({ url: "http://x" }, key).load();
+      const a = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
+      const b = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       a.setItem(key, note("only in a"));
       a.close();
       b.setItem(key, note("only in b"));
       b.close();
       await wait(20);
       expect(s.posts()).toBe(0);
-      const c = await new NotebookShelf({ url: "http://x" }, key).load();
-      const d = await new NotebookShelf({ url: "http://x" }, key).load();
+      const c = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
+      const d = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       expect([c.getItem(key), d.getItem(key)]).toEqual([note("only in a"), note("only in b")]);
       expect(unloadBlocked()).toBe(true); // c and d each hold a failed save
       c.retry();
@@ -363,19 +363,19 @@ describe("parked drafts keep their lineage", () => {
     const s = gated({ name: "Notebook", raw, version: 1 });
     try {
       const key = localRoot("lineage-3");
-      const a = await new NotebookShelf({ url: "http://x" }, key).load();
+      const a = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       s.hold({ post: true });
       a.setItem(key, note("x"));
       await wait(5);
       a.close();
-      const b = await new NotebookShelf({ url: "http://x" }, key).load();
+      const b = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       expect(b.getItem(key)).toBe(note("x"));
       b.setItem(key, note("x then y"));
       b.close();
       s.hold({ post: false });
       s.release();
       await wait(30);
-      const c = await new NotebookShelf({ url: "http://x" }, key).load();
+      const c = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       expect(c.getItem(key)).toBe(note("x then y"));
       c.retry();
       await wait(40);
@@ -391,11 +391,11 @@ describe("parked drafts keep their lineage", () => {
     const s = gated({ name: "Notebook", raw, version: 1 });
     try {
       const key = localRoot("lineage-4");
-      const a = await new NotebookShelf({ url: "http://x" }, key).load();
+      const a = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       a.setItem(key, note("parked"));
       a.close();
       s.hold({ get: true });
-      const loading = new NotebookShelf({ url: "http://x" }, key);
+      const loading = new NotebookShelf({ url: "http://x", token: "t" }, key);
       const done = loading.load();
       await wait(5);
       loading.close();
@@ -403,7 +403,7 @@ describe("parked drafts keep their lineage", () => {
       s.release();
       await done;
       expect(unloadBlocked()).toBe(true);
-      const live = await new NotebookShelf({ url: "http://x" }, key).load();
+      const live = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
       expect(live.getItem(key)).toBe(note("parked"));
       live.retry();
       await wait(30);
@@ -418,7 +418,7 @@ test("an edit typed while reconciliation asks the server is saved, not reported 
   const s = server([{ name: "Notebook", raw, version: 1 }], 30);
   try {
     const key = localRoot("snapshot");
-    const shelf = await new NotebookShelf({ url: "http://x" }, key).load();
+    const shelf = await new NotebookShelf({ url: "http://x", token: "t" }, key).load();
     // Another tab saved the same text: our write is refused, and reconciliation finds our text on the server.
     s.rows.set("Notebook", { name: "Notebook", raw: note("same"), version: 2 });
     shelf.setItem(key, note("same"));
@@ -441,4 +441,20 @@ test("a principal keeps drafts with their owner across credential rotation, neve
   expect(other.identity).not.toBe(a.identity);
   expect(a.identity).not.toContain("old");
   expect(new NotebookShelf({ url: "http://x", token: "old" }, localRoot("p")).identity).not.toBe(a.identity);
+});
+
+test("a cookie-only endpoint (no token, no principal) never hands a closed shelf's draft to the next shelf", async () => {
+  const s = server([{ name: "Notebook", raw, version: 1 }], 5);
+  try {
+    const key = localRoot("cookie-only");
+    const a = await new NotebookShelf({ url: "http://x" }, key).load();
+    a.setItem(key, note("first owner's draft"));
+    a.close();
+    await wait(20);
+    const next = await new NotebookShelf({ url: "http://x" }, key).load();
+    expect(next.getItem(key)).toBe(raw);
+    expect(next.failed()).toBe(false);
+  } finally {
+    s.restore();
+  }
 });

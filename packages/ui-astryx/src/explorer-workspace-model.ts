@@ -327,6 +327,8 @@ export function reduce(m: WorkspaceModel, ev: WorkspaceEvent): WorkspaceModel {
     case "Edit": {
       const cur = findTab(m, ev.scope, ev.id);
       if (!cur?.data) return m;
+      // A deleted file takes no new draft; one already open keeps its text so it can be reverted or saved elsewhere.
+      if (cur.deleted && !cur.draft) return m;
       // An edit never starts on a document that is being reloaded; an existing draft keeps accepting text.
       if (cur.loading && !cur.draft) return m;
       if (cur.draft) {
@@ -451,12 +453,14 @@ export function reduce(m: WorkspaceModel, ev: WorkspaceEvent): WorkspaceModel {
       let changed = false;
       for (const [key, s] of m.scopes) {
         const hit = (t: TabModel) => inRoot(t, ev.environmentId, ev.rootId) && under(t.path, p);
-        if (!s.tabs.some((t) => ev.insts.has(instKey(key, t)) || (hit(t) && !t.stale))) continue;
+        // Its read in flight may return the removed file: it is superseded, and a loading tab is read afresh.
+        const unsure = (t: TabModel) => hit(t) && (!t.stale || t.read !== undefined);
+        if (!s.tabs.some((t) => ev.insts.has(instKey(key, t)) || unsure(t))) continue;
         changed = true;
         scopes.set(key, {
           ...s,
           tabs: s.tabs.map((t) =>
-            ev.insts.has(instKey(key, t)) ? { ...t, deleted: true, stale: true, read: undefined, loading: false } : hit(t) && !t.stale ? { ...t, stale: true } : t,
+            ev.insts.has(instKey(key, t)) ? { ...t, deleted: true, stale: true, read: undefined, loading: false } : unsure(t) ? { ...t, stale: true, read: undefined } : t,
           ),
         });
       }
@@ -523,11 +527,11 @@ export function applyMove(
     } else if (holdsWork(t)) {
       staysPut.add(t.id);
       patch.set(t.id, { deleted: true, stale: true, conflict: { kind: "moved-over", message: `${t.name} was moved onto ${other.name}, which has unsaved changes. Both are kept.` } });
-      patch.set(other.id, { stale: true, conflict: { kind: "destination-replaced", message: `${other.name} was replaced on disk by a moved file. Your unsaved changes are kept.` } });
+      patch.set(other.id, { stale: true, read: undefined, conflict: { kind: "destination-replaced", message: `${other.name} was replaced on disk by a moved file. Your unsaved changes are kept.` } });
     } else {
       retired.add(t.id);
       idMap.set(t.id, nid);
-      patch.set(other.id, { stale: true, conflict: { kind: "destination-replaced", message: `${other.name} was replaced on disk by a moved file.` } });
+      patch.set(other.id, { stale: true, read: undefined, conflict: { kind: "destination-replaced", message: `${other.name} was replaced on disk by a moved file.` } });
     }
   }
 
@@ -547,8 +551,9 @@ export function applyMove(
       out.push({ ...t, ...p, stale: true });
     } else if (!p && inRoot(t, environmentId, rootId) && (t.path === d || t.path.startsWith(`${d}/`))) {
       // Under the destination but not met by a moved tab (here: another scope, or a file not open where the move
-      // started): the move may have replaced it on disk, so it is read again rather than served from cache.
-      out.push(t.stale ? t : { ...t, stale: true });
+      // started): the move may have replaced it on disk, so it is read again rather than served from cache. A read
+      // already in flight may hold the replaced file: it is superseded, and a loading tab is read afresh.
+      out.push(t.stale && !t.read ? t : { ...t, stale: true, read: undefined });
     } else out.push(p ? { ...t, ...p } : t);
   }
   // Safety net: ids are unique by construction; if a case slipped through, keep both under distinct ids.

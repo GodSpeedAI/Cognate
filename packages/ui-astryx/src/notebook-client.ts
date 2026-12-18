@@ -7,6 +7,8 @@ export type NotebookEndpoint = {
    * The owner the host has verified for this endpoint, stable across credential rotation. When given, drafts parked
    * by a closed shelf follow the owner to a shelf with a refreshed token. Without it they stay with the credential
    * that wrote them: a different token may belong to someone else, so it is never offered another credential's draft.
+   * With neither (for example a cookie-authenticated host), nothing identifies the owner, so drafts are never parked
+   * for another shelf: a host that wants recovery across shelves must supply the principal.
    */
   principal?: string | undefined;
 };
@@ -165,6 +167,8 @@ export class NotebookShelf {
   }
   /** Park this shelf's unacknowledged text, replacing only an earlier parking of its own for the same key. */
   private keepUnsent() {
+    // No owner evidence: the next shelf on this scope and URL may belong to someone else, so nothing is handed on.
+    if (!this.endpoint.principal && !this.endpoint.token) return;
     if (!this.unacked.size) return;
     const list = (unsent.get(this.identity) ?? []).slice();
     for (const key of this.unacked) {

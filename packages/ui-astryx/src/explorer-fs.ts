@@ -138,13 +138,19 @@ export interface BrowserDirectoryHandle {
 }
 
 const MAX_BROWSER_READ_BYTES = 512 * 1024;
+const FULL_HASH_BYTES = 64 * 1024 * 1024;
+/**
+ * A file's revision, used as the precondition for writes and deletes. Up to FULL_HASH_BYTES it hashes every byte.
+ * A larger file is not read whole into memory: its revision is the hash of its first FULL_HASH_BYTES together with
+ * its size and modification time, so a change past that point is detected through the size or the timestamp.
+ */
 async function fileVersion(file: File) {
-  return Array.from(
-    new Uint8Array(
-      await crypto.subtle.digest("SHA-256", await file.slice(0, MAX_BROWSER_READ_BYTES + 1).arrayBuffer()),
-    ),
+  const whole = file.size <= FULL_HASH_BYTES;
+  const hex = Array.from(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", await file.slice(0, FULL_HASH_BYTES).arrayBuffer())),
     (n) => n.toString(16).padStart(2, "0"),
   ).join("");
+  return whole ? hex : `${hex}:${file.size}:${file.lastModified}`;
 }
 /**
  * Reject a new name that resolves to an existing entry under the volume's own case rules. A listing
@@ -339,7 +345,13 @@ export function createBrowserDirectoryFs(
       }
       const truncated = buf.length > MAX_BROWSER_READ_BYTES;
       const slice = truncated ? buf.subarray(0, MAX_BROWSER_READ_BYTES) : buf;
-      let text = new TextDecoder("utf-8", { fatal: !truncated }).decode(slice);
+      let text: string;
+      try {
+        text = new TextDecoder("utf-8", { fatal: !truncated }).decode(slice);
+      } catch {
+        // Not UTF-8: shown as binary, still with its revision, so it can be deleted or moved like any file.
+        return { size: file.size, binary: true, truncated: false, language, version: await fileVersion(file) };
+      }
       if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
       // The editor works on LF text and `write` restores CRLF, so readers see LF text too: a saved
       // excerpt then hashes the same before and after a save. The version stays a hash of raw bytes.

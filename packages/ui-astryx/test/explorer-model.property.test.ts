@@ -225,9 +225,9 @@ class Sim {
     const had = t.draft;
     this.dispatch({ t: "Edit", scope, id: t.id, text });
     const after = this.tabs().find((x) => x.id === t.id)!;
-    // A document that is being reloaded refuses a new edit session.
+    // A document that is being reloaded, or was deleted, refuses a new edit session.
     if (!after.draft) {
-      if (t.loading && !had) return;
+      if ((t.loading || t.deleted) && !had) return;
       throw new Error("an edit on a settled tab started no draft");
     }
     const rev = after.draft.rev;
@@ -640,10 +640,15 @@ describe("named review findings", () => {
     const clean = reduce(m, { t: "MoveCommitted", scope: "A", token: mv, environmentId: ENV, rootId: ROOT, from: "src", to: "old" });
     expect(tabsOf(clean, "A").map((t) => t.id)).toEqual([idOf("old/n.txt")]);
     expect(tab(clean, "old/n.txt")!.deleted).toBe(false);
-    // Dirty destination and dirty source: both stay, under distinct ids, with both drafts.
-    let d = reduce(m, { t: "Edit", scope: "A", id: idOf("old/n.txt"), text: "dest draft" });
+    // Dirty destination and dirty source: both stay, under distinct ids, with both drafts. A deleted tab takes no
+    // new draft, so the destination's draft is one typed while the delete was settling.
+    let d = opened(["src/n.txt", "old/n.txt"]);
+    d = reduce(d, { t: "Edit", scope: "A", id: idOf("old/n.txt"), text: "dest draft" });
+    d = reduce(d, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "old", insts: captureInstances(d, ENV, ROOT, "old") });
+    let dmv: number;
+    [d, dmv] = start(d, { t: "MoveStarted", scope: "A", environmentId: ENV, rootId: ROOT, from: "src", to: "old" });
     d = reduce(d, { t: "Edit", scope: "A", id: idOf("src/n.txt"), text: "src draft" });
-    d = reduce(d, { t: "MoveCommitted", scope: "A", token: mv, environmentId: ENV, rootId: ROOT, from: "src", to: "old" });
+    d = reduce(d, { t: "MoveCommitted", scope: "A", token: dmv, environmentId: ENV, rootId: ROOT, from: "src", to: "old" });
     const tabs = tabsOf(d, "A");
     expect(new Set(tabs.map((t) => t.id)).size).toBe(2);
     expect(tabs.map((t) => t.draft?.text).sort()).toEqual(["dest draft", "src draft"]);
@@ -914,5 +919,50 @@ describe("provider facts bind to tab instances and apply to every scope on the r
     m = moveCommit(m, mv, "x.txt", "y.txt");
     expect(tab(m, "y.txt", "A")).toBeDefined();
     expect(tab(m, "y.txt", "B")!.stale).toBe(true); // B's copy is the file the move replaced
+  });
+
+  test("r8: a read in flight when the delete settles is superseded, so it cannot install the removed file", () => {
+    let m = twoScopes(["a.txt"]);
+    const insts = captureInstances(m, ENV, ROOT, "a.txt");
+    m = reduce(m, { t: "Open", scope: "A", tab: baseTab("a.txt"), reload: true, limit: 24 });
+    let rd: number;
+    [m, rd] = start(m, { t: "ReadStarted", scope: "A", id: idOf("a.txt") });
+    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "a.txt", insts });
+    m = reduce(m, { t: "ReadDone", scope: "A", id: idOf("a.txt"), token: rd, data: doc("removed text", "v0") });
+    expect(tab(m, "a.txt", "A")!.stale).toBe(true);
+    expect(tab(m, "a.txt", "A")!.data?.text).not.toBe("removed text");
+    expect(needsRead(tab(m, "a.txt", "A")!)).toBe(true); // read afresh
+  });
+
+  test("r8: a deleted file takes no new draft; a draft already open keeps its text", () => {
+    let m = twoScopes(["a.txt", "b.txt"]);
+    m = reduce(m, { t: "Edit", scope: "A", id: idOf("b.txt"), text: "kept" });
+    const insts = captureInstances(m, ENV, ROOT, "a.txt");
+    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "a.txt", insts });
+    expect(reduce(m, { t: "Edit", scope: "A", id: idOf("a.txt"), text: "new" })).toBe(m);
+    const bInsts = new Set([...captureInstances(m, ENV, ROOT, "b.txt")]);
+    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "b.txt", insts: bInsts });
+    m = reduce(m, { t: "Edit", scope: "A", id: idOf("b.txt"), text: "kept, more" });
+    expect(tab(m, "b.txt", "A")!.draft!.text).toBe("kept, more");
+  });
+
+  test("r8: a destination read in flight when a move commits is superseded", () => {
+    let m = opened(["y.txt"], "B");
+    m = reduce(m, { t: "SwitchScope", to: "A" });
+    m = reduce(m, { t: "Open", scope: "A", tab: baseTab("x.txt"), reload: true, limit: 24 });
+    let rd: number;
+    [m, rd] = start(m, { t: "ReadStarted", scope: "A", id: idOf("x.txt") });
+    m = reduce(m, { t: "ReadDone", scope: "A", id: idOf("x.txt"), token: rd, data: doc("text x.txt", "v1") });
+    // B reloads y.txt (a full read) just before the move replaces it.
+    m = reduce(m, { t: "Open", scope: "B", tab: baseTab("y.txt"), reload: true, limit: 24 });
+    let rf: number;
+    [m, rf] = start(m, { t: "ReadStarted", scope: "B", id: idOf("y.txt") });
+    let mv: number;
+    [m, mv] = moveStart(m, "x.txt", "y.txt");
+    m = moveCommit(m, mv, "x.txt", "y.txt");
+    m = reduce(m, { t: "ReadDone", scope: "B", id: idOf("y.txt"), token: rf, data: doc("old y", "v0") });
+    expect(tab(m, "y.txt", "B")!.stale).toBe(true);
+    expect(tab(m, "y.txt", "B")!.data?.text).not.toBe("old y");
+    expect(needsRead(tab(m, "y.txt", "B")!)).toBe(true); // read afresh against the moved file
   });
 });

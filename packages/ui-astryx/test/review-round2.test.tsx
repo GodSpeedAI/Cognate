@@ -604,4 +604,26 @@ describe("r7: a delete removes only what was confirmed", () => {
     await fs.delete!(root, "n.txt", "file", (await fs.read(root, "n.txt")).version);
     expect(top.children.has("n.txt")).toBe(false);
   });
+
+  test("r8: the revision covers the whole file, not only the preview", async () => {
+    const big = new Uint8Array(524290).fill(97);
+    const top = folder({ "big.txt": file(big) });
+    const fs = createBrowserDirectoryFs(() => dirOf(top, false));
+    const { version } = await fs.read(root, "big.txt");
+    const changed = big.slice();
+    changed[changed.length - 1] = 98; // only the last byte, past the preview limit
+    top.children.set("big.txt", file(changed));
+    await expect(fs.delete!(root, "big.txt", "file", version)).rejects.toThrow("changed since you confirmed");
+    expect(top.children.has("big.txt")).toBe(true);
+  });
+
+  test("r8: a file that is not UTF-8 reads as binary with a revision, so it can still be deleted", async () => {
+    const top = folder({ "raw.bin": file(new Uint8Array([0x41, 0xff, 0x42])) });
+    const fs = createBrowserDirectoryFs(() => dirOf(top, false));
+    const got = await fs.read(root, "raw.bin");
+    expect(got.binary).toBe(true);
+    expect(got.version).toBeTruthy();
+    await fs.delete!(root, "raw.bin", "file", got.version);
+    expect(top.children.has("raw.bin")).toBe(false);
+  });
 });
