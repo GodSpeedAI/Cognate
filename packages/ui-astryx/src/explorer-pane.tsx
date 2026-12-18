@@ -60,6 +60,7 @@ import {
   draftsOf,
   holdsWork,
   moveBlock,
+  captureInstances,
   needsRead,
   needsUnloadWarning,
   openOutcome,
@@ -1213,6 +1214,8 @@ export function ExplorerPane({
     try {
       if (!fs.delete) throw new Error("Deleting resources is not authorized in this workspace.");
       protectPath(root, path);
+      // The delete applies to the documents open at the path now, not to one opened there while it settles.
+      const insts = captureInstances(store.getSnapshot(), root.environmentId, root.id, path);
       try {
         await fs.delete(root, path, kind);
       } catch (err) {
@@ -1220,7 +1223,7 @@ export function ExplorerPane({
         throw err;
       }
       await loadDir(root, parentRelPath(path), ticket.scope);
-      store.dispatch({ t: "Deleted", scope: ticket.scope, environmentId: root.environmentId, rootId: root.id, path });
+      store.dispatch({ t: "Deleted", scope: ticket.scope, environmentId: root.environmentId, rootId: root.id, path, insts });
       store.commit(ticket, () => flashNotice(`Deleted ${name}`));
     } catch (e) {
       store.commit(ticket, () => setOpError(errText(e)));

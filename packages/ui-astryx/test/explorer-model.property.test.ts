@@ -14,6 +14,7 @@ import {
 } from "../src/explorer-model.ts";
 import {
   canSave,
+  captureInstances,
   createWorkspaceModel,
   deleteBlock,
   holdsWork,
@@ -30,6 +31,7 @@ import {
   type ScopeKey,
   type TabModel,
   type WorkspaceEvent,
+  type ScopeModel,
   type WorkspaceModel,
 } from "../src/explorer-workspace-model.ts";
 
@@ -151,8 +153,19 @@ class Sim {
     const before = this.model;
     const next = reduce(before, ev);
     // 4. An event for scope X never changes scope Y, nor which scope is shown (unless it is the switch).
+    //    Exception: provider facts (a committed move, a delete) are about the root's one file tree, so every scope
+    //    showing that root follows them; even then another scope's listings, locks and drafts are untouched.
     const target = ev.t === "SwitchScope" ? ev.to : ev.scope;
-    for (const [k, v] of before.scopes) if (k !== target && next.scopes.get(k) !== v) throw new Error(`event ${ev.t} for ${String(target)} changed scope ${String(k)}`);
+    const rootFact = ev.t === "MoveCommitted" || ev.t === "Deleted";
+    for (const [k, v] of before.scopes) {
+      const after = next.scopes.get(k);
+      if (k === target || after === v) continue;
+      if (!rootFact) throw new Error(`event ${ev.t} for ${String(target)} changed scope ${String(k)}`);
+      if (after!.dirs !== v.dirs || after!.locks !== v.locks) throw new Error(`${ev.t} changed another scope's listings or locks`);
+      // Unsaved work only: a clean draft (equal to the displayed text) may be retired with its tab.
+      const drafts = (sm: ScopeModel) => sm.tabs.filter((t) => t.draft && holdsWork(t)).map((t) => t.draft!.text).sort().join("\u0000");
+      if (drafts(after!) !== drafts(v)) throw new Error(`${ev.t} lost or changed a draft in another scope`);
+    }
     if (ev.t !== "SwitchScope" && next.active !== before.active) throw new Error(`${ev.t} changed the active scope`);
     this.model = next;
     return next;
@@ -308,8 +321,9 @@ class Sim {
     const path = files[i % files.length]!;
     const scope = this.active;
     if (deleteBlock(this.model, scope, ENV, ROOT, path)) return;
+    const insts = captureInstances(this.model, ENV, ROOT, path);
     this.fs.remove(path);
-    this.pending.push(() => void this.dispatch({ t: "Deleted", scope, environmentId: ENV, rootId: ROOT, path }));
+    this.pending.push(() => void this.dispatch({ t: "Deleted", scope, environmentId: ENV, rootId: ROOT, path, insts }));
   }
   switchTo(i: number) {
     const to = SCOPES[i % SCOPES.length]!;
@@ -618,7 +632,7 @@ describe("named review findings", () => {
 
   test("9D_D/1W/4Z1W: moving a folder over a retained descendant keeps ids unique and a dirty tab's draft", () => {
     let m = opened(["src/n.txt", "old/n.txt"]);
-    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "old" });
+    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "old", insts: captureInstances(m, ENV, ROOT, "old") });
     expect(tab(m, "old/n.txt")!.deleted).toBe(true);
     // Clean retained destination: retired, moved tab takes the id.
     let mv: number;
@@ -730,7 +744,7 @@ describe("round 4: pane state lives in the model, and the reducer rules that wer
 
   test("CQBP: a stale or deleted tab is not a cache hit; a stale tab with a draft is", () => {
     let m = opened(["a.txt", "b.txt"]);
-    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "a.txt" });
+    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "a.txt", insts: captureInstances(m, ENV, ROOT, "a.txt") });
     expect(openOutcome(m, "A", idOf("a.txt"), false, 24)).toBe("load");
     expect(openOutcome(m, "A", idOf("b.txt"), false, 24)).toBe("present");
     let r: number;
@@ -747,7 +761,7 @@ describe("round 4: pane state lives in the model, and the reducer rules that wer
     let m = reduce(createWorkspaceModel("A"), { t: "Open", scope: "A", tab: baseTab("a.txt"), reload: true, limit: 24 });
     let rd: number;
     [m, rd] = start(m, { t: "ReadStarted", scope: "A", id: idOf("a.txt") });
-    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "a.txt" });
+    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "a.txt", insts: captureInstances(m, ENV, ROOT, "a.txt") });
     expect(tab(m, "a.txt")).toMatchObject({ loading: false, read: undefined, deleted: true });
     expect(needsRead(tab(m, "a.txt")!)).toBe(false);
     const after = reduce(m, { t: "ReadDone", scope: "A", id: idOf("a.txt"), token: rd, data: doc("ghost", "v1") });
@@ -801,5 +815,74 @@ describe("round 4: pane state lives in the model, and the reducer rules that wer
     expect(activeTabs(m).map((t) => t.path)).toEqual(["b.txt"]);
     m = reduce(m, { t: "SwitchScope", to: undefined });
     expect(activeTabs(m).map((t) => t.path)).toEqual(["u.txt"]);
+  });
+});
+
+describe("provider facts bind to tab instances and apply to every scope on the root", () => {
+  const moveStart = (m: WorkspaceModel, from: string, to: string, scope: ScopeKey = "A") =>
+    start(m, { t: "MoveStarted", scope, environmentId: ENV, rootId: ROOT, from, to });
+  const moveCommit = (m: WorkspaceModel, token: number, from: string, to: string, scope: ScopeKey = "A") =>
+    reduce(m, { t: "MoveCommitted", scope, token, environmentId: ENV, rootId: ROOT, from, to });
+  /** Scope B shows `paths` too, on the same root; A is shown afterwards. */
+  const twoScopes = (paths: string[]) => {
+    let m = opened(paths, "B");
+    m = reduce(m, { t: "SwitchScope", to: "A" });
+    for (const p of paths) {
+      m = reduce(m, { t: "Open", scope: "A", tab: baseTab(p), reload: true, limit: 24 });
+      let tk: number;
+      [m, tk] = start(m, { t: "ReadStarted", scope: "A", id: idOf(p) });
+      m = reduce(m, { t: "ReadDone", scope: "A", id: idOf(p), token: tk, data: doc(`text ${p}`, "v1") });
+    }
+    return m;
+  };
+
+  test("arch-2: a move carries only the tab instances that were under the source when it started", () => {
+    let m = opened(["a.txt"]);
+    let mv: number;
+    [m, mv] = moveStart(m, "a.txt", "b.txt");
+    // The file is replaced at the old path and reopened while the move's refresh is pending.
+    m = reduce(m, { t: "Open", scope: "A", tab: baseTab("a.txt"), reload: true, limit: 24 });
+    m = moveCommit(m, mv, "a.txt", "b.txt");
+    expect(tab(m, "a.txt")).toBeDefined(); // the replacement stays where it was opened
+    expect(tab(m, "a.txt")!.stale).toBe(true);
+    expect(tab(m, "b.txt")).toBeUndefined();
+  });
+
+  test("arch-2/arch-5: a committed move reaches every scope on the root, and their drafts move with them", () => {
+    let m = twoScopes(["d/a.txt"]);
+    m = reduce(m, { t: "Edit", scope: "B", id: idOf("d/a.txt"), text: "typed in B" });
+    expect(moveBlock(m, "A", ENV, ROOT, "d", "x")).toBeDefined(); // B's unsaved work protects the file
+    m = reduce(m, { t: "Revert", scope: "B", id: idOf("d/a.txt") });
+    let mv: number;
+    [m, mv] = moveStart(m, "d", "x");
+    m = reduce(m, { t: "Edit", scope: "B", id: idOf("d/a.txt"), text: "typed while moving" });
+    m = moveCommit(m, mv, "d", "x");
+    expect(tab(m, "d/a.txt", "B")).toBeUndefined();
+    expect(tab(m, "x/a.txt", "B")!.draft!.text).toBe("typed while moving");
+    expect(tab(m, "x/a.txt", "A")).toBeDefined();
+  });
+
+  test("arch-3/arch-5: a delete marks only the instances open when it started, in every scope", () => {
+    let m = twoScopes(["a.txt", "b.txt"]);
+    m = reduce(m, { t: "Edit", scope: "B", id: idOf("a.txt"), text: "typed in B" });
+    expect(deleteBlock(m, "A", ENV, ROOT, "a.txt")).toBeDefined(); // B's unsaved work protects it
+    const insts = captureInstances(m, ENV, ROOT, "b.txt");
+    // b.txt is recreated and reopened in A while the delete settles.
+    m = reduce(m, { t: "Open", scope: "A", tab: baseTab("b.txt"), reload: true, limit: 24 });
+    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "b.txt", insts });
+    expect(tab(m, "b.txt", "A")!.deleted).toBeFalsy(); // the replacement settles on its own
+    expect(tab(m, "b.txt", "A")!.loading).toBe(true);
+    expect(tab(m, "b.txt", "B")!.deleted).toBe(true); // B's view of the deleted file is told
+  });
+
+  test("arch-6: an old-path 'missing' result before the move settles is not carried to the destination", () => {
+    let m = opened(["a.txt"]);
+    let mv: number, rd: number;
+    [m, mv] = moveStart(m, "a.txt", "b.txt");
+    [m, rd] = start(m, { t: "RefreshStarted", scope: "A", id: idOf("a.txt") });
+    m = reduce(m, { t: "ReadFailed", scope: "A", id: idOf("a.txt"), token: rd, message: "ENOENT: no such file" });
+    m = moveCommit(m, mv, "a.txt", "b.txt");
+    expect(tab(m, "b.txt")!.deleted).toBeFalsy();
+    expect(tab(m, "b.txt")!.error).toBeUndefined();
   });
 });

@@ -39,6 +39,8 @@ export type TabModel = OpenDocumentTab & {
   /** The one read allowed to settle this tab. `refresh` reads compare, full reads install. */
   readonly read?: { readonly token: number; readonly refresh: boolean } | undefined;
   readonly conflict?: Conflict | undefined;
+  /** Which opening of this document the tab shows: a new tab or a reload is a new instance. */
+  readonly inst?: number | undefined;
 };
 
 export type DirModel = ExplorerDirState & { readonly token?: number | undefined };
@@ -49,6 +51,8 @@ type MoveLock = {
   readonly rootId: string;
   readonly from: string;
   readonly to: string;
+  /** The tab instances under the source, in every scope, when the move started: only these follow it. */
+  readonly insts: ReadonlySet<string>;
 };
 
 export type ScopeModel = {
@@ -118,7 +122,7 @@ export type WorkspaceEvent =
   | (Addr & { t: "MoveStarted"; environmentId: string; rootId: string; from: string; to: string })
   | (Addr & Tok & { t: "MoveCommitted"; environmentId: string; rootId: string; from: string; to: string })
   | (Addr & Tok & { t: "MoveAborted" })
-  | (Addr & { t: "Deleted"; environmentId: string; rootId: string; path: string })
+  | (Addr & { t: "Deleted"; environmentId: string; rootId: string; path: string; insts: ReadonlySet<string> })
   | (Addr & { t: "Close"; ids: readonly ResourceId[] })
   | (Addr & { t: "Activate"; id: ResourceId | null })
   | (Addr & { t: "Select"; id: ResourceId | null })
@@ -170,6 +174,20 @@ const under = (path: string, base: string) => path === base || (base !== "" && p
 const overlaps = (a: string, b: string) => a === "" || b === "" || under(a, b) || under(b, a);
 const inRoot = (t: OpenDocumentTab, environmentId: string, rootId: string) => t.environmentId === environmentId && t.rootId === rootId;
 
+/** A tab instance across scopes. Provider facts (moves, deletes) bind to these, never to whatever holds a path later. */
+const instKey = (scope: ScopeKey, t: TabModel) => JSON.stringify([scope ?? null, t.id, t.inst ?? 0]);
+/** Every scope's tabs on one root: the provider has one file tree per root, whichever view shows it. */
+function* rootTabs(m: WorkspaceModel, environmentId: string, rootId: string): Generator<readonly [ScopeKey, TabModel]> {
+  for (const [scope, s] of m.scopes) for (const t of s.tabs) if (inRoot(t, environmentId, rootId)) yield [scope, t];
+}
+/** The tab instances, in every scope, that a move or delete of `path` starting now applies to. */
+export function captureInstances(m: WorkspaceModel, environmentId: string, rootId: string, path: string): ReadonlySet<string> {
+  const p = normalizeRelPath(path);
+  const out = new Set<string>();
+  for (const [scope, t] of rootTabs(m, environmentId, rootId)) if (under(t.path, p)) out.add(instKey(scope, t));
+  return out;
+}
+
 /** One move in flight per affected path, in any scope: the provider has one file tree per root. */
 function moveBlockedByLock(m: WorkspaceModel, environmentId: string, rootId: string, from: string, to: string): boolean {
   const f = normalizeRelPath(from);
@@ -185,7 +203,9 @@ export function moveBlock(m: WorkspaceModel, scope: ScopeKey, environmentId: str
   const f = normalizeRelPath(from);
   const d = normalizeRelPath(to);
   if (moveBlockedByLock(m, environmentId, rootId, f, d)) return "Another move is still in progress there.";
-  const tabs = tabsOf(m, scope).filter((t) => inRoot(t, environmentId, rootId));
+  // Work in any scope on this root protects its file: every view of the root shares one file tree.
+  void scope;
+  const tabs = [...rootTabs(m, environmentId, rootId)].map(([, t]) => t);
   for (const t of tabs) if (under(t.path, f) && holdsWork(t)) return "Save or revert the affected drafts first.";
   // A destination tab with work of its own is never replaced: the user resolves it first. Edits made after this
   // check, while the provider works, are kept at commit time instead (see `applyMove`).
@@ -197,7 +217,8 @@ export function moveBlock(m: WorkspaceModel, scope: ScopeKey, environmentId: str
 
 export function deleteBlock(m: WorkspaceModel, scope: ScopeKey, environmentId: string, rootId: string, path: string): string | undefined {
   const p = normalizeRelPath(path);
-  for (const t of tabsOf(m, scope)) if (inRoot(t, environmentId, rootId) && under(t.path, p) && holdsWork(t)) return "Save or revert the affected drafts first.";
+  void scope;
+  for (const [, t] of rootTabs(m, environmentId, rootId)) if (under(t.path, p) && holdsWork(t)) return "Save or revert the affected drafts first.";
   return undefined;
 }
 
@@ -262,9 +283,11 @@ export function reduce(m: WorkspaceModel, ev: WorkspaceEvent): WorkspaceModel {
       const outcome = openOutcome(m, ev.scope, ev.tab.id, ev.reload, ev.limit);
       if (outcome !== "load") return m;
       const existing = s.tabs.find((t) => t.id === ev.tab.id);
-      if (!existing) return withScope(m, ev.scope, { ...s, tabs: [...s.tabs, { ...ev.tab, loading: true }] });
-      return mapTab(m, ev.scope, ev.tab.id, (t) => ({
+      const inst = m.clock + 1;
+      if (!existing) return { ...withScope(m, ev.scope, { ...s, tabs: [...s.tabs, { ...ev.tab, loading: true, inst }] }), clock: inst };
+      return { ...mapTab(m, ev.scope, ev.tab.id, (t) => ({
         ...t,
+        inst,
         loading: true,
         error: undefined,
         deleted: false,
@@ -272,7 +295,7 @@ export function reduce(m: WorkspaceModel, ev: WorkspaceEvent): WorkspaceModel {
         // A clean draft that equals the displayed text belongs to the content about to be replaced.
         draft: t.draft && !t.saving ? undefined : t.draft,
         saveError: t.draft && !t.saving ? undefined : t.saveError,
-      }));
+      })), clock: inst };
     }
 
     case "ReadStarted":
@@ -383,7 +406,14 @@ export function reduce(m: WorkspaceModel, ev: WorkspaceEvent): WorkspaceModel {
       if (!s) return m;
       if (moveBlockedByLock(m, ev.environmentId, ev.rootId, ev.from, ev.to)) return m;
       const token = m.clock + 1;
-      const lock: MoveLock = { token, environmentId: ev.environmentId, rootId: ev.rootId, from: normalizeRelPath(ev.from), to: normalizeRelPath(ev.to) };
+      const lock: MoveLock = {
+        token,
+        environmentId: ev.environmentId,
+        rootId: ev.rootId,
+        from: normalizeRelPath(ev.from),
+        to: normalizeRelPath(ev.to),
+        insts: captureInstances(m, ev.environmentId, ev.rootId, ev.from),
+      };
       return { ...withScope(m, ev.scope, { ...s, locks: [...s.locks, lock] }), clock: token };
     }
     case "MoveAborted": {
@@ -392,22 +422,37 @@ export function reduce(m: WorkspaceModel, ev: WorkspaceEvent): WorkspaceModel {
       return withScope(m, ev.scope, { ...s, locks: s.locks.filter((l) => l.token !== ev.token) });
     }
     case "MoveCommitted": {
-      const s = m.scopes.get(ev.scope);
-      if (!s) return m;
-      const { tabs, idMap } = applyMove(s.tabs, ev.environmentId, ev.rootId, ev.from, ev.to);
-      // The shown tab and the selection follow the move whichever visit settles it, only where they still point
-      // at a moved resource; anything the user chose since is left alone.
-      const activeTabId = s.activeTabId ? (idMap.get(s.activeTabId) ?? s.activeTabId) : s.activeTabId;
-      const selectedId = s.selectedId ? (remapResourceId(s.selectedId, ev.environmentId, ev.rootId, ev.from, ev.to) ?? s.selectedId) : s.selectedId;
-      return withScope(m, ev.scope, { ...s, tabs, activeTabId, selectedId, locks: s.locks.filter((l) => l.token !== ev.token), lastIdMap: idMap });
+      const origin = m.scopes.get(ev.scope);
+      const lock = origin?.locks.find((l) => l.token === ev.token);
+      if (!origin || !lock) return m;
+      // The move is a fact about the root's one file tree: every scope showing that root follows it, and only the
+      // tab instances that were under the source when it started move. A tab opened at the old path since stays.
+      const scopes = new Map(m.scopes);
+      for (const [key, s] of m.scopes) {
+        const { tabs, idMap } = applyMove(s.tabs, ev.environmentId, ev.rootId, ev.from, ev.to, (t) => lock.insts.has(instKey(key, t)));
+        const touched = tabs !== s.tabs || key === ev.scope || (s.selectedId !== null && remapResourceId(s.selectedId, ev.environmentId, ev.rootId, ev.from, ev.to) !== undefined);
+        if (!touched) continue;
+        // The shown tab and the selection follow the move whichever visit settles it, only where they still point
+        // at a moved resource; anything the user chose since is left alone.
+        const activeTabId = s.activeTabId ? (idMap.get(s.activeTabId) ?? s.activeTabId) : s.activeTabId;
+        const selectedId = s.selectedId ? (remapResourceId(s.selectedId, ev.environmentId, ev.rootId, ev.from, ev.to) ?? s.selectedId) : s.selectedId;
+        const locks = key === ev.scope ? s.locks.filter((l) => l.token !== ev.token) : s.locks;
+        scopes.set(key, { ...s, tabs, activeTabId, selectedId, locks, lastIdMap: key === ev.scope || idMap.size ? idMap : s.lastIdMap });
+      }
+      return { ...m, scopes };
     }
 
     case "Deleted": {
-      const s = m.scopes.get(ev.scope);
-      if (!s) return m;
-      const p = normalizeRelPath(ev.path);
-      const tabs = s.tabs.map((t) => (inRoot(t, ev.environmentId, ev.rootId) && under(t.path, p) ? { ...t, deleted: true, stale: true, read: undefined, loading: false } : t));
-      return withScope(m, ev.scope, { ...s, tabs });
+      // Every scope on the root, but only the tab instances that were there when the delete started: a file
+      // recreated and opened at the path since is a different document and settles on its own.
+      const scopes = new Map(m.scopes);
+      let changed = false;
+      for (const [key, s] of m.scopes) {
+        if (!s.tabs.some((t) => ev.insts.has(instKey(key, t)))) continue;
+        changed = true;
+        scopes.set(key, { ...s, tabs: s.tabs.map((t) => (ev.insts.has(instKey(key, t)) ? { ...t, deleted: true, stale: true, read: undefined, loading: false } : t)) });
+      }
+      return changed ? { ...m, scopes } : m;
     }
 
     case "Close": {
@@ -444,11 +489,14 @@ export function applyMove(
   rootId: string,
   from: string,
   to: string,
+  carried: (t: TabModel) => boolean = () => true,
 ): { readonly tabs: readonly TabModel[]; readonly idMap: ReadonlyMap<ResourceId, ResourceId> } {
   const f = normalizeRelPath(from);
   const d = normalizeRelPath(to);
   const prefix = f ? `${f}/` : "";
-  const inSource = (t: TabModel) => inRoot(t, environmentId, rootId) && (t.path === f || (prefix !== "" && t.path.startsWith(prefix)));
+  const atSource = (t: TabModel) => inRoot(t, environmentId, rootId) && (t.path === f || (prefix !== "" && t.path.startsWith(prefix)));
+  const inSource = (t: TabModel) => atSource(t) && carried(t);
+  if (!tabs.some(atSource) && !tabs.some((t) => inRoot(t, environmentId, rootId) && (t.path === d || t.path.startsWith(`${d}/`)))) return { tabs, idMap: new Map() };
   const newPath = (t: TabModel) => (t.path === f ? d : joinRelPath(d, t.path.slice(prefix.length)));
   const idMap = new Map<ResourceId, ResourceId>();
   const retired = new Set<ResourceId>();
@@ -483,8 +531,12 @@ export function applyMove(
       const np = newPath(t);
       const nid = makeResourceId(environmentId, rootId, np);
       idMap.set(t.id, nid);
-      // A read keyed by the old path is void; a tab that is still loading is read again under the new one.
-      out.push({ ...t, ...p, id: nid, path: np, name: baseName(np), read: undefined });
+      // A read keyed by the old path is void; a tab that is still loading is read again under the new one. The move
+      // succeeded, so the file exists at the destination: an old-path "missing" result is not carried over.
+      out.push({ ...t, deleted: false, error: undefined, ...p, id: nid, path: np, name: baseName(np), read: undefined });
+    } else if (atSource(t)) {
+      // Opened at the old path after the move started: a different document, left where it is to be read again.
+      out.push({ ...t, ...p, stale: true });
     } else out.push(p ? { ...t, ...p } : t);
   }
   // Safety net: ids are unique by construction; if a case slipped through, keep both under distinct ids.
