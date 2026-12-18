@@ -78,7 +78,8 @@ steps write), it renews the lease before each capability invocation so a lost le
 before the next external effect, it halts without retry on `StaleRunOwnerError` (the run is
 executing elsewhere), and it releases ownership when its execution pass ends, so a suspended run's
 resumer always claims fresh. Ownership is claimed automatically when the store implements the
-extension; SQLite and memory stores keep the legacy single-process behavior.
+extension, as the PostgreSQL and SQLite stores do; the memory store keeps the legacy single-process
+behavior, and a runtime asked to hold ambiguous steps refuses to start on it.
 
 Worker identity is per runtime instance, so a process restart reclaims with a new generation. The
 executor stamps the owning generation on its `run.invocation.progress` events. When a recovering
@@ -103,5 +104,4 @@ ownership, stale-write fencing and observable loss, not exactly-once physics.
 Run ownership leases the execution right of one run and its run-scoped writes. It does not fence
 shared-state threads, commitments, inbox processing or arbitrary external operations, and it does
 not authenticate workers; production identities, tenant isolation and aggregate containment
-remain separate debts. The SQLite and memory stores remain legacy single-process adapters until
-they implement the fenced methods.
+remain separate debts. The memory store remains a legacy single-process adapter.

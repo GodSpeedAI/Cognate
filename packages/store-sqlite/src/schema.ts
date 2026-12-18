@@ -132,6 +132,20 @@ export const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE outbox ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0;
     `,
   },
+  {
+    // Fenced run-write ownership (docs/contracts/run-write-ownership.md). One row per enrolled run: the current
+    // owner, a generation advanced by every reclaim and release (which fences earlier passes for good), and an
+    // expiry used only as reclaim eligibility. A run with no row is unenrolled and keeps the legacy writes.
+    version: 5,
+    sql: `
+      CREATE TABLE run_leases (
+        run_id TEXT PRIMARY KEY,
+        owner_id TEXT,
+        generation INTEGER NOT NULL,
+        claimed_until INTEGER NOT NULL
+      );
+    `,
+  },
 ];
 
 /** Apply any migration not yet recorded in `schema_versions`, inside one transaction. */

@@ -1,5 +1,5 @@
 // Two-process run-write ownership journeys (docs/contracts/run-write-ownership.md). Two
-// runtimes against one PostgreSQL store: a worker whose lease expires is fenced at its next
+// runtimes against one store (PostgreSQL and SQLite for the journey that must hold on both): a worker whose lease expires is fenced at its next
 // write; the recovering worker never re-performs the interrupted external effect under
 // `ambiguousSteps: "wait"`, records the ambiguity and completes only from an explicit
 // reconciliation; the default `reexecute` mode preserves the historical single-process
@@ -8,6 +8,10 @@ import { expect, test } from "bun:test";
 import { openPostgresStore } from "@godspeedai/cognate-store-postgres";
 import type { AgentDefinition, RuntimeService } from "@godspeedai/cognate-runtime-api";
 import type { Json } from "@godspeedai/cognate-events";
+import { createMemoryStore } from "@godspeedai/cognate-store-memory";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createRuntime } from "../src/index.ts";
 
 const url = process.env.COGNATE_TEST_POSTGRES_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/postgres";
@@ -85,12 +89,31 @@ async function awaitStatus(service: RuntimeService, runId: string, status: strin
   }
 }
 
-test("a reclaimed owner is fenced and the recovering worker reconciles the ambiguous effect without repeating it", async () => {
-  const schema = `cognate_own_rt_${Date.now().toString(36)}`;
+/** One durable store both runtimes of a journey open, and how to remove it. */
+const STORES = {
+  postgres: () => {
+    const schema = `cognate_own_rt_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    return {
+      store: { postgres: { url, schema } },
+      remove: async () => {
+        const cleaner = await openPostgresStore({ url, schema, pollMs: 0 });
+        await cleaner.dropSchema();
+        await cleaner.close();
+      },
+    };
+  },
+  sqlite: () => {
+    const dir = mkdtempSync(join(tmpdir(), "cognate-own-rt-"));
+    return { store: { sqlite: { path: join(dir, "cognate.sqlite") } }, remove: async () => rmSync(dir, { recursive: true, force: true }) };
+  },
+} as const;
+
+for (const kind of ["postgres", "sqlite"] as const) test(`${kind}: the recovering worker reconciles the ambiguous effect without repeating it`, async () => {
+  const { store, remove } = STORES[kind]();
   const gate = makeGate();
   const tool = blockedTool(gate);
   const make = () => createRuntime({
-    store: { postgres: { url, schema } },
+    store,
     agents: [workerAgent],
     components: [tool.component],
     execution: { runOwnership: { leaseMs: 250, ambiguousSteps: "wait" } },
@@ -135,11 +158,18 @@ test("a reclaimed owner is fenced and the recovering worker reconciles the ambig
     await Bun.sleep(100);
     await runtimeA.close().catch(() => {});
     await runtimeB?.close().catch(() => {});
-    const cleaner = await openPostgresStore({ url, schema, pollMs: 0 });
-    await cleaner.dropSchema();
-    await cleaner.close();
+    await remove();
   }
 }, 45_000);
+
+test("holding ambiguous steps is refused on a store that cannot own a run", async () => {
+  await expect(createRuntime({
+    store: { store: createMemoryStore() },
+    agents: [workerAgent],
+    execution: { runOwnership: { ambiguousSteps: "wait" } },
+    ...allow,
+  })).rejects.toThrow(/run-write ownership/);
+});
 
 test("default ambiguousSteps reexecute keeps the historical single-process restart behavior", async () => {
   const schema = `cognate_own_rt_${Date.now().toString(36)}_2`;

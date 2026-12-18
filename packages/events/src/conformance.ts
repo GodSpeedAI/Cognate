@@ -1,7 +1,7 @@
 // Durable store conformance kit. Every DurableStore implementation must pass it unchanged.
 import { afterEach, describe, expect, test } from "bun:test";
-import { CheckpointConflictError, CommitDeadlineError, ConcurrencyError, EnvelopeValidationError, IdempotencyMismatchError, RecordConflictError } from "./errors.ts";
-import type { DurableStore, NewEvent, StoreFactory, StoreHandle, StoredEvent } from "./types.ts";
+import { CheckpointConflictError, CommitDeadlineError, ConcurrencyError, EnvelopeValidationError, IdempotencyMismatchError, RecordConflictError, RunOwnershipHeldError, StaleRunOwnerError } from "./errors.ts";
+import type { CommitRequest, DurableStore, NewEvent, RunOwnershipIdentity, StoreFactory, StoreHandle, StoredEvent } from "./types.ts";
 import { storeHeadPosition } from "./snapshot.ts";
 
 export function event(eventType: string, payload: NewEvent["payload"] = {}, overrides: Partial<NewEvent> = {}): NewEvent {
@@ -24,6 +24,8 @@ export interface StoreKitOptions {
   readonly persistent: boolean;
   /** Assert that this store implements the optional fenced outbox lease extension. */
   readonly fencedOutbox?: boolean;
+  /** Assert that this store implements fenced run-write ownership (docs/contracts/run-write-ownership.md). */
+  readonly runOwnership?: boolean;
   /** Assert support for deadline-bounded admission. */
   readonly commitBefore?: boolean;
 }
@@ -37,6 +39,104 @@ export function storeConformance(name: string, factory: StoreFactory, options: S
   };
   afterEach(async () => {
     for (const handle of handles.splice(0)) await handle.dispose();
+  });
+
+  if (options.runOwnership) describe(`${name}: fenced run-write ownership (docs/contracts/run-write-ownership.md)`, () => {
+    let clock = 1_000;
+    const at = (ms: number) => (clock += ms);
+    const runEvent = (runId: string, ordinal: number): NewEvent => event("ownership.test", { ordinal }, { runId });
+    const runAppend = (runId: string, ordinal: number, runOwnership?: RunOwnershipIdentity) => ({
+      streamId: `run-${runId}`, expectedVersion: ordinal - 1, events: [runEvent(runId, ordinal)], ...(runOwnership ? { runOwnership } : {}),
+    });
+
+    test("run ownership is exclusive, reclaims only after expiry, and fences generations", async () => {
+      const store = await open();
+      const claim = store.claimRunOwnership!;
+      const renew = store.renewRunOwnership!;
+      const release = store.releaseRunOwnership!;
+
+      // First claim enrolls the run at generation 1.
+      const nowOne = at(0);
+      const first = await claim({ runId: "run-A", ownerId: "worker-1", now: nowOne, leaseMs: 5_000 });
+      expect(first).toMatchObject({ runId: "run-A", ownerId: "worker-1", generation: 1, expiresAt: nowOne + 5_000 });
+
+      // A different owner is refused while the lease is unexpired, with the current lease as truth.
+      await expect(claim({ runId: "run-A", ownerId: "worker-2", now: at(1), leaseMs: 5_000 })).rejects.toBeInstanceOf(RunOwnershipHeldError);
+
+      // The same owner refreshes without advancing the generation.
+      const refresh = await claim({ runId: "run-A", ownerId: "worker-1", now: at(1), leaseMs: 10_000 });
+      expect(refresh.generation).toBe(1);
+
+      // Renewal requires the exact identity and an unexpired lease.
+      expect(await renew({ runId: "run-A", ownerId: "worker-1", generation: 1, now: at(0), leaseMs: 5_000 })).toBe(true);
+      expect(await renew({ runId: "run-A", ownerId: "worker-1", generation: 99, now: at(0), leaseMs: 5_000 })).toBe(false);
+      expect(await renew({ runId: "run-A", ownerId: "worker-2", generation: 1, now: at(0), leaseMs: 5_000 })).toBe(false);
+
+      // Reclaim after expiry advances the generation and replaces the owner.
+      const late = at(30_000);
+      const reclaimed = await claim({ runId: "run-A", ownerId: "worker-2", now: late, leaseMs: 5_000 });
+      expect(reclaimed).toMatchObject({ runId: "run-A", ownerId: "worker-2", generation: 2 });
+
+      // Release clears the owner, advances the generation and keeps the run enrolled.
+      expect(await release({ runId: "run-A", ownerId: "worker-2", generation: 2 })).toBe(true);
+      expect(await renew({ runId: "run-A", ownerId: "worker-2", generation: 2, now: at(0), leaseMs: 5_000 })).toBe(false);
+      // A post-release claim reclaims through the expired, ownerless row: the release advanced the
+      // generation to 3 and the reclaim advances it again to 4 — every earlier worker stays fenced.
+      const reopened = await claim({ runId: "run-A", ownerId: "worker-3", now: at(1), leaseMs: 5_000 });
+      expect(reopened.generation).toBe(4);
+    });
+
+    test("enrolled runs fence run-scoped appends by owner and generation; unenrolled runs stay legacy", async () => {
+      const store = await open();
+      const claim = store.claimRunOwnership!;
+      const now = at(0);
+      await claim({ runId: "run-B", ownerId: "worker-1", now, leaseMs: 60_000 });
+      const ownership = { runId: "run-B", ownerId: "worker-1", generation: 1 };
+
+      // Credited append commits.
+      const credited: CommitRequest = { appends: [runAppend("run-B", 1, ownership)] };
+      expect((await store.commit(credited)).kind).toBe("committed");
+
+      // A stale generation is refused with nothing appended.
+      const stale: CommitRequest = { appends: [runAppend("run-B", 2, { ...ownership, generation: 0 })] };
+      await expect(store.commit(stale)).rejects.toBeInstanceOf(StaleRunOwnerError);
+      expect((await store.readStream("run-run-B"))).toHaveLength(1);
+
+      // A missing credential on an enrolled run is an administrative write (cancel, continuation
+      // resolution, artifacts from another process) and commits under its own authorization.
+      const administrative: CommitRequest = { appends: [runAppend("run-B", 2)] };
+      expect((await store.commit(administrative)).kind).toBe("committed");
+      expect((await store.readStream("run-run-B"))).toHaveLength(2);
+
+      // A wrong owner is refused even with the right generation, with nothing appended.
+      const wrongOwner: CommitRequest = { appends: [{ ...runAppend("run-B", 3, { ...ownership, ownerId: "worker-2" }), expectedVersion: 2 }] };
+      await expect(store.commit(wrongOwner)).rejects.toBeInstanceOf(StaleRunOwnerError);
+      expect((await store.readStream("run-run-B"))).toHaveLength(2);
+
+      // Events carrying an enrolled runId are fenced even when the credential names another run:
+      // the credential's own run is unenrolled, so presenting it is refused and nothing commits.
+      const smuggled: CommitRequest = { appends: [{ ...runAppend("run-C", 1, { runId: "run-C", ownerId: "worker-1", generation: 1 }), events: [runEvent("run-B", 2)] }] };
+      await expect(store.commit(smuggled)).rejects.toBeInstanceOf(StaleRunOwnerError);
+      expect((await store.readStream("run-run-B"))).toHaveLength(2);
+
+      // Unenrolled runs keep the exact legacy write behavior.
+      const legacy: CommitRequest = { appends: [runAppend("run-C", 1)] };
+      expect((await store.commit(legacy)).kind).toBe("committed");
+
+      // Presenting a credential for a run that never claimed ownership is refused.
+      const neverClaimed: CommitRequest = { appends: [runAppend("run-D", 1, { runId: "run-D", ownerId: "worker-1", generation: 1 })] };
+      await expect(store.commit(neverClaimed)).rejects.toBeInstanceOf(StaleRunOwnerError);
+    });
+
+    test("ownership survives closing and reopening the store", async () => {
+      if (!options.persistent) return;
+      const handle = await factory();
+      handles.push(handle);
+      await handle.store.claimRunOwnership!({ runId: "run-P", ownerId: "before", now: 0, leaseMs: 1_000 });
+      const reopened = await handle.reopen!();
+      await expect(reopened.claimRunOwnership!({ runId: "run-P", ownerId: "after", now: 999, leaseMs: 1_000 })).rejects.toBeInstanceOf(RunOwnershipHeldError);
+      expect(await reopened.claimRunOwnership!({ runId: "run-P", ownerId: "after", now: 1_000, leaseMs: 1_000 })).toMatchObject({ generation: 2 });
+    });
   });
 
   describe(`${name}: streams (§10)`, () => {

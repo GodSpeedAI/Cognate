@@ -39,6 +39,10 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       throw new Error("Concurrent execution requires a store with complete fenced outbox lease support");
     }
   }
+  // Holding an ambiguous step needs an owner per pass: a store without one would repeat the effect without saying so.
+  if(options.execution?.runOwnership?.ambiguousSteps==="wait" && typeof options.store!=="string" && "store" in options.store && !options.store.store.claimRunOwnership){
+    throw new Error('ambiguousSteps: "wait" requires a store with fenced run-write ownership');
+  }
   const slots=new ExecutionSlots(capacity);
   // Fenced run-write ownership worker identity (docs/contracts/run-write-ownership.md). Per
   // runtime instance: a restarted process reclaims with a fresh generation.
