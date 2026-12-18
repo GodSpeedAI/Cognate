@@ -166,8 +166,34 @@ async function ensureNew(root: BrowserDirectoryHandle, path: string) {
   // Providers that cannot look a name up still get the exact-name check.
   for await (const [entry] of dir.entries()) if (entry === name) throw Error("A resource with that name already exists.");
 }
-async function removeCreated(parent: BrowserDirectoryHandle, name: string) {
-  await parent.removeEntry(name, { recursive: true }).catch(() => {});
+/**
+ * Undo a single file this operation created. Never recursive: a directory tree is never removed on
+ * failure, because a handle cannot prove that everything under it is ours. When even this cleanup fails
+ * the caller learns that the file may remain; when it works the original error is kept.
+ */
+async function removeCreatedFile(parent: BrowserDirectoryHandle, name: string, original: unknown): Promise<never> {
+  try {
+    await parent.removeEntry(name, { recursive: false });
+  } catch {
+    const why = original instanceof Error ? original.message : String(original);
+    throw Error(`${why} The incomplete file "${name}" may remain; refresh the folder and remove it.`);
+  }
+  throw original;
+}
+/**
+ * True when the source directory is the destination parent or one of its ancestors, decided by handle
+ * identity from the root down, so a case-insensitive spelling cannot hide a copy into itself. Providers
+ * without `isSameEntry` fall back to the caller's path-string guard.
+ */
+async function containsDestination(root: BrowserDirectoryHandle, source: BrowserDirectoryHandle, destParent: string) {
+  if (!source.isSameEntry) return false;
+  let cur = root;
+  if (await source.isSameEntry(cur)) return true;
+  for (const part of normalizeRelPath(destParent).split("/").filter(Boolean)) {
+    cur = await cur.getDirectoryHandle(part);
+    if (await source.isSameEntry(cur)) return true;
+  }
+  return false;
 }
 /** True when the text mixes CRLF with bare LF, which a single-ending rewrite would silently convert. */
 export function hasMixedLineEndings(text: string) {
@@ -246,6 +272,14 @@ export function createBrowserDirectoryFs(
     return h;
   };
 
+  // Every mutation of this adapter runs one at a time, so "the name is free" and "create it" cannot interleave.
+  let tail: Promise<unknown> = Promise.resolve();
+  const serial = <T>(op: () => Promise<T>): Promise<T> => {
+    const run = tail.then(op, op);
+    tail = run.catch(() => {});
+    return run;
+  };
+
   const ensureWrite = async (handle: BrowserDirectoryHandle): Promise<void> => {
     if (handle.queryPermission) {
       const cur = await handle.queryPermission({ mode: "readwrite" });
@@ -305,7 +339,7 @@ export function createBrowserDirectoryFs(
       };
     },
 
-    async createFile(root, relPath, content = "") {
+    createFile: (root, relPath, content = "") => serial(async () => {
       const rh = requireHandle(root);
       await ensureWrite(rh);
       await ensureNew(rh, relPath);
@@ -320,20 +354,23 @@ export function createBrowserDirectoryFs(
           throw err;
         }
       } catch (err) {
-        // ensureNew proved the name was free, so the empty file is this call's own leftover.
-        await removeCreated(await resolveDirHandle(rh, parentRelPath(normalizeRelPath(relPath))), baseName(normalizeRelPath(relPath)));
-        throw err;
+        // ensureNew proved the name was free inside this adapter's queue, so this one file is ours.
+        await removeCreatedFile(
+          await resolveDirHandle(rh, parentRelPath(normalizeRelPath(relPath))),
+          baseName(normalizeRelPath(relPath)),
+          err,
+        );
       }
-    },
+    }),
 
-    async createDirectory(root, relPath) {
+    createDirectory: (root, relPath) => serial(async () => {
       const rh = requireHandle(root);
       await ensureWrite(rh);
       await ensureNew(rh, relPath);
       await resolveDirHandle(rh, relPath, true);
-    },
+    }),
 
-    async write(root, relPath, content, expectedVersion) {
+    write: (root, relPath, content, expectedVersion) => serial(async () => {
       assertWritableText(content, MAX_BROWSER_READ_BYTES);
       const rh = requireHandle(root);
       await ensureWrite(rh);
@@ -342,6 +379,7 @@ export function createBrowserDirectoryFs(
       if (before.size > MAX_BROWSER_READ_BYTES || !expectedVersion || (await fileVersion(before)) !== expectedVersion)
         throw Error("File changed on disk. Your draft is kept.");
       const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await before.arrayBuffer());
+      if (/\r(?!\n)/.test(raw)) throw Error("Mixed or unsupported line endings. Save in a source editor.");
       if (hasMixedLineEndings(raw))
         throw Error("This file mixes CRLF and LF line endings; saving would rewrite them. Your draft is kept.");
       const saved =
@@ -361,9 +399,9 @@ export function createBrowserDirectoryFs(
       if (new TextDecoder("utf-8", { ignoreBOM: true }).decode(await after.arrayBuffer()) !== saved)
         throw Error("Could not verify the saved file.");
       return { version: await fileVersion(after) };
-    },
+    }),
 
-    async delete(root, relPath, kind) {
+    delete: (root, relPath, kind) => serial(async () => {
       const rh = requireHandle(root);
       await ensureWrite(rh);
       const norm = normalizeRelPath(relPath);
@@ -376,19 +414,23 @@ export function createBrowserDirectoryFs(
         for await (const _ of dir.entries()) throw Error("Only empty device folders can be removed.");
       }
       await parent.removeEntry(baseName(norm), { recursive: false });
-    },
+    }),
 
-    async copy(root, srcRelPath, destRelPath) {
+    copy: (root, srcRelPath, destRelPath) => serial(async () => {
       const rh = requireHandle(root);
       await ensureWrite(rh);
       const srcNorm = normalizeRelPath(srcRelPath);
       const destNorm = normalizeRelPath(destRelPath);
       if (!srcNorm || !destNorm || destNorm.startsWith(srcNorm + "/")) throw Error("Invalid copy destination.");
       await ensureNew(rh, destNorm);
+      let srcFile: BrowserFileHandle | undefined;
       try {
-        const srcFile = await resolveFileHandle(rh, srcNorm, false);
+        srcFile = await resolveFileHandle(rh, srcNorm, false);
+      } catch (err) {
+        if ((err as Error).name !== "TypeMismatchError") throw err;
+      }
+      if (srcFile) {
         const f = await srcFile.getFile();
-
         const destFile = await resolveFileHandle(rh, destNorm, true);
         try {
           const writable = await destFile.createWritable();
@@ -400,23 +442,23 @@ export function createBrowserDirectoryFs(
             throw err;
           }
         } catch (err) {
-          await removeCreated(await resolveDirHandle(rh, parentRelPath(destNorm)), baseName(destNorm));
-          throw err;
+          await removeCreatedFile(await resolveDirHandle(rh, parentRelPath(destNorm)), baseName(destNorm), err);
         }
-      } catch (err) {
-        if ((err as Error).name !== "TypeMismatchError") throw err;
-        const srcDir = await resolveDirHandle(rh, srcNorm, false);
-        await assertNoProtectedDescendants(srcDir);
-        const destDir = await resolveDirHandle(rh, destNorm, true);
-        try {
-          await copyDirectoryRecursive(srcDir, destDir);
-        } catch (copyErr) {
-          // ensureNew proved the destination was free, so everything under it is this copy's own.
-          await removeCreated(await resolveDirHandle(rh, parentRelPath(destNorm)), baseName(destNorm));
-          throw copyErr;
-        }
+        return;
       }
-    },
+      const srcDir = await resolveDirHandle(rh, srcNorm, false);
+      await assertNoProtectedDescendants(srcDir);
+      // Handle identity, not spelling: "Src" and "src/child" are the same folder on a case-insensitive volume.
+      if (await containsDestination(rh, srcDir, parentRelPath(destNorm))) throw Error("Invalid copy destination.");
+      const destDir = await resolveDirHandle(rh, destNorm, true);
+      try {
+        await copyDirectoryRecursive(srcDir, destDir);
+      } catch (copyErr) {
+        // A copied tree is never removed on failure: report what is true instead.
+        const why = copyErr instanceof Error ? copyErr.message : String(copyErr);
+        throw Error(`Copy stopped; ${destNorm} may be incomplete. ${why}`);
+      }
+    }),
   };
 }
 

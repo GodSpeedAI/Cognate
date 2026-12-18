@@ -138,7 +138,7 @@ describe("filesystem safety (explorer-fs)", () => {
     expect([...top.children.keys()].sort()).toEqual(["dst", "src"]);
   });
 
-  test("a folder copy that fails part-way removes only what it created", async () => {
+  test("a folder copy that fails part-way is reported as incomplete, never recursively removed", async () => {
     const top = folder({ src: folder({ a: file("1"), b: file("2") }), keep: file("k") }) as Node & { kind: "directory" };
     const base = dirOf(top, false);
     let writes = 0;
@@ -163,8 +163,8 @@ describe("filesystem safety (explorer-fs)", () => {
       },
     };
     const fs = createBrowserDirectoryFs(() => handle);
-    await expect(fs.copy!(root, "src", "dst")).rejects.toThrow("disk full");
-    expect([...top.children.keys()].sort()).toEqual(["keep", "src"]);
+    await expect(fs.copy!(root, "src", "dst")).rejects.toThrow("Copy stopped; dst may be incomplete");
+    expect([...top.children.keys()].sort()).toEqual(["dst", "keep", "src"]);
     expect((top.children.get("src") as Node & { kind: "directory" }).children.size).toBe(2);
   });
 
