@@ -4,12 +4,25 @@ export type NotebookEndpoint = { url: string; token?: string | undefined };
 type Row = { name: string; raw: string; version: number };
 export const localRoot = (scope: string) => "astryx:composition:1:" + encodeURIComponent(scope);
 const keyOf = (root: string, name: string) => (name === "Notebook" ? root : root + ":book/" + encodeURIComponent(name));
-const warn = (e: BeforeUnloadEvent) => {
+const warnOf = () => (e: BeforeUnloadEvent) => {
   e.preventDefault();
   e.returnValue = true;
 };
 
+/**
+ * Drafts a closed shelf never sent, kept per authority identity until a shelf with the same identity adopts them.
+ * They are never sent automatically: the adopting shelf shows them as failed saves, so the user decides (Retry).
+ * The registry owns its own page-exit warning while it holds anything.
+ */
+const unsent = new Map<string, Map<string, Row>>();
+const unsentWarn = warnOf();
+const syncUnsentWarning = () => {
+  if (unsent.size) window.addEventListener("beforeunload", unsentWarn);
+  else window.removeEventListener("beforeunload", unsentWarn);
+};
+
 class Conflict extends Error {}
+class Closed extends Error {}
 const digest = async (raw: string) =>
   Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw))), (n) =>
     n.toString(16).padStart(2, "0"),
@@ -46,6 +59,11 @@ export class NotebookShelf {
   /** Stable across shelf instances: scope, endpoint and principal. Never contains the token itself. */
   readonly identity: string;
   private listeners = new Set<() => void>();
+  /** This shelf's own page-exit warning: its lifetime follows this shelf's obligations, not any other shelf's. */
+  private warn = warnOf();
+  /** Keys whose latest text the server has not acknowledged. */
+  private unacked = new Set<string>();
+  private closed = false;
   private headers: Record<string, string> = { "content-type": "application/json" };
   constructor(
     private endpoint: NotebookEndpoint,
@@ -107,9 +125,57 @@ export class NotebookShelf {
     return this.conflicts.size > 0;
   }
   private notify() {
-    if (this.busy || this.errors.size) window.addEventListener("beforeunload", warn);
-    else window.removeEventListener("beforeunload", warn);
+    if (!this.closed && (this.busy || this.errors.size)) window.addEventListener("beforeunload", this.warn);
+    else window.removeEventListener("beforeunload", this.warn);
     for (const cb of this.listeners) cb();
+  }
+  /**
+   * The workspace that authorized this shelf is gone. A write already sent finishes under the authority it was
+   * sent with; nothing queued is sent afterwards. Text the server has not acknowledged is kept for a later shelf with
+   * the same identity, which offers it as a failed save instead of sending it.
+   */
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.keepUnsent();
+    this.notify();
+  }
+  private keepUnsent() {
+    if (!this.unacked.size) return;
+    const kept = unsent.get(this.identity) ?? new Map<string, Row>();
+    for (const key of this.unacked) {
+      const row = this.rows.get(key);
+      if (row) kept.set(key, { ...row });
+    }
+    unsent.set(this.identity, kept);
+    syncUnsentWarning();
+  }
+  /** Our own write landed after close: a kept draft typed on top of it is now based on that revision. */
+  private rebase(key: string, version: number) {
+    const kept = this.closed ? unsent.get(this.identity)?.get(key) : undefined;
+    if (kept) kept.version = version;
+  }
+  /** A write that was already in flight when this shelf closed landed after all: it is not unsent. */
+  private settled(key: string, raw: string) {
+    if (!this.closed) return;
+    const kept = unsent.get(this.identity);
+    if (kept?.get(key)?.raw !== raw) return;
+    kept.delete(key);
+    if (!kept.size) unsent.delete(this.identity);
+    syncUnsentWarning();
+  }
+  /** Bring back drafts an earlier shelf with this identity could not send, as failed saves awaiting Retry. */
+  private adoptUnsent() {
+    const kept = unsent.get(this.identity);
+    if (!kept) return;
+    unsent.delete(this.identity);
+    syncUnsentWarning();
+    for (const [key, row] of kept) {
+      // Keep the revision the draft was based on: a server copy that moved on since then is a conflict.
+      this.rows.set(key, { ...row });
+      this.unacked.add(key);
+      this.errors.set(key, row.name + " has changes that were not saved before the workspace changed. Retry to save them.");
+    }
   }
   async load() {
     const res = await fetch(this.endpoint.url, { headers: this.headers, cache: "no-store" });
@@ -146,6 +212,8 @@ export class NotebookShelf {
       }
       localStorage.setItem(marker, JSON.stringify({ revision, destination: dest }));
     }
+    this.adoptUnsent();
+    this.notify();
     return this;
   }
   private migratedRevision(marker: string) {
@@ -159,6 +227,8 @@ export class NotebookShelf {
     return key === this.root ? "Notebook" : decodeURIComponent(key.slice((this.root + ":book/").length));
   }
   private async send(row: Row) {
+    // Checked when the request would start: a queued write never runs under a successor's authority.
+    if (this.closed) throw new Closed("Shelf closed");
     const res = await fetch(this.endpoint.url, { method: "POST", headers: this.headers, body: JSON.stringify(row) });
     if (res.status === 409) throw new Conflict("Save refused");
     if (!res.ok) throw Error("Save refused");
@@ -168,6 +238,8 @@ export class NotebookShelf {
     const row = this.rows.get(key) ?? { name: this.name(key), raw, version: 0 };
     row.raw = raw;
     this.rows.set(key, row);
+    this.unacked.add(key);
+    if (this.closed) return this.keepUnsent();
     // A flush that has not started yet will send the newest raw, so one waiting flush is enough.
     if (this.flushWaiting.has(key)) return;
     this.flushWaiting.add(key);
@@ -203,7 +275,7 @@ export class NotebookShelf {
   /** After a refused write, learn what the server holds before sending anything again. Runs inside the key's queue. */
   private async reconcile(key: string) {
     const row = this.rows.get(key);
-    if (!row) return;
+    if (!row || this.closed) return;
     const mine = row.raw;
     this.notify();
     try {
@@ -213,6 +285,10 @@ export class NotebookShelf {
       if (server && server.raw === row.raw) {
         // The write did land (another tab, or a lost response): acknowledge it.
         row.version = server.version;
+        if (row.raw === mine) {
+          this.unacked.delete(key);
+          this.settled(key, mine);
+        }
         this.conflicts.delete(key);
         this.errors.delete(key);
         // Typed while we were asking: that edit still needs its own write.
@@ -238,8 +314,12 @@ export class NotebookShelf {
       do {
         sent = row.raw;
         row.version = await this.send(row);
+        this.rebase(key, row.version);
       } while (row.raw !== sent);
+      this.unacked.delete(key);
+      this.settled(key, sent);
     } catch (err) {
+      if (err instanceof Closed) return;
       this.errors.set(key, row.name + " was not saved. Check the connection or download a copy before reloading.");
       if (err instanceof Conflict) await this.reconcile(key);
     }

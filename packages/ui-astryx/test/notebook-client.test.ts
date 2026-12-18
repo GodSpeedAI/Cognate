@@ -157,3 +157,110 @@ describe("mechanism C: one writer per notebook key", () => {
     }
   });
 });
+
+describe("a shelf's lifetime owns its obligations", () => {
+  const unloadBlocked = () => {
+    const e = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+
+  test("arch-1: an idle shelf finishing a save keeps the page-exit warning another shelf still needs", async () => {
+    const real = globalThis.fetch;
+    let refuse = true;
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      await wait(5);
+      if (init?.method !== "POST") return Response.json([]);
+      if (refuse && String(init.body).includes("fails")) return new Response(null, { status: 500 });
+      return Response.json({ version: 1 });
+    }) as unknown as typeof fetch;
+    try {
+      const a = await new NotebookShelf({ url: "http://a" }, localRoot("a")).load();
+      const b = await new NotebookShelf({ url: "http://b" }, localRoot("b")).load();
+      a.setItem(localRoot("a"), note("fails"));
+      await wait(40);
+      expect(a.failed()).toBe(true);
+      b.setItem(localRoot("b"), note("lands"));
+      await wait(40);
+      expect(b.failed()).toBe(false);
+      expect(unloadBlocked()).toBe(true); // a's failed draft still guards the page
+      refuse = false;
+      a.retry();
+      await wait(40);
+      expect(unloadBlocked()).toBe(false);
+    } finally {
+      globalThis.fetch = real;
+    }
+  });
+
+  test("arch-4: after close nothing queued is sent; a later shelf with the same identity offers it for Retry", async () => {
+    const s = server([{ name: "Notebook", raw, version: 1 }], 30);
+    try {
+      const key = localRoot("owner");
+      const old = await new NotebookShelf({ url: "http://x" }, key).load();
+      old.setItem(key, note("first"));
+      await wait(5); // first write in flight
+      old.setItem(key, note("second")); // would be sent by the same flush after the first lands
+      old.close();
+      await wait(80);
+      expect(s.stats.posts).toBe(1); // only the write already in flight
+      expect(s.rows.get("Notebook")!.raw).toBe(note("first"));
+      expect(unloadBlocked()).toBe(true); // the unsent draft guards the page while nobody holds it
+
+      const next = await new NotebookShelf({ url: "http://x" }, key).load();
+      expect(next.getItem(key)).toBe(note("second"));
+      expect(next.failed()).toBe(true); // shown, not sent
+      await wait(60);
+      expect(s.stats.posts).toBe(1);
+      next.retry();
+      await wait(80);
+      expect(next.failed()).toBe(false);
+      expect(s.rows.get("Notebook")!.raw).toBe(note("second"));
+      expect(unloadBlocked()).toBe(false);
+    } finally {
+      s.restore();
+    }
+  });
+
+  test("arch-4: a different identity never receives another shelf's unsent draft", async () => {
+    const s = server([{ name: "Notebook", raw, version: 1 }], 30);
+    try {
+      const key = localRoot("owner2");
+      const old = await new NotebookShelf({ url: "http://x", token: "t1" }, key).load();
+      old.setItem(key, note("first"));
+      await wait(5);
+      old.setItem(key, note("second"));
+      old.close();
+      await wait(80);
+      const other = await new NotebookShelf({ url: "http://x", token: "t2" }, key).load();
+      expect(other.failed()).toBe(false);
+      expect(other.getItem(key)).toBe(note("first"));
+      // Clean up the registry for later tests: the original identity adopts its draft and saves it.
+      const back = await new NotebookShelf({ url: "http://x", token: "t1" }, key).load();
+      expect(back.getItem(key)).toBe(note("second"));
+      back.retry();
+      await wait(80);
+      expect(unloadBlocked()).toBe(false);
+    } finally {
+      s.restore();
+    }
+  });
+
+  test("arch-4: a write in flight at close that lands is not offered again", async () => {
+    const s = server([{ name: "Notebook", raw, version: 1 }], 30);
+    try {
+      const key = localRoot("landed");
+      const old = await new NotebookShelf({ url: "http://x" }, key).load();
+      old.setItem(key, note("only"));
+      await wait(5);
+      old.close();
+      await wait(80);
+      expect(s.rows.get("Notebook")!.raw).toBe(note("only"));
+      const next = await new NotebookShelf({ url: "http://x" }, key).load();
+      expect(next.failed()).toBe(false);
+      expect(unloadBlocked()).toBe(false);
+    } finally {
+      s.restore();
+    }
+  });
+});
