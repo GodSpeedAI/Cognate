@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-ui-astryx-v0.27.0...cognate-ui-astryx-v0.28.0) (2026-12-18)
+
+
+### Features
+
+* **ui-astryx:** share Freeform, Flow, Explorer and source editing across workspaces ([#148](https://github.com/GodSpeedAI/Cognate/issues/148)) ([bfba635](https://github.com/GodSpeedAI/Cognate/commit/bfba635c0ebe098589bcadf7fc377d33804ceffa))
+
 ## [0.27.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-ui-astryx-v0.26.0...cognate-ui-astryx-v0.27.0) (2026-12-14)
 
 

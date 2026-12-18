@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-cognitive-memory-v0.27.0...cognate-cognitive-memory-v0.28.0) (2026-12-18)
+
+
+### Miscellaneous Chores
+
+* **cognate-cognitive-memory:** Synchronize cognate SDK packages versions
+
 ## [0.27.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-cognitive-memory-v0.26.0...cognate-cognitive-memory-v0.27.0) (2026-12-14)
 
 
