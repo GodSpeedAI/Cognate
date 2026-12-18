@@ -372,6 +372,7 @@ const click = (el: Element) => act(async () => { fireEvent.click(el); await slee
 const typeText = (ui: ReturnType<typeof render>) =>
   act(async () => {
     const area = ui.container.querySelector("textarea")! as HTMLTextAreaElement;
+    area.focus();
     area.selectionStart = area.selectionEnd = 0;
     fireEvent.keyDown(area, { key: "Tab" });
     await sleep(10);
@@ -522,5 +523,85 @@ describe("mechanism B: pane level", () => {
       ui.unmount();
     }
     expect(written).toEqual(["/", "C:\\"]);
+  });
+});
+
+describe("r7: a delete removes only what was confirmed", () => {
+  const deleting = (files: Record<string, string>) => {
+    const fs = paneFs(files) as PaneFs & { deletes: { rel: string; expected: string | undefined }[] };
+    fs.deletes = [];
+    fs.delete = async (_r, rel, _kind, expected) => {
+      fs.deletes.push({ rel, expected });
+      delete files[rel];
+    };
+    return fs;
+  };
+  const askToDelete = async (ui: ReturnType<typeof render>, name: string) => {
+    await act(async () => { fireEvent.contextMenu(ui.getByTitle(name)); await sleep(10); });
+    await click(ui.getByRole("menuitem", { name: /^Delete/ }));
+  };
+
+  test("unsaved work in another scope on the same root protects the file", async () => {
+    const fs = deleting({ "n.txt": "one" });
+    persisted("B", ["n.txt"], "n.txt");
+    persisted("A", []);
+    const ui = render(<ExplorerPane roots={[writable]} fs={fs} active persistenceKey="B" />);
+    await flush(80);
+    await click(ui.getByRole("button", { name: "Edit" }));
+    await flush(40);
+    await typeText(ui);
+    await flush(40);
+    expect((ui.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(false); // B holds a draft
+    ui.rerender(<ExplorerPane roots={[writable]} fs={fs} active persistenceKey="A" />);
+    await flush();
+    await askToDelete(ui, "n.txt");
+    await click(ui.getByRole("button", { name: "Delete" }));
+    expect(fs.deletes).toEqual([]);
+    expect(fs.files["n.txt"]).toBe("one");
+    expect(ui.getByRole("alert").textContent).toContain("Save or revert");
+  });
+
+  test("the delete carries the revision read when the question was asked, and waits for it", async () => {
+    const fs = deleting({ "n.txt": "one" });
+    persisted("A", []);
+    const ui = render(<ExplorerPane roots={[writable]} fs={fs} active persistenceKey="A" />);
+    await flush();
+    let open!: () => void;
+    const held = new Promise<void>((r) => (open = r));
+    fs.readGate = () => held;
+    await askToDelete(ui, "n.txt");
+    expect((ui.getByRole("button", { name: "Delete" }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => { open(); await sleep(15); });
+    fs.readGate = undefined;
+    await click(ui.getByRole("button", { name: "Delete" }));
+    expect(fs.deletes).toEqual([{ rel: "n.txt", expected: "v:one" }]);
+  });
+
+  test("a file whose revision cannot be read is not deleted from the question", async () => {
+    const fs = deleting({ "n.txt": "one" });
+    persisted("A", []);
+    const ui = render(<ExplorerPane roots={[writable]} fs={fs} active persistenceKey="A" />);
+    await flush();
+    fs.readGate = () => Promise.reject(new Error("unreadable"));
+    await askToDelete(ui, "n.txt");
+    await flush();
+    const btn = ui.getByRole("button", { name: "Delete" }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    expect(ui.getByRole("alertdialog", { name: "Confirm delete" }).textContent).toContain("could not be read");
+    await click(btn);
+    expect(fs.deletes).toEqual([]);
+  });
+
+  test("the device adapter refuses a file replaced since it was confirmed, and needs the revision", async () => {
+    const top = folder({ "n.txt": file("one") });
+    const fs = createBrowserDirectoryFs(() => dirOf(top, false));
+    const { version } = await fs.read(root, "n.txt");
+    top.children.set("n.txt", file("two")); // another editor replaced it while the question was open
+    await expect(fs.delete!(root, "n.txt", "file", version)).rejects.toThrow("changed since you confirmed");
+    expect(text(top.children.get("n.txt"))).toBe("two");
+    await expect(fs.delete!(root, "n.txt", "file")).rejects.toThrow("needs the revision");
+    expect(top.children.has("n.txt")).toBe(true);
+    await fs.delete!(root, "n.txt", "file", (await fs.read(root, "n.txt")).version);
+    expect(top.children.has("n.txt")).toBe(false);
   });
 });

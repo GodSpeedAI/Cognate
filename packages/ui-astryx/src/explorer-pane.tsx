@@ -60,6 +60,7 @@ import {
   draftsOf,
   holdsWork,
   moveBlock,
+  deleteBlock,
   captureInstances,
   needsRead,
   needsUnloadWarning,
@@ -308,6 +309,8 @@ type DeleteConfirmState = {
   readonly path: string;
   readonly name: string;
   readonly kind: "file" | "directory" | "symlink";
+  /** A file's revision when the question was asked: the delete is conditional on it where the provider allows. */
+  readonly revision?: "pending" | "failed" | { readonly version?: string | undefined } | undefined;
 };
 
 /** The one root an open request names: by environment when given, else the only root with that id. */
@@ -1204,20 +1207,43 @@ export function ExplorerPane({
     }
   }, [inlineOp, inlineBusy, inlineValue, fs, loadDir, openDocument, beginMove, commitMove, abortMove, flashNotice, store]);
 
+  /**
+   * Ask before deleting. A file's question is pinned to the revision read now, and the delete carries it: a provider
+   * that can delete conditionally refuses when the file was replaced since, so the confirmed file is the one removed.
+   */
+  const askDelete = useCallback(
+    (root: ExplorerRoot, path: string, kind: "file" | "directory" | "symlink") => {
+      const ask: DeleteConfirmState = { root, path, name: baseName(path), kind, revision: kind === "file" ? "pending" : undefined };
+      setDeleteConfirm(ask);
+      if (kind !== "file") return;
+      const settle = (revision: DeleteConfirmState["revision"]) =>
+        setDeleteConfirm((cur) => (cur === ask ? { ...ask, revision } : cur));
+      fs.read(root, path).then(
+        (c) => settle({ version: c.version }),
+        () => settle("failed"),
+      );
+    },
+    [fs],
+  );
+
   // Execute confirmed delete
   const confirmDelete = useCallback(async () => {
     if (!deleteConfirm) return;
-    const { root, path, kind, name } = deleteConfirm;
+    const { root, path, kind, name, revision } = deleteConfirm;
+    if (revision === "pending" || revision === "failed") return;
     setDeleteConfirm(null);
     setOpError(null);
     const ticket = store.ticket();
     try {
       if (!fs.delete) throw new Error("Deleting resources is not authorized in this workspace.");
       protectPath(root, path);
+      // Unsaved work in any view of this root protects the file: every scope shares the root's one file tree.
+      const block = deleteBlock(store.getSnapshot(), ticket.scope, root.environmentId, root.id, path);
+      if (block) throw Error(block);
       // The delete applies to the documents open at the path now, not to one opened there while it settles.
       const insts = captureInstances(store.getSnapshot(), root.environmentId, root.id, path);
       try {
-        await fs.delete(root, path, kind);
+        await fs.delete(root, path, kind, revision?.version);
       } catch (err) {
         void loadDir(root, parentRelPath(path), ticket.scope);
         throw err;
@@ -1420,7 +1446,7 @@ export function ExplorerPane({
     } else if (e.key === "Delete" && row && row.kind !== "root") {
       e.preventDefault();
       if (row.root.capabilities.delete) {
-        setDeleteConfirm({ root: row.root, path: row.path, name: baseName(row.path), kind: row.kind });
+        askDelete(row.root, row.path, row.kind);
       } else {
         setOpError(`Deleting is not authorized in "${row.root.name}" (read-only).`);
       }
@@ -1622,9 +1648,15 @@ export function ExplorerPane({
         <div className="gxp-confirm" role="alertdialog" aria-label="Confirm delete">
           <span>
             Delete {deleteConfirm.kind === "directory" ? "folder" : "file"} <strong>{deleteConfirm.name}</strong>?
+            {deleteConfirm.revision === "failed" && " Its current revision could not be read, so it cannot be deleted from here."}
           </span>
           <div className="gxp-confirm-actions">
-            <button type="button" className="gxp-btn gxp-btn-danger" onClick={() => void confirmDelete()}>
+            <button
+              type="button"
+              className="gxp-btn gxp-btn-danger"
+              disabled={deleteConfirm.revision === "pending" || deleteConfirm.revision === "failed"}
+              onClick={() => void confirmDelete()}
+            >
               Delete
             </button>
             <button type="button" className="gxp-btn" onClick={() => setDeleteConfirm(null)}>
@@ -2389,12 +2421,7 @@ export function ExplorerPane({
                     disabled={!contextMenu.row.root.capabilities.delete}
                     onClick={() => {
                       setContextMenu(null);
-                      setDeleteConfirm({
-                        root: contextMenu.row.root,
-                        path: contextMenu.row.path,
-                        name: baseName(contextMenu.row.path),
-                        kind: contextMenu.row.kind as "file" | "directory" | "symlink",
-                      });
+                      askDelete(contextMenu.row.root, contextMenu.row.path, contextMenu.row.kind as "file" | "directory" | "symlink");
                     }}
                   >
                     Delete {!contextMenu.row.root.capabilities.delete && "(read-only)"}

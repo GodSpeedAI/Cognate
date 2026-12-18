@@ -443,14 +443,22 @@ export function reduce(m: WorkspaceModel, ev: WorkspaceEvent): WorkspaceModel {
     }
 
     case "Deleted": {
-      // Every scope on the root, but only the tab instances that were there when the delete started: a file
-      // recreated and opened at the path since is a different document and settles on its own.
+      // Every scope on the root. The tab instances that were there when the delete started are deleted. One opened
+      // or reloaded at the path while it settled may hold the removed file or one recreated since: it is not marked
+      // deleted, only stale, so it is read again before it is trusted.
+      const p = normalizeRelPath(ev.path);
       const scopes = new Map(m.scopes);
       let changed = false;
       for (const [key, s] of m.scopes) {
-        if (!s.tabs.some((t) => ev.insts.has(instKey(key, t)))) continue;
+        const hit = (t: TabModel) => inRoot(t, ev.environmentId, ev.rootId) && under(t.path, p);
+        if (!s.tabs.some((t) => ev.insts.has(instKey(key, t)) || (hit(t) && !t.stale))) continue;
         changed = true;
-        scopes.set(key, { ...s, tabs: s.tabs.map((t) => (ev.insts.has(instKey(key, t)) ? { ...t, deleted: true, stale: true, read: undefined, loading: false } : t)) });
+        scopes.set(key, {
+          ...s,
+          tabs: s.tabs.map((t) =>
+            ev.insts.has(instKey(key, t)) ? { ...t, deleted: true, stale: true, read: undefined, loading: false } : hit(t) && !t.stale ? { ...t, stale: true } : t,
+          ),
+        });
       }
       return changed ? { ...m, scopes } : m;
     }
@@ -537,6 +545,10 @@ export function applyMove(
     } else if (atSource(t)) {
       // Opened at the old path after the move started: a different document, left where it is to be read again.
       out.push({ ...t, ...p, stale: true });
+    } else if (!p && inRoot(t, environmentId, rootId) && (t.path === d || t.path.startsWith(`${d}/`))) {
+      // Under the destination but not met by a moved tab (here: another scope, or a file not open where the move
+      // started): the move may have replaced it on disk, so it is read again rather than served from cache.
+      out.push(t.stale ? t : { ...t, stale: true });
     } else out.push(p ? { ...t, ...p } : t);
   }
   // Safety net: ids are unique by construction; if a case slipped through, keep both under distinct ids.

@@ -264,3 +264,181 @@ describe("a shelf's lifetime owns its obligations", () => {
     }
   });
 });
+
+describe("parked drafts keep their lineage", () => {
+  const unloadBlocked = () => {
+    const e = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+  /** A server whose responses wait until released, so a write can land after its shelf closed. */
+  function gated(initial: { name: string; raw: string; version: number }) {
+    const rows = new Map([[initial.name, { ...initial }]]);
+    const held: (() => void)[] = [];
+    let hold = { get: false, post: false };
+    let posts = 0;
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      const post = init?.method === "POST";
+      if (post ? hold.post : hold.get) await new Promise<void>((r) => held.push(r));
+      else await wait(2);
+      if (!post) return Response.json([...rows.values()]);
+      posts++;
+      const body = JSON.parse(String(init!.body)) as { name: string; raw: string; version: number };
+      if ((rows.get(body.name)?.version ?? 0) !== body.version) return new Response(null, { status: 409 });
+      rows.set(body.name, { ...body, version: body.version + 1 });
+      return Response.json({ version: body.version + 1 });
+    }) as unknown as typeof fetch;
+    return {
+      rows,
+      posts: () => posts,
+      hold: (h: Partial<typeof hold>) => (hold = { ...hold, ...h }),
+      release: () => held.splice(0).forEach((r) => r()),
+      restore: () => (globalThis.fetch = real),
+    };
+  }
+
+  test("an older shelf's late write never rebases an independent draft: the next Retry is a conflict, not an overwrite", async () => {
+    const s = gated({ name: "Notebook", raw, version: 1 });
+    try {
+      const key = localRoot("lineage-1");
+      const a = await new NotebookShelf({ url: "http://x" }, key).load();
+      const b = await new NotebookShelf({ url: "http://x" }, key).load();
+      s.hold({ post: true });
+      a.setItem(key, note("from a"));
+      await wait(5); // a's write is in flight
+      a.close();
+      b.setItem(key, note("from b"));
+      b.close(); // b parks its own draft, typed on revision 1 and not on a's write
+      s.hold({ post: false });
+      s.release();
+      await wait(30);
+      expect(s.rows.get("Notebook")!.raw).toBe(note("from a"));
+      expect(unloadBlocked()).toBe(true); // b's draft is still parked
+      const c = await new NotebookShelf({ url: "http://x" }, key).load();
+      expect(c.getItem(key)).toBe(note("from b"));
+      c.retry();
+      await wait(40);
+      expect(c.conflicted()).toBe(true); // b's draft is still based on revision 1
+      expect(s.rows.get("Notebook")!.raw).toBe(note("from a"));
+      c.overwrite();
+      await wait(40);
+      expect(s.rows.get("Notebook")!.raw).toBe(note("from b"));
+      expect(unloadBlocked()).toBe(false);
+    } finally {
+      s.restore();
+    }
+  });
+
+  test("two shelves of one identity never overwrite each other's parked drafts", async () => {
+    const s = gated({ name: "Notebook", raw, version: 1 });
+    try {
+      const key = localRoot("lineage-2");
+      const a = await new NotebookShelf({ url: "http://x" }, key).load();
+      const b = await new NotebookShelf({ url: "http://x" }, key).load();
+      a.setItem(key, note("only in a"));
+      a.close();
+      b.setItem(key, note("only in b"));
+      b.close();
+      await wait(20);
+      expect(s.posts()).toBe(0);
+      const c = await new NotebookShelf({ url: "http://x" }, key).load();
+      const d = await new NotebookShelf({ url: "http://x" }, key).load();
+      expect([c.getItem(key), d.getItem(key)]).toEqual([note("only in a"), note("only in b")]);
+      expect(unloadBlocked()).toBe(true); // c and d each hold a failed save
+      c.retry();
+      await wait(30);
+      d.retry();
+      await wait(30);
+      expect(d.conflicted()).toBe(true);
+      d.overwrite();
+      await wait(30);
+      expect(unloadBlocked()).toBe(false);
+    } finally {
+      s.restore();
+    }
+  });
+
+  test("a draft typed on top of an in-flight write follows that write's revision when it lands", async () => {
+    const s = gated({ name: "Notebook", raw, version: 1 });
+    try {
+      const key = localRoot("lineage-3");
+      const a = await new NotebookShelf({ url: "http://x" }, key).load();
+      s.hold({ post: true });
+      a.setItem(key, note("x"));
+      await wait(5);
+      a.close();
+      const b = await new NotebookShelf({ url: "http://x" }, key).load();
+      expect(b.getItem(key)).toBe(note("x"));
+      b.setItem(key, note("x then y"));
+      b.close();
+      s.hold({ post: false });
+      s.release();
+      await wait(30);
+      const c = await new NotebookShelf({ url: "http://x" }, key).load();
+      expect(c.getItem(key)).toBe(note("x then y"));
+      c.retry();
+      await wait(40);
+      expect(c.failed()).toBe(false);
+      expect(s.rows.get("Notebook")!.raw).toBe(note("x then y"));
+      expect(unloadBlocked()).toBe(false);
+    } finally {
+      s.restore();
+    }
+  });
+
+  test("a shelf closed while loading leaves parked drafts for a live shelf", async () => {
+    const s = gated({ name: "Notebook", raw, version: 1 });
+    try {
+      const key = localRoot("lineage-4");
+      const a = await new NotebookShelf({ url: "http://x" }, key).load();
+      a.setItem(key, note("parked"));
+      a.close();
+      s.hold({ get: true });
+      const loading = new NotebookShelf({ url: "http://x" }, key);
+      const done = loading.load();
+      await wait(5);
+      loading.close();
+      s.hold({ get: false });
+      s.release();
+      await done;
+      expect(unloadBlocked()).toBe(true);
+      const live = await new NotebookShelf({ url: "http://x" }, key).load();
+      expect(live.getItem(key)).toBe(note("parked"));
+      live.retry();
+      await wait(30);
+      expect(unloadBlocked()).toBe(false);
+    } finally {
+      s.restore();
+    }
+  });
+});
+
+test("an edit typed while reconciliation asks the server is saved, not reported as a conflict", async () => {
+  const s = server([{ name: "Notebook", raw, version: 1 }], 30);
+  try {
+    const key = localRoot("snapshot");
+    const shelf = await new NotebookShelf({ url: "http://x" }, key).load();
+    // Another tab saved the same text: our write is refused, and reconciliation finds our text on the server.
+    s.rows.set("Notebook", { name: "Notebook", raw: note("same"), version: 2 });
+    shelf.setItem(key, note("same"));
+    await wait(45); // refused; reconciliation's request is in flight
+    shelf.setItem(key, note("same, then more"));
+    await wait(150);
+    expect(shelf.conflicted()).toBe(false);
+    expect(shelf.failed()).toBe(false);
+    expect(s.rows.get("Notebook")!.raw).toBe(note("same, then more"));
+  } finally {
+    s.restore();
+  }
+});
+
+test("a principal keeps drafts with their owner across credential rotation, never across owners", () => {
+  const a = new NotebookShelf({ url: "http://x", token: "old", principal: "owner-1" }, localRoot("p"));
+  const rotated = new NotebookShelf({ url: "http://x", token: "new", principal: "owner-1" }, localRoot("p"));
+  const other = new NotebookShelf({ url: "http://x", token: "old", principal: "owner-2" }, localRoot("p"));
+  expect(rotated.identity).toBe(a.identity);
+  expect(other.identity).not.toBe(a.identity);
+  expect(a.identity).not.toContain("old");
+  expect(new NotebookShelf({ url: "http://x", token: "old" }, localRoot("p")).identity).not.toBe(a.identity);
+});

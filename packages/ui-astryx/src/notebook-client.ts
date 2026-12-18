@@ -1,6 +1,15 @@
 import { decode } from "./composition.ts";
 
-export type NotebookEndpoint = { url: string; token?: string | undefined };
+export type NotebookEndpoint = {
+  url: string;
+  token?: string | undefined;
+  /**
+   * The owner the host has verified for this endpoint, stable across credential rotation. When given, drafts parked
+   * by a closed shelf follow the owner to a shelf with a refreshed token. Without it they stay with the credential
+   * that wrote them: a different token may belong to someone else, so it is never offered another credential's draft.
+   */
+  principal?: string | undefined;
+};
 type Row = { name: string; raw: string; version: number };
 export const localRoot = (scope: string) => "astryx:composition:1:" + encodeURIComponent(scope);
 const keyOf = (root: string, name: string) => (name === "Notebook" ? root : root + ":book/" + encodeURIComponent(name));
@@ -10,15 +19,26 @@ const warnOf = () => (e: BeforeUnloadEvent) => {
 };
 
 /**
- * Drafts a closed shelf never sent, kept per authority identity until a shelf with the same identity adopts them.
- * They are never sent automatically: the adopting shelf shows them as failed saves, so the user decides (Retry).
- * The registry owns its own page-exit warning while it holds anything.
+ * Drafts a closed shelf never sent, kept per authority identity until a live shelf with the same identity adopts
+ * them. They are never sent automatically: the adopting shelf shows them as failed saves, so the user decides (Retry).
+ *
+ * Each draft records its lineage: the shelves it passed through (adopted, edited, parked again). Two shelves with
+ * the same identity never overwrite each other's draft: a key can hold several, and a shelf adopts one per key, the
+ * rest staying parked. A late acknowledgement from a shelf applies only to drafts descended from it, and only while
+ * they are still based on the revision that write replaced. The registry owns its own page-exit warning while it
+ * holds anything.
  */
-const unsent = new Map<string, Map<string, Row>>();
+type Kept = { key: string; row: Row; lineage: readonly number[] };
+const unsent = new Map<string, Kept[]>();
 const unsentWarn = warnOf();
 const syncUnsentWarning = () => {
   if (unsent.size) window.addEventListener("beforeunload", unsentWarn);
   else window.removeEventListener("beforeunload", unsentWarn);
+};
+const setParked = (identity: string, list: Kept[]) => {
+  if (list.length) unsent.set(identity, list);
+  else unsent.delete(identity);
+  syncUnsentWarning();
 };
 
 class Conflict extends Error {}
@@ -56,13 +76,15 @@ export class NotebookShelf {
   private conflicts = new Map<string, Row>();
   /** Distinguishes shelves, so page-lifetime recovery state is never shared between them. */
   readonly id = ++shelves;
-  /** Stable across shelf instances: scope, endpoint and principal. Never contains the token itself. */
+  /** Stable across shelf instances: scope, endpoint and owner (or credential). Never contains the token itself. */
   readonly identity: string;
   private listeners = new Set<() => void>();
   /** This shelf's own page-exit warning: its lifetime follows this shelf's obligations, not any other shelf's. */
   private warn = warnOf();
   /** Keys whose latest text the server has not acknowledged. */
   private unacked = new Set<string>();
+  /** For a key adopted from the registry: the lineage of the draft it continues. */
+  private inherited = new Map<string, readonly number[]>();
   private closed = false;
   private headers: Record<string, string> = { "content-type": "application/json" };
   constructor(
@@ -70,7 +92,8 @@ export class NotebookShelf {
     private root: string,
   ) {
     if (endpoint.token) this.headers.authorization = "Bearer " + endpoint.token;
-    this.identity = [root, endpoint.url, endpoint.token ? fingerprint(endpoint.token) : ""].join("\u0000");
+    const who = endpoint.principal ? "owner:" + endpoint.principal : endpoint.token ? "token:" + fingerprint(endpoint.token) : "";
+    this.identity = [root, endpoint.url, who].join("\u0000");
   }
   private get busy() {
     return this.depth.size > 0;
@@ -140,42 +163,58 @@ export class NotebookShelf {
     this.keepUnsent();
     this.notify();
   }
+  /** Park this shelf's unacknowledged text, replacing only an earlier parking of its own for the same key. */
   private keepUnsent() {
     if (!this.unacked.size) return;
-    const kept = unsent.get(this.identity) ?? new Map<string, Row>();
+    const list = (unsent.get(this.identity) ?? []).slice();
     for (const key of this.unacked) {
       const row = this.rows.get(key);
-      if (row) kept.set(key, { ...row });
+      if (!row) continue;
+      const mine = list.findIndex((k) => k.key === key && k.lineage.at(-1) === this.id);
+      const kept: Kept = { key, row: { ...row }, lineage: [...(this.inherited.get(key) ?? []), this.id] };
+      if (mine >= 0) list[mine] = kept;
+      else list.push(kept);
     }
-    unsent.set(this.identity, kept);
-    syncUnsentWarning();
+    setParked(this.identity, list);
   }
-  /** Our own write landed after close: a kept draft typed on top of it is now based on that revision. */
-  private rebase(key: string, version: number) {
-    const kept = this.closed ? unsent.get(this.identity)?.get(key) : undefined;
-    if (kept) kept.version = version;
+  /** Parked drafts descended from this shelf's text for `key`: only those can be affected by its late writes. */
+  private descendants(key: string) {
+    return (unsent.get(this.identity) ?? []).filter((k) => k.key === key && k.lineage.includes(this.id));
   }
-  /** A write that was already in flight when this shelf closed landed after all: it is not unsent. */
-  private settled(key: string, raw: string) {
+  /**
+   * Our own write landed after close, replacing revision `base`: a parked draft descended from it that is still
+   * based on `base` was typed on top of that write, so it is now based on the new revision.
+   */
+  private rebase(key: string, base: number, version: number) {
     if (!this.closed) return;
-    const kept = unsent.get(this.identity);
-    if (kept?.get(key)?.raw !== raw) return;
-    kept.delete(key);
-    if (!kept.size) unsent.delete(this.identity);
-    syncUnsentWarning();
+    for (const k of this.descendants(key)) if (k.row.version === base) k.row.version = version;
+  }
+  /** A write in flight when this shelf closed landed after all: a descended draft with exactly that text is not unsent. */
+  private settled(key: string, raw: string, version: number) {
+    if (!this.closed) return;
+    const done = new Set(this.descendants(key).filter((k) => k.row.raw === raw && k.row.version === version));
+    if (done.size) setParked(this.identity, unsent.get(this.identity)!.filter((k) => !done.has(k)));
   }
   /** Bring back drafts an earlier shelf with this identity could not send, as failed saves awaiting Retry. */
   private adoptUnsent() {
-    const kept = unsent.get(this.identity);
-    if (!kept) return;
-    unsent.delete(this.identity);
-    syncUnsentWarning();
-    for (const [key, row] of kept) {
+    // A shelf closed while it was loading is never shown: the drafts stay parked for a live shelf.
+    if (this.closed) return;
+    const list = unsent.get(this.identity);
+    if (!list) return;
+    const rest: Kept[] = [];
+    for (const k of list) {
+      // One draft per key; another shelf's draft for the same key waits for the next shelf.
+      if (this.inherited.has(k.key)) {
+        rest.push(k);
+        continue;
+      }
       // Keep the revision the draft was based on: a server copy that moved on since then is a conflict.
-      this.rows.set(key, { ...row });
-      this.unacked.add(key);
-      this.errors.set(key, row.name + " has changes that were not saved before the workspace changed. Retry to save them.");
+      this.inherited.set(k.key, k.lineage);
+      this.rows.set(k.key, { ...k.row });
+      this.unacked.add(k.key);
+      this.errors.set(k.key, k.row.name + " has changes that were not saved before the workspace changed. Retry to save them.");
     }
+    setParked(this.identity, rest);
   }
   async load() {
     const res = await fetch(this.endpoint.url, { headers: this.headers, cache: "no-store" });
@@ -282,12 +321,16 @@ export class NotebookShelf {
       const res = await fetch(this.endpoint.url, { headers: this.headers, cache: "no-store" });
       if (!res.ok) throw Error("Cannot open notebooks");
       const server = ((await res.json()) as Row[]).find((r) => r.name === row.name);
-      if (server && server.raw === row.raw) {
-        // The write did land (another tab, or a lost response): acknowledge it.
+      // Compared with what was asked about: text typed during the request is handled below as a new write.
+      if (server && server.raw === mine) {
+        // The write did land (another tab, or a lost response): acknowledge it. A draft parked from this text was
+        // typed on top of it, so it follows the server's revision too.
+        const base = row.version;
         row.version = server.version;
+        this.rebase(key, base, server.version);
         if (row.raw === mine) {
           this.unacked.delete(key);
-          this.settled(key, mine);
+          this.settled(key, mine, server.version);
         }
         this.conflicts.delete(key);
         this.errors.delete(key);
@@ -313,11 +356,12 @@ export class NotebookShelf {
       let sent: string;
       do {
         sent = row.raw;
+        const base = row.version;
         row.version = await this.send(row);
-        this.rebase(key, row.version);
+        this.rebase(key, base, row.version);
       } while (row.raw !== sent);
       this.unacked.delete(key);
-      this.settled(key, sent);
+      this.settled(key, sent, row.version);
     } catch (err) {
       if (err instanceof Closed) return;
       this.errors.set(key, row.name + " was not saved. Check the connection or download a copy before reloading.");

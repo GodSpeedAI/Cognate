@@ -27,7 +27,12 @@ export interface ExplorerFsPort {
   createFile?(root: ExplorerRoot, relPath: string, content?: string): Promise<void>;
   createDirectory?(root: ExplorerRoot, relPath: string): Promise<void>;
   rename?(root: ExplorerRoot, oldRelPath: string, newRelPath: string): Promise<void>;
-  delete?(root: ExplorerRoot, relPath: string, kind: "file" | "directory" | "symlink"): Promise<void>;
+  /**
+   * Remove a resource. For a file, `expectedVersion` is the revision the user confirmed (the `version` a read
+   * returned): a provider that can check it refuses when the file has changed since, rather than removing whatever
+   * now has that name. A provider that cannot check it removes by path.
+   */
+  delete?(root: ExplorerRoot, relPath: string, kind: "file" | "directory" | "symlink", expectedVersion?: string): Promise<void>;
   copy?(root: ExplorerRoot, srcRelPath: string, destRelPath: string): Promise<void>;
   write?(
     root: ExplorerRoot,
@@ -409,7 +414,7 @@ export function createBrowserDirectoryFs(
       return { version: await fileVersion(after) };
     }),
 
-    delete: (root, relPath, kind) => serial(async () => {
+    delete: (root, relPath, kind, expectedVersion) => serial(async () => {
       const rh = requireHandle(root);
       await ensureWrite(rh);
       const norm = normalizeRelPath(relPath);
@@ -420,6 +425,14 @@ export function createBrowserDirectoryFs(
       if (kind === "directory") {
         const dir = await parent.getDirectoryHandle(baseName(norm));
         for await (const _ of dir.entries()) throw Error("Only empty device folders can be removed.");
+      }
+      // The handle API has no conditional remove. The revision is checked after the permission prompt, immediately
+      // before removal, so a file replaced while the question was open is refused, not removed.
+      if (kind === "file") {
+        if (!expectedVersion) throw Error("Deleting a device file needs the revision you confirmed.");
+        const fh = await parent.getFileHandle(baseName(norm));
+        if ((await fileVersion(await fh.getFile())) !== expectedVersion)
+          throw Error(`${baseName(norm)} changed since you confirmed. Nothing was deleted.`);
       }
       await parent.removeEntry(baseName(norm), { recursive: false });
     }),
@@ -496,10 +509,10 @@ export function composeExplorerFs(resolvePort: (root: ExplorerRoot) => ExplorerF
       if (!p.rename) throw new Error("Renaming or moving is not authorized in this workspace.");
       return p.rename(root, oldRelPath, newRelPath);
     },
-    delete: (root, relPath, kind) => {
+    delete: (root, relPath, kind, expectedVersion) => {
       const p = portFor(root);
       if (!p.delete) throw new Error("Deleting resources is not authorized in this workspace.");
-      return p.delete(root, relPath, kind);
+      return p.delete(root, relPath, kind, expectedVersion);
     },
     copy: (root, srcRelPath, destRelPath) => {
       const p = portFor(root);

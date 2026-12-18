@@ -885,4 +885,34 @@ describe("provider facts bind to tab instances and apply to every scope on the r
     expect(tab(m, "b.txt")!.deleted).toBeFalsy();
     expect(tab(m, "b.txt")!.error).toBeUndefined();
   });
+
+  test("r7: a reload that finished before the delete settled is read again, not served as the removed file", () => {
+    let m = twoScopes(["a.txt"]);
+    const insts = captureInstances(m, ENV, ROOT, "a.txt");
+    // A reloads a.txt while the provider is removing it, and the read sees the file just before it goes.
+    m = reduce(m, { t: "Open", scope: "A", tab: baseTab("a.txt"), reload: true, limit: 24 });
+    let rd: number;
+    [m, rd] = start(m, { t: "ReadStarted", scope: "A", id: idOf("a.txt") });
+    m = reduce(m, { t: "ReadDone", scope: "A", id: idOf("a.txt"), token: rd, data: doc("text a.txt", "v1") });
+    expect(tab(m, "a.txt", "A")!.stale).toBe(false);
+    m = reduce(m, { t: "Deleted", scope: "A", environmentId: ENV, rootId: ROOT, path: "a.txt", insts });
+    expect(tab(m, "a.txt", "A")!.deleted).toBeFalsy(); // it may be a recreated file: not declared deleted
+    expect(tab(m, "a.txt", "A")!.stale).toBe(true); // but not trusted until read again
+    expect(tab(m, "a.txt", "B")!.deleted).toBe(true);
+  });
+
+  test("r7: a move that replaces a file another scope holds marks that tab stale, so it is read again", () => {
+    let m = opened(["y.txt"], "B");
+    m = reduce(m, { t: "SwitchScope", to: "A" });
+    m = reduce(m, { t: "Open", scope: "A", tab: baseTab("x.txt"), reload: true, limit: 24 });
+    let rd: number;
+    [m, rd] = start(m, { t: "ReadStarted", scope: "A", id: idOf("x.txt") });
+    m = reduce(m, { t: "ReadDone", scope: "A", id: idOf("x.txt"), token: rd, data: doc("text x.txt", "v1") });
+    expect(tab(m, "y.txt", "B")!.stale).toBeFalsy();
+    let mv: number;
+    [m, mv] = moveStart(m, "x.txt", "y.txt");
+    m = moveCommit(m, mv, "x.txt", "y.txt");
+    expect(tab(m, "y.txt", "A")).toBeDefined();
+    expect(tab(m, "y.txt", "B")!.stale).toBe(true); // B's copy is the file the move replaced
+  });
 });

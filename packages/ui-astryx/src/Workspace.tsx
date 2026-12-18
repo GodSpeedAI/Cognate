@@ -147,7 +147,7 @@ function Connected(props:Props & {endpoint:NotebookEndpoint}) {
     db.load().then(s => { if(active) ready(s); }).catch(() => { if(active) fail(true); });
     // The shelf lives exactly as long as the authority that opened it: nothing queued is sent after this.
     return () => { active=false; db.close(); };
-  },[attempt,props.scope,props.endpoint.url,props.endpoint.token]);
+  },[attempt,props.scope,props.endpoint.url,props.endpoint.token,props.endpoint.principal]);
   if (error) return <div role="alert">Could not open notebooks. Browser drafts are intact. <button onClick={() => {fail(false);retry(attempt+1)}}>Retry</button></div>;
   if (!shelf) return <p role="status">Opening notebooks…</p>;
   return <Library key={shelf.id} {...props} shelf={shelf}/>;
