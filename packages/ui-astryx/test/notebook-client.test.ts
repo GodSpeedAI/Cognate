@@ -458,3 +458,21 @@ test("a cookie-only endpoint (no token, no principal) never hands a closed shelf
     s.restore();
   }
 });
+
+test("r9: an endpoint that gains a credential after the shelf opened still never parks under its anonymous identity", async () => {
+  const s = server([{ name: "Notebook", raw, version: 1 }], 5);
+  try {
+    const key = localRoot("late-token");
+    const ep: { url: string; token?: string } = { url: "http://x" };
+    const a = await new NotebookShelf(ep, key).load();
+    ep.token = "added later";
+    a.setItem(key, note("anonymous draft"));
+    a.close();
+    await wait(20);
+    const next = await new NotebookShelf({ url: "http://x" }, key).load();
+    expect(next.getItem(key)).toBe(raw);
+    expect(next.failed()).toBe(false);
+  } finally {
+    s.restore();
+  }
+});

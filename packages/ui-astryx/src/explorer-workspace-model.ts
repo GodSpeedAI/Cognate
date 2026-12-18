@@ -547,8 +547,9 @@ export function applyMove(
       // succeeded, so the file exists at the destination: an old-path "missing" result is not carried over.
       out.push({ ...t, deleted: false, error: undefined, ...p, id: nid, path: np, name: baseName(np), read: undefined });
     } else if (atSource(t)) {
-      // Opened at the old path after the move started: a different document, left where it is to be read again.
-      out.push({ ...t, ...p, stale: true });
+      // Opened at the old path after the move started: a different document, left where it is to be read again. A
+      // read in flight may have seen the file before it moved: it is superseded.
+      out.push({ ...t, ...p, stale: true, read: undefined });
     } else if (!p && inRoot(t, environmentId, rootId) && (t.path === d || t.path.startsWith(`${d}/`))) {
       // Under the destination but not met by a moved tab (here: another scope, or a file not open where the move
       // started): the move may have replaced it on disk, so it is read again rather than served from cache. A read

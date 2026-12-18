@@ -562,7 +562,12 @@ export function ExplorerPane({
         const map = await fs.gitStatus(root);
         gate.commit(ticket, () =>
           setGitStatusByResource((prev) => {
-            const next = { ...prev };
+            // The response is this root's whole status: entries it no longer lists are clean now.
+            const next: Record<ResourceId, GitFileStatus> = {};
+            for (const [id, st] of Object.entries(prev)) {
+              const p = parseResourceId(id as ResourceId);
+              if (p.environmentId !== root.environmentId || p.rootId !== root.id) next[id as ResourceId] = st;
+            }
             for (const [rel, st] of Object.entries(map)) {
               next[makeResourceId(root.environmentId, root.id, rel)] = st;
             }

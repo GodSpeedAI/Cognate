@@ -965,4 +965,18 @@ describe("provider facts bind to tab instances and apply to every scope on the r
     expect(tab(m, "y.txt", "B")!.data?.text).not.toBe("old y");
     expect(needsRead(tab(m, "y.txt", "B")!)).toBe(true); // read afresh against the moved file
   });
+
+  test("r9: a read in flight on a tab reopened at the old path is superseded when the move commits", () => {
+    let m = opened(["a.txt"]);
+    let mv: number;
+    [m, mv] = moveStart(m, "a.txt", "b.txt");
+    m = reduce(m, { t: "Open", scope: "A", tab: baseTab("a.txt"), reload: true, limit: 24 });
+    let rd: number;
+    [m, rd] = start(m, { t: "ReadStarted", scope: "A", id: idOf("a.txt") });
+    m = moveCommit(m, mv, "a.txt", "b.txt");
+    m = reduce(m, { t: "ReadDone", scope: "A", id: idOf("a.txt"), token: rd, data: doc("moved away", "v1") });
+    expect(tab(m, "a.txt")!.stale).toBe(true);
+    expect(tab(m, "a.txt")!.data?.text).not.toBe("moved away");
+    expect(needsRead(tab(m, "a.txt")!)).toBe(true);
+  });
 });

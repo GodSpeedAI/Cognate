@@ -80,6 +80,8 @@ export class NotebookShelf {
   readonly id = ++shelves;
   /** Stable across shelf instances: scope, endpoint and owner (or credential). Never contains the token itself. */
   readonly identity: string;
+  /** Decided with the identity: only a shelf whose owner is evidenced may hand drafts on. */
+  private readonly canPark: boolean;
   private listeners = new Set<() => void>();
   /** This shelf's own page-exit warning: its lifetime follows this shelf's obligations, not any other shelf's. */
   private warn = warnOf();
@@ -96,6 +98,7 @@ export class NotebookShelf {
     if (endpoint.token) this.headers.authorization = "Bearer " + endpoint.token;
     const who = endpoint.principal ? "owner:" + endpoint.principal : endpoint.token ? "token:" + fingerprint(endpoint.token) : "";
     this.identity = [root, endpoint.url, who].join("\u0000");
+    this.canPark = who !== "";
   }
   private get busy() {
     return this.depth.size > 0;
@@ -168,7 +171,7 @@ export class NotebookShelf {
   /** Park this shelf's unacknowledged text, replacing only an earlier parking of its own for the same key. */
   private keepUnsent() {
     // No owner evidence: the next shelf on this scope and URL may belong to someone else, so nothing is handed on.
-    if (!this.endpoint.principal && !this.endpoint.token) return;
+    if (!this.canPark) return;
     if (!this.unacked.size) return;
     const list = (unsent.get(this.identity) ?? []).slice();
     for (const key of this.unacked) {

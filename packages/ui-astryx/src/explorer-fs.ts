@@ -443,6 +443,9 @@ export function createBrowserDirectoryFs(
       if (kind === "file") {
         if (!expectedVersion) throw Error("Deleting a device file needs the revision you confirmed.");
         const fh = await parent.getFileHandle(baseName(norm));
+        // Above FULL_HASH_BYTES the revision does not cover every byte, so it cannot prove the file is unchanged.
+        if ((await fh.getFile()).size > FULL_HASH_BYTES)
+          throw Error(`${baseName(norm)} is larger than 64 MiB. Delete it outside the browser.`);
         if ((await fileVersion(await fh.getFile())) !== expectedVersion)
           throw Error(`${baseName(norm)} changed since you confirmed. Nothing was deleted.`);
       }

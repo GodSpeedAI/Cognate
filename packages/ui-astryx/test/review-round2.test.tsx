@@ -626,4 +626,27 @@ describe("r7: a delete removes only what was confirmed", () => {
     await fs.delete!(root, "raw.bin", "file", got.version);
     expect(top.children.has("raw.bin")).toBe(false);
   });
+
+  test("r9: a device file over 64 MiB, whose revision cannot cover every byte, is refused", async () => {
+    const top = folder({ "huge.bin": file(new Uint8Array(64 * 1024 * 1024 + 1)) });
+    const fs = createBrowserDirectoryFs(() => dirOf(top, false));
+    const { version } = await fs.read(root, "huge.bin");
+    await expect(fs.delete!(root, "huge.bin", "file", version)).rejects.toThrow("larger than 64 MiB");
+    expect(top.children.has("huge.bin")).toBe(true);
+  });
+
+  test("r9: a refresh whose Git status no longer lists a file clears its old status", async () => {
+    const fs = deleting({ "a.txt": "one" });
+    let status: Record<string, "M"> = { "a.txt": "M" };
+    fs.gitStatus = async () => status;
+    const gitRoot: ExplorerRoot = { ...writable, capabilities: { ...writable.capabilities, gitStatus: true } };
+    persisted("A", []);
+    const ui = render(<ExplorerPane roots={[gitRoot]} fs={fs} active persistenceKey="A" />);
+    await flush(40);
+    expect(ui.container.querySelector(".gxp-git-m")).not.toBeNull();
+    status = {};
+    await click(ui.getByLabelText(/Refresh Explorer/i));
+    await flush(40);
+    expect(ui.container.querySelector(".gxp-git-m")).toBeNull();
+  });
 });
