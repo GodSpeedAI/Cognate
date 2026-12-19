@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.3](https://github.com/GodSpeedAI/Cognate/compare/cognate-proto-v0.28.2...cognate-proto-v0.28.3) (2026-12-19)
+
+
+### Bug Fixes
+
+* open a page from the present instead of replaying all history ([#160](https://github.com/GodSpeedAI/Cognate/issues/160)) ([99a3553](https://github.com/GodSpeedAI/Cognate/commit/99a35530a2d9fba02e826afa190100a0fc8e4046))
+
 ## [0.28.2](https://github.com/GodSpeedAI/Cognate/compare/cognate-proto-v0.28.1...cognate-proto-v0.28.2) (2026-12-19)
 
 
