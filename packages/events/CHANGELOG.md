@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.1](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.28.0...cognate-events-v0.28.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **store-sqlite:** own each run pass, so an interrupted step is never silently repeated ([#153](https://github.com/GodSpeedAI/Cognate/issues/153)) ([4c6bb51](https://github.com/GodSpeedAI/Cognate/commit/4c6bb5168e13b31c8ac87d294203d5400da65cd0))
+
 ## [0.28.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.27.0...cognate-events-v0.28.0) (2026-12-18)
 
 
