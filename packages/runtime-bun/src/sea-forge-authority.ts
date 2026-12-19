@@ -500,7 +500,15 @@ export function exchangeOnce(socketPath: string, request: unknown, timeoutMs: nu
       if (error) reject(error);
       else resolve(value);
     };
-    const timer = setTimeout(() => finish(new Error(`no response within ${timeoutMs} ms`)), timeoutMs);
+    // The limit is counted in slices, so that time in which this process was itself blocked, and could not have read
+    // an answer, uses up one slice and not all of them.
+    let slices = 10;
+    const wait = (): ReturnType<typeof setTimeout> =>
+      setTimeout(() => {
+        if (--slices > 0) timer = wait();
+        else finish(new Error(`no response within ${timeoutMs} ms`));
+      }, timeoutMs / 10);
+    let timer = wait();
     let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
     Bun.connect({
       unix: socketPath,
