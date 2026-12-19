@@ -16,6 +16,8 @@ service RuntimeService {
   rpc GetRun(GetRunRequest) returns (Run);
   rpc CancelRun(CancelRunRequest) returns (Run);
   rpc StreamEvents(StreamEventsRequest) returns (stream StreamEventEnvelope);
+  // The newest committed position: where a client that only wants new events starts StreamEvents.
+  rpc GetHeadPosition(GetHeadPositionRequest) returns (GetHeadPositionResponse);
   rpc ListContinuations(ListContinuationsRequest) returns (ListContinuationsResponse);
   rpc ResolveContinuation(ResolveContinuationRequest) returns (ResolveContinuationResponse);
   rpc Invoke(InvokeRequest) returns (InvokeResponse);
@@ -40,6 +42,12 @@ message StreamEventsRequest {
   // no dispatch effect on the stream itself; dispatch dedupe stays with the unary
   // idempotency keys.
   optional string request_id = 5;
+}
+
+message GetHeadPositionRequest {}
+
+message GetHeadPositionResponse {
+  uint64 position = 1;
 }
 
 // One streamed event with its resumable cursor (SEA-Forge#153, R1/R2): the wire-only

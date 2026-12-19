@@ -36,6 +36,7 @@ import type {
   ProjectionCheckpoint,
   ProjectionCommit,
   ProjectionSnapshot,
+  ReadAllOptions,
   RunOwnershipLease,
   StoredEvent,
   StoredRecord,
@@ -550,13 +551,12 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
       return rows.map((row: Row) => mapEventRow(row));
     },
 
-    async readAll(options?: { readonly afterPosition?: number; readonly limit?: number }): Promise<StoredEvent[]> {
+    async readAll(options?: ReadAllOptions): Promise<StoredEvent[]> {
       assertOpen();
-      const after = options?.afterPosition ?? 0;
-      const rows =
-        options?.limit === undefined
-          ? await sql`${eventSelect} WHERE e.position > ${after} ORDER BY e.position`
-          : await sql`${eventSelect} WHERE e.position > ${after} ORDER BY e.position LIMIT ${options.limit}`;
+      const ofRun = options?.runId === undefined ? sql`` : sql`AND e.run_id = ${options.runId}`;
+      const ofCorrelation = options?.correlationId === undefined ? sql`` : sql`AND e.correlation_id = ${options.correlationId}`;
+      const limit = options?.limit === undefined ? sql`` : sql`LIMIT ${options.limit}`;
+      const rows = await sql`${eventSelect} WHERE e.position > ${options?.afterPosition ?? 0} ${ofRun} ${ofCorrelation} ORDER BY e.position ${limit}`;
       return rows.map((row: Row) => mapEventRow(row));
     },
 

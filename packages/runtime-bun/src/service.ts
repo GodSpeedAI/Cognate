@@ -9,7 +9,7 @@ import { buildControlEvents, controlEnvelope, decide, execute, readParent, Refus
 import type { ActionName, GovernedResult } from "./governed-operation.ts";
 import { approvedFieldsEqual, canonicalApprovedBinding, validateAdmissionBinding, type AdmissionBinding, type ApprovedCriterionBinding, type RecordRef } from "./criterion-binding.ts";
 import { currentCallContext, startContextMetadata } from "./call-context.ts";
-import { assignmentControlStream, foldRun, isTerminal, observationStream, RUN_EXECUTE_TOPIC, RUNS, runStateStream, runStream, threadStateStream, toJson } from "./fold.ts";
+import { assignmentControlStream, foldRun, isTerminal, observationStream, RUN_EXECUTE_TOPIC, RUNS, runStateStream, runStream, readThreadState, threadStateStream, toJson } from "./fold.ts";
 
 const PAGE = 500;
 
@@ -541,6 +541,10 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       return eventStream(core, caller, request);
     },
 
+    headPosition() {
+      return storeHeadPosition(store);
+    },
+
     async listContinuations(caller, request) {
       const records = await core.continuations.list({ tenant: caller.tenant, ...(request.runId ? { runId: request.runId } : {}), ...(request.status ? { status: request.status } : {}) });
       return records.map(continuationView);
@@ -703,19 +707,19 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
 
     async readSharedState(caller, request) {
       await authorize(caller, "thread.state.read", request.threadId);
-      const events = await store.readStream(threadStateStream(caller.tenant, request.threadId));
-      return { state: foldState(events), version: events.length };
+      const { state, version } = await readThreadState(store, caller.tenant, request.threadId);
+      return { state, version };
     },
 
     async updateSharedState(caller, request) {
       await authorize(caller, "thread.state.update", request.threadId);
       const streamId = threadStateStream(caller.tenant, request.threadId);
       for (let attempt = 0; attempt < 5; attempt++) {
-        const events = await store.readStream(streamId);
-        const currentVersion = events.length;
+        const current = await readThreadState(store, caller.tenant, request.threadId);
+        const currentVersion = current.version;
         let state: Json;
         try {
-          state = applyStateUpdate(foldState(events), request.update);
+          state = applyStateUpdate(current.state, request.update);
         } catch (error) {
           if (error instanceof StatePatchError) throw new ServiceError("invalid_argument", error.message);
           throw error;
@@ -738,7 +742,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
                 occurredAt: new Date().toISOString(),
                 tenant: caller.tenant,
                 correlationId: request.threadId,
-                causationId: events.at(-1)?.eventId ?? null,
+                causationId: current.lastEventId,
                 runId: null,
                 scopeId: core.scopeId,
                 payload: toJson(request.update),
@@ -907,7 +911,7 @@ async function* eventStream(core: Core, caller: Caller, request: { readonly afte
   try {
     for (;;) {
       if (signal?.aborted) return;
-      const page = await core.store.readAll({ afterPosition: position, limit: PAGE });
+      const page = await core.store.readAll({ afterPosition: position, limit: PAGE, ...(request.runId === undefined ? {} : { runId: request.runId }), ...(request.correlationId === undefined ? {} : { correlationId: request.correlationId }) });
       for (const event of page) {
         position = event.position;
         await takeTurn(); // a long history does not hold up the other requests while it is sent

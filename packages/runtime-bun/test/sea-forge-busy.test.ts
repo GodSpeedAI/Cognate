@@ -62,6 +62,27 @@ describe("SEA-Forge server_busy backpressure", () => {
     expect(new Set(sf.seen.map((r) => JSON.stringify(r))).size).toBe(1);
   });
 
+  test("a server that is not listening yet is tried again; one that never comes is named at the limit", async () => {
+    const path = join(tmpdir(), `cg-sf-late-${process.pid}.sock`);
+    sockets.push(path);
+    const answer = exchange(path, { verb: "authority_approvals" }, 5_000, 1 << 16);
+    await Bun.sleep(150);
+    let seen = 0;
+    servers.push(Bun.listen({ unix: path, socket: { data(socket) { seen++; socket.write('{"ok":true}\n'); } } }));
+    expect(await answer).toEqual({ ok: true });
+    expect(seen).toBe(1);
+    await expect(exchange(join(tmpdir(), "cg-sf-never.sock"), {}, 200, 1 << 16)).rejects.toThrow(/connect/i);
+  });
+
+  test("a connection that closes without an answer is not retried: the request may have been taken", async () => {
+    const path = join(tmpdir(), `cg-sf-drop-${process.pid}.sock`);
+    sockets.push(path);
+    let seen = 0;
+    servers.push(Bun.listen({ unix: path, socket: { data(socket) { seen++; socket.end(); } } }));
+    await expect(exchange(path, {}, 2_000, 1 << 16)).rejects.toThrow("closed before a response");
+    expect(seen).toBe(1);
+  });
+
   test("a busy answer without the no-side-effect promise is returned as-is, not retried", async () => {
     const sf = fake(() => JSON.stringify({ error: "busy", error_class: "server_busy" }));
     const response = await exchange(sf.path, { verb: "authority_approvals" }, 5_000, 1 << 16);

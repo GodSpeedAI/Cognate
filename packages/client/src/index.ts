@@ -1,6 +1,7 @@
 // CG-CLT-001 (spec §25.1, §31.8): headless client over the runtime service; reconnect from cursor; frontend capabilities.
-// All exposed state is DERIVED from durable events -- nothing here is authoritative, everything can be rebuilt
-// by replaying the tenant's event stream from position 0. No React import (framework-neutral).
+// All exposed state is DERIVED from durable events -- nothing here is authoritative. A client starts from now: it
+// follows new events from the newest position, takes current state from projections and snapshots, and reads past
+// events only for a run (or from a position) that someone asks for. No React import (framework-neutral).
 import type { Json, StoredEvent } from "@godspeedai/cognate-events";
 import { applyStateUpdate, type Caller, type ContinuationView, invalidCursorError, isInvalidCursorError, type RemoteCapabilityOffer, type RunView, type RuntimeService, ServiceError, StatePatchError, type StateUpdate } from "@godspeedai/cognate-runtime-api";
 
@@ -64,7 +65,10 @@ export interface CognateClient {
   threadSharedState(threadId: string): Readable<ThreadSharedState>;
   /** Write thread state as the caller; runs in the thread observe the durable update. */
   updateThreadSharedState(threadId: string, update: StateUpdate, options?: { readonly idempotencyKey?: string; readonly expectedVersion?: number }): Promise<{ readonly state: Json; readonly version: number }>;
-  /** Subscribe to tenant events from a position with automatic resume after disconnect; no gaps, no duplicates. */
+  /**
+   * Subscribe to tenant events with automatic resume after disconnect; no gaps, no duplicates. With a `runId` or an
+   * `afterPosition`, the events already committed come first; with neither, only new events are delivered.
+   */
   subscribe(options: { readonly afterPosition?: number; readonly runId?: string }, listener: (event: StoredEvent) => void): () => void;
   /** A public projection, refreshed when events commit; refresh() re-reads on demand. */
   projection(name: string): Readable<readonly { readonly key: string; readonly value: Json }[] | undefined> & { readonly refresh: () => void };
@@ -286,6 +290,7 @@ class RunStore implements Readable<RunState> {
 class ThreadSharedStateStore implements Readable<ThreadSharedState> {
   private value: ThreadSharedState = { state: null, version: 0 };
   private readonly listeners = new Set<(value: ThreadSharedState) => void>();
+  private closed = false;
   private hydrated = false;
   private readonly pending: StoredEvent[] = [];
   private readonly unsubscribe: () => void;
@@ -295,6 +300,7 @@ class ThreadSharedStateStore implements Readable<ThreadSharedState> {
     private readonly service: RuntimeService,
     private readonly caller: Caller,
     subscribe: (listener: (event: StoredEvent) => void) => () => void,
+    private readonly started: Promise<void>,
   ) {
     // Subscribe before reading the snapshot. Events arriving while the read is in flight are folded
     // only when newer than that snapshot's per-thread version, closing the read/subscribe race.
@@ -316,6 +322,7 @@ class ThreadSharedStateStore implements Readable<ThreadSharedState> {
   }
 
   close(): void {
+    this.closed = true;
     this.unsubscribe();
     this.listeners.clear();
   }
@@ -327,18 +334,20 @@ class ThreadSharedStateStore implements Readable<ThreadSharedState> {
   }
 
   private async hydrate(): Promise<void> {
-    try {
-      const snapshot = await this.service.readSharedState(this.caller, { threadId: this.threadId });
-      if (snapshot.version > this.value.version) this.value = snapshot;
-      this.hydrated = true;
-      for (const event of this.pending) this.apply(event);
-      this.pending.length = 0;
-      this.publish();
-    } catch {
-      // Leave the current derived value available. The next matching durable event can still advance it.
-      this.hydrated = true;
-      this.pending.length = 0;
+    // A snapshot older than the first event followed would miss the writes between the two.
+    await this.started;
+    let snapshot: ThreadSharedState | undefined;
+    for (let attempt = 0; attempt < 5 && !snapshot && !this.closed; attempt++) {
+      if (attempt > 0) await sleep(100 * 2 ** attempt);
+      if (!this.closed) snapshot = await this.service.readSharedState(this.caller, { threadId: this.threadId }).catch(() => undefined);
     }
+    if (this.closed) return;
+    this.hydrated = true;
+    const waiting = this.pending.splice(0);
+    if (!snapshot) return; // Keep the current value. The next matching durable event can still advance it.
+    if (snapshot.version > this.value.version) this.value = snapshot;
+    for (const event of waiting) this.apply(event);
+    this.publish();
   }
 
   private isThreadEvent(event: StoredEvent): boolean {
@@ -388,16 +397,15 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
   /** The greatest event position a refresh was scheduled for; a read counts as fresh only when its
    * checkpoint covers this position (DEBT-021). */
   private target = 0;
+  /** A read loop is running; it goes on until it covers `target`, so a new event only has to raise that. */
+  private reading = false;
+  private text: string | undefined;
 
   constructor(
     private readonly name: string,
     private readonly service: RuntimeService,
     private readonly caller: Caller,
-    /** The engine's already-observed position: the initial read must cover it, or keep retrying. */
-    initialPosition = 0,
-  ) {
-    this.scheduleRefresh(initialPosition);
-  }
+  ) {}
 
   get(): readonly { readonly key: string; readonly value: Json }[] | undefined {
     return this.value;
@@ -410,9 +418,9 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
     };
   }
 
-  scheduleRefresh(afterPosition?: number): void {
-    if (afterPosition !== undefined && afterPosition > this.target) this.target = afterPosition;
-    void this.readNow();
+  scheduleRefresh(afterPosition: number): void {
+    if (afterPosition > this.target) this.target = afterPosition;
+    if (!this.reading) void this.readNow();
   }
 
   /** Re-read now; a manual refresh must still cover every position a scheduled refresh waits for. */
@@ -435,6 +443,27 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
    */
   private async readNow(): Promise<void> {
     const gen = ++this.gen;
+    this.reading = true;
+    let settled = Infinity;
+    try {
+      settled = await this.readUntilCovered(gen);
+    } finally {
+      if (gen === this.gen) this.reading = false; // also when a listener throws
+    }
+    if (gen === this.gen && this.target > settled) void this.readNow(); // an event came in while the loop was ending
+  }
+
+  /** Listeners hear about rows that differ from the last ones, not about every event that could have changed them. */
+  private publish(rows: readonly { readonly key: string; readonly value: Json }[]): void {
+    const text = JSON.stringify(rows);
+    if (text === this.text) return;
+    this.text = text;
+    this.value = rows;
+    for (const listener of this.listeners) listener(rows);
+  }
+
+  /** Returns the target it stopped at. */
+  private async readUntilCovered(gen: number): Promise<number> {
     let attempt = 0;
     let published = false;
     for (;;) {
@@ -442,30 +471,21 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
       try {
         read = await this.service.readProjection(this.caller, { name: this.name });
       } catch {
-        return; // transient failure: keep the last published value; a later event or refresh() retries
+        return this.target; // transient failure: keep the last published value; a later event or refresh() retries
       }
-      if (gen !== this.gen) return;
+      if (gen !== this.gen) return this.target;
       const checkpoint = read.checkpoint;
       // No fold yet (null checkpoint) means empty rows; that only covers a target of zero — a pending
       // event position keeps the loop re-reading until the first fold lands (DEBT-021).
       const covered = checkpoint !== null && checkpoint.position >= this.target && checkpoint.status !== "error";
       const nothingPending = checkpoint === null && this.target === 0;
-      if (!published) {
-        this.value = read.rows;
-        for (const listener of this.listeners) listener(this.value);
-        published = true;
-      }
-      if (covered || nothingPending) {
-        if (read.rows !== this.value) {
-          this.value = read.rows;
-          for (const listener of this.listeners) listener(this.value);
-        }
-        return;
-      }
-      if (checkpoint?.status === "error") return;
+      if (!published || covered || nothingPending) this.publish(read.rows);
+      published = true;
+      if (covered || nothingPending) return this.target;
+      if (checkpoint?.status === "error") return this.target;
       attempt += 1;
       await sleep(Math.min(500, 25 * 2 ** (Math.min(attempt, 5) - 1)));
-      if (gen !== this.gen) return;
+      if (gen !== this.gen) return this.target;
     }
   }
 }
@@ -474,6 +494,14 @@ interface Subscriber {
   readonly runId: string | undefined;
   afterPosition: number;
   readonly listener: (event: StoredEvent) => void;
+  /** New events that wait until the past ones have been delivered. */
+  queued: StoredEvent[] | undefined;
+  readonly controller: AbortController;
+}
+
+interface RunLog {
+  readonly events: StoredEvent[];
+  readonly listeners: Set<(event: StoredEvent) => void>;
 }
 
 interface CapabilityEntry {
@@ -489,11 +517,15 @@ interface CapabilityEntry {
 class Engine {
   readonly status = new SimpleReadable<ConnectionStatus>("connecting");
   readonly terminalError = new SimpleReadable<ServiceError | undefined>(undefined);
-  private readonly buffer: StoredEvent[] = [];
   private position = 0;
+  /** Settles once `position` is where this client began to follow. A past read before that could leave a gap. */
+  private readonly started: Promise<void>;
+  private begin!: () => void;
+  private readonly aborted: Promise<undefined>;
   private closed = false;
   private readonly controller = new AbortController();
   private readonly runStores = new Map<string, RunStore>();
+  private readonly runLogs = new Map<string, RunLog>();
   private readonly threadStores = new Map<string, ThreadSharedStateStore>();
   private readonly projectionStores = new Map<string, ProjectionStore>();
   private readonly subscribers = new Set<Subscriber>();
@@ -508,20 +540,30 @@ class Engine {
     private readonly caller: Caller,
     private readonly reconnect: { readonly baseMs: number; readonly maxMs: number },
   ) {
+    this.started = new Promise((resolve) => (this.begin = resolve));
+    this.aborted = new Promise((resolve) => this.controller.signal.addEventListener("abort", () => resolve(undefined), { once: true }));
     this.loopDone = this.loop();
   }
 
   private async loop(): Promise<void> {
     let attempt = 0;
+    let begun = false;
     while (!this.closed) {
       this.status.set(attempt === 0 ? "connecting" : "reconnecting");
       try {
+        if (!begun) {
+          const head = await Promise.race([this.service.headPosition(this.caller), this.aborted]);
+          if (head === undefined || this.closed) break;
+          this.position = head;
+          begun = true;
+          this.begin();
+          void this.scanCapabilities(); // what began to wait before this is not among the new events
+        }
         const iterable = this.service.events(this.caller, { afterPosition: this.position, follow: true, signal: this.controller.signal });
         this.status.set("live");
         for await (const event of iterable) {
           if (this.closed) break;
           this.position = event.position;
-          this.buffer.push(event);
           this.dispatch(event);
         }
         if (this.closed) break;
@@ -553,6 +595,7 @@ class Engine {
   close(): void {
     this.closed = true;
     this.controller.abort();
+    for (const sub of this.subscribers) sub.controller.abort();
     for (const store of this.threadStores.values()) store.close();
     this.threadStores.clear();
     for (const store of this.projectionStores.values()) store.cancel();
@@ -575,39 +618,88 @@ class Engine {
   private dispatch(event: StoredEvent): void {
     for (const sub of this.subscribers) {
       if (sub.runId !== undefined && sub.runId !== event.runId) continue;
-      if (event.position <= sub.afterPosition) continue;
-      sub.afterPosition = event.position;
-      sub.listener(event);
-    }
-    if (event.runId) {
-      const store = this.runStores.get(event.runId);
-      if (store) store.apply(event);
+      if (sub.queued) sub.queued.push(event);
+      else this.deliver(sub, event);
     }
     for (const projection of this.projectionStores.values()) projection.scheduleRefresh(event.position);
     if (event.eventType === "run.waiting") void this.scanCapabilities();
   }
 
+  private deliver(sub: Subscriber, event: StoredEvent): void {
+    if (event.position <= sub.afterPosition || sub.controller.signal.aborted) return;
+    sub.afterPosition = event.position;
+    sub.listener(event);
+  }
+
   subscribe(options: { readonly afterPosition?: number; readonly runId?: string }, listener: (event: StoredEvent) => void): () => void {
-    const afterPosition = options.afterPosition ?? 0;
-    const sub: Subscriber = { runId: options.runId, afterPosition, listener };
-    for (const event of this.buffer) {
-      if (event.position <= sub.afterPosition) continue;
-      if (sub.runId !== undefined && sub.runId !== event.runId) continue;
-      sub.afterPosition = event.position;
+    if (options.runId === undefined) return this.follow({ afterPosition: options.afterPosition }, listener);
+    const log = this.getRunLog(options.runId);
+    let last = options.afterPosition ?? 0;
+    let stopped = false;
+    const deliver = (event: StoredEvent) => {
+      if (stopped || event.position <= last) return;
+      last = event.position;
       listener(event);
-    }
-    this.subscribers.add(sub);
+    };
+    for (const event of [...log.events]) deliver(event);
+    log.listeners.add(deliver);
     return () => {
+      stopped = true;
+      log.listeners.delete(deliver);
+    };
+  }
+
+  /** One run's events, read once however many parts of a page show that run. */
+  private getRunLog(runId: string): RunLog {
+    let log = this.runLogs.get(runId);
+    if (!log) {
+      const created: RunLog = { events: [], listeners: new Set() };
+      log = created;
+      this.runLogs.set(runId, created);
+      this.follow({ runId, afterPosition: 0 }, (event) => {
+        created.events.push(event);
+        for (const listener of [...created.listeners]) listener(event);
+      });
+    }
+    return log;
+  }
+
+  private follow(options: { readonly afterPosition: number | undefined; readonly runId?: string }, listener: (event: StoredEvent) => void): () => void {
+    const past = options.afterPosition !== undefined;
+    const sub: Subscriber = { runId: options.runId, afterPosition: options.afterPosition ?? 0, listener, queued: past ? [] : undefined, controller: new AbortController() };
+    this.subscribers.add(sub);
+    if (past) void this.deliverPast(sub);
+    return () => {
+      sub.controller.abort();
       this.subscribers.delete(sub);
     };
+  }
+
+  /** The events committed so far, then those that arrived meanwhile. The past read begins after the live one, so they overlap. */
+  private async deliverPast(sub: Subscriber): Promise<void> {
+    const signal = sub.controller.signal;
+    await this.started;
+    for (let attempt = 1; !this.closed && !signal.aborted; attempt++) {
+      try {
+        for await (const event of this.service.events(this.caller, { afterPosition: sub.afterPosition, ...(sub.runId === undefined ? {} : { runId: sub.runId }), follow: false, signal })) this.deliver(sub, event);
+        break;
+      } catch (error) {
+        if (isInvalidCursorError(error)) break; // beyond the newest event: there is no past to deliver
+        await sleep(backoffMs(this.reconnect, attempt), signal);
+      }
+    }
+    const queued = sub.queued ?? [];
+    sub.queued = undefined;
+    for (const event of queued) this.deliver(sub, event);
   }
 
   getRunStore(runId: string): RunStore {
     let store = this.runStores.get(runId);
     if (!store) {
-      store = new RunStore(runId, this.service, this.caller);
-      for (const event of this.buffer) if (event.runId === runId) store.apply(event);
+      const created = new RunStore(runId, this.service, this.caller);
+      store = created;
       this.runStores.set(runId, store);
+      this.subscribe({ runId }, (event) => created.apply(event));
     }
     return store;
   }
@@ -615,7 +707,7 @@ class Engine {
   getThreadStore(threadId: string): ThreadSharedStateStore {
     let store = this.threadStores.get(threadId);
     if (!store) {
-      store = new ThreadSharedStateStore(threadId, this.service, this.caller, (listener) => this.subscribe({}, listener));
+      store = new ThreadSharedStateStore(threadId, this.service, this.caller, (listener) => this.subscribe({}, listener), this.started);
       this.threadStores.set(threadId, store);
     }
     return store;
@@ -624,10 +716,13 @@ class Engine {
   getProjectionStore(name: string): ProjectionStore {
     let store = this.projectionStores.get(name);
     if (!store) {
-      // Seed the convergence target with what this client has already observed: a projection read
-      // issued now must cover those events, even though no future event will re-trigger it.
-      store = new ProjectionStore(name, this.service, this.caller, this.position);
+      const created = new ProjectionStore(name, this.service, this.caller);
+      store = created;
       this.projectionStores.set(name, store);
+      // The first read must cover what was committed before this client began to follow: no later event asks for that.
+      void this.started.then(() => {
+        if (!this.closed) created.scheduleRefresh(this.position);
+      });
     }
     return store;
   }

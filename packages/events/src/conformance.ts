@@ -185,6 +185,20 @@ export function storeConformance(name: string, factory: StoreFactory, options: S
       expect(await store.getEvent(all[1]!.eventId)).toMatchObject({ eventType: "x.b" });
     });
 
+    test("readAll gives the events of one run or correlation, in position order, and pages them", async () => {
+      const store = await open();
+      const names = async (options: Parameters<DurableStore["readAll"]>[0]) => (await store.readAll(options)).map((e) => e.eventType);
+      for (const [type, runId, correlationId] of [["x.1", "r1", "c1"], ["x.2", "r2", "c1"], ["x.3", null, "c2"], ["x.4", "r1", "c2"], ["x.5", "r1", "c1"]] as const)
+        await store.commit({ appends: [{ streamId: `s-${type}`, expectedVersion: 0, events: [event(type, {}, { runId, correlationId })] }] });
+      expect(await names({ runId: "r1" })).toEqual(["x.1", "x.4", "x.5"]);
+      expect(await names({ correlationId: "c1" })).toEqual(["x.1", "x.2", "x.5"]);
+      expect(await names({ runId: "r1", correlationId: "c1" })).toEqual(["x.1", "x.5"]);
+      expect(await names({ runId: "r1", limit: 1 })).toEqual(["x.1"]);
+      const first = (await store.readAll({ runId: "r1", limit: 1 }))[0]!.position;
+      expect(await names({ runId: "r1", afterPosition: first, limit: 2 })).toEqual(["x.4", "x.5"]);
+      expect(await names({ runId: "none" })).toEqual([]);
+    });
+
     test("headPosition reports the maximum committed position, 0 when empty (#153)", async () => {
       const store = await open();
       // Shared assertions go through storeHeadPosition so stores omitting the optional

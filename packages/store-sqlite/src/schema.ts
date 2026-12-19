@@ -146,6 +146,14 @@ export const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    // readAll for one run or one correlation: a client asks for a run's past, not for everything to pick it from.
+    version: 6,
+    sql: `
+      CREATE INDEX events_run_idx ON events (run_id, position) WHERE run_id IS NOT NULL;
+      CREATE INDEX events_correlation_idx ON events (correlation_id, position);
+    `,
+  },
 ];
 
 /** Apply any migration not yet recorded in `schema_versions`, inside one transaction. */

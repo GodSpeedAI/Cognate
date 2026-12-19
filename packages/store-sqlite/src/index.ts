@@ -19,6 +19,7 @@ import type {
   ProjectionCheckpoint,
   ProjectionCommit,
   ProjectionSnapshot,
+  ReadAllOptions,
   RunOwnershipClaim,
   RunOwnershipIdentity,
   RunOwnershipLease,
@@ -473,7 +474,7 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
       return rows.map(mapEventRow);
     },
 
-    async readAll(options?: { readonly afterPosition?: number; readonly limit?: number }): Promise<StoredEvent[]> {
+    async readAll(options?: ReadAllOptions): Promise<StoredEvent[]> {
       await takeTurn();
       assertOpen();
       let sql = `${EVENT_SELECT} WHERE 1 = 1`;
@@ -481,6 +482,14 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
       if (options?.afterPosition != null) {
         sql += " AND e.position > ?";
         params.push(options.afterPosition);
+      }
+      if (options?.runId != null) {
+        sql += " AND e.run_id = ?";
+        params.push(options.runId);
+      }
+      if (options?.correlationId != null) {
+        sql += " AND e.correlation_id = ?";
+        params.push(options.correlationId);
       }
       sql += " ORDER BY e.position";
       if (options?.limit != null) {
