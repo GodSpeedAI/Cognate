@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.1](https://github.com/GodSpeedAI/Cognate/compare/cognate-ui-astryx-v0.28.0...cognate-ui-astryx-v0.28.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **ui-astryx:** render the Explorer and notebook status on the server ([#151](https://github.com/GodSpeedAI/Cognate/issues/151)) ([384ff09](https://github.com/GodSpeedAI/Cognate/commit/384ff09793b7a766d61d4d0f67af9d8728d662d6))
+
 ## [0.28.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-ui-astryx-v0.27.0...cognate-ui-astryx-v0.28.0) (2026-12-18)
 
 
