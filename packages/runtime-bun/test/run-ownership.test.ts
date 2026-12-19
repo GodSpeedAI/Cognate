@@ -218,6 +218,32 @@ test("a lease that lapsed while nobody else wanted the run is taken up again", (
   } finally { for (const abort of gate.aborters) abort(); await runtime.close(); }
 }), 20_000);
 
+test("a run taken over while a step was recording is finished once the new owner is gone", () => withSqlite(async (store) => {
+  let calls = 0;
+  let runId = "";
+  const component = {
+    id: "reporting-provider",
+    provides: [{ id: "tool.reports", version: "1.0.0" }],
+    activate: (fiber: { provide: (contract: { id: string; version: string }, handler: (input: unknown, ctx: { progress?: (payload: Json) => Promise<void> }) => Promise<unknown>) => void }) => {
+      fiber.provide({ id: "tool.reports", version: "1.0.0" }, async (_input, ctx) => {
+        calls += 1;
+        if (calls === 1) {
+          // Another worker takes the run and dies at once; this pass finds out at its next write, not at a renewal.
+          await store.claimRunOwnership!({ runId, ownerId: "passer-by", now: Date.now() + 700, leaseMs: 100 });
+        }
+        await ctx.progress?.({ call: calls });
+        return { calls };
+      });
+    },
+  };
+  const agent: AgentDefinition = { ...workerAgent, run: async (_input, ctx) => { runId = ctx.runId; return ctx.invoke("tool.reports", {}); } };
+  const runtime = await createRuntime({ store: { store }, agents: [agent], components: [component], execution: { runOwnership: { leaseMs: 600 } }, ...allow });
+  try {
+    const started = await runtime.service.startRun(caller, { agent: "agent.worker", input: {}, idempotencyKey: "taken" });
+    expect((await awaitStatus(runtime.service, started.runId, "completed")).output).toEqual({ calls: 2 });
+  } finally { await runtime.close(); }
+}), 20_000);
+
 test("a configured owner name is not enough to share a run", () => withSqlite(async (store) => {
   const gate = makeGate();
   const tool = blockedTool(gate);

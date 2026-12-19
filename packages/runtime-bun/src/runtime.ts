@@ -12,7 +12,7 @@ import { openSqliteStore } from "@godspeedai/cognate-store-sqlite";
 import { COGNITION_PROJECTION, cognitionProjection, recallFor } from "./cognition.ts";
 import { withoutCallContext } from "./call-context.ts";
 import type { Core } from "./core.ts";
-import { executeOnce, type RunExecutionOwnership } from "./executor.ts";
+import { executeOnce, type ExecutionResult, type RunExecutionOwnership } from "./executor.ts";
 import { ExecutionSlots } from "./execution-slots.ts";
 import { foldRun, isTerminal, RESUME_HANDLER, RUN_EXECUTE_TOPIC, RUNS, runStream } from "./fold.ts";
 import type { Runtime, RuntimeOptions } from "./index.ts";
@@ -194,6 +194,61 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     const tracked=job.then(()=>{},()=>{}).finally(()=>deliveries.delete(tracked));
     deliveries.add(tracked);
   };
+  /** One pass over a run, under its ownership when the store has any. */
+  const executeOwned = async (runId: string): Promise<ExecutionResult> => {
+    let ownership: RunExecutionOwnership | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    if (store.claimRunOwnership) {
+      // Fenced run-write ownership (docs/contracts/run-write-ownership.md): claim before
+      // executing. A held lease means another live worker is executing this run — back off;
+      // its completion, suspension or death releases the run for a later pass to reclaim.
+      const claim = () => store.claimRunOwnership!({ runId, ownerId, now: Date.now(), leaseMs });
+      try {
+        const { generation } = await claim();
+        const extend = () => store.renewRunOwnership!({ runId, ownerId, generation, now: Date.now(), leaseMs });
+        // One step can outlast the lease many times over; keep it while the pass is alive.
+        heartbeat = setInterval(() => { void Promise.resolve(extend()).catch(() => {}); }, Math.max(50, leaseMs / 3));
+        ownership = {
+          ownerId,
+          generation,
+          ambiguousSteps: options.execution?.runOwnership?.ambiguousSteps ?? "reexecute",
+          // An expired lease (the host slept, say) is lost only if someone took it: claiming again
+          // keeps the generation when nobody did.
+          renew: async () => {
+            if (await extend()) return true;
+            try {
+              return (await claim()).generation === generation;
+            } catch (error) {
+              if (error instanceof RunOwnershipHeldError) return false;
+              throw error;
+            }
+          },
+        };
+      } catch (error) {
+        if (!(error instanceof RunOwnershipHeldError)) throw error;
+        // Another live worker owns this run. Its lease expiry is reclaim eligibility, so
+        // re-arm this run for recovery once that lease can have lapsed; the durable
+        // intent machinery re-dispatches it on a later pass. Without this, a held-lease
+        // back-off would consume the only recovery trigger and strand the run.
+        const retryAt = error.lease.expiresAt - Date.now() + 250;
+        setTimeout(() => {
+          if (closed) return;
+          pending.add(runId);
+          kick();
+        }, Math.max(250, retryAt));
+        return "done";
+      }
+    }
+    let result: ExecutionResult = "retry";
+    try{
+      for (let attempt = 0; attempt < 5 && !closed && result === "retry"; attempt++) result = await executeOnce(core, runId, ownership);
+      return result;
+    }finally{
+      clearInterval(heartbeat);
+      // Best-effort release: a reclaimed or already-released row simply refuses.
+      if (ownership) await store.releaseRunOwnership!({ runId, ownerId, generation: ownership.generation }).catch(() => {});
+    }
+  };
   const execute = (runId: string): Promise<void> => {
     const next = (chains.get(runId) ?? Promise.resolve()).then(async () => {
       const view=foldRun(runId,await store.readStream(runStream(runId)));
@@ -202,64 +257,8 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       if (!release) return;
       try{
         if (closed) return;
-        // Fenced run-write ownership (docs/contracts/run-write-ownership.md): claim before
-        // executing. A held lease means another live worker is executing this run — back off;
-        // its completion, suspension or death releases the run for a later pass to reclaim.
-        let ownership: RunExecutionOwnership | undefined;
-        let heartbeat: ReturnType<typeof setInterval> | undefined;
-        let lost = false;
-        if (store.claimRunOwnership) {
-          try {
-            const claim = () => store.claimRunOwnership!({ runId, ownerId, now: Date.now(), leaseMs });
-            const lease = await claim();
-            const extend = () => store.renewRunOwnership!({ runId, ownerId, generation: lease.generation, now: Date.now(), leaseMs });
-            // One step can outlast the lease many times over; keep it while the pass is alive.
-            heartbeat = setInterval(() => { void Promise.resolve(extend()).catch(() => {}); }, Math.max(50, leaseMs / 3));
-            ownership = {
-              ownerId,
-              generation: lease.generation,
-              ambiguousSteps: options.execution?.runOwnership?.ambiguousSteps ?? "reexecute",
-              // An expired lease (the host slept, say) is lost only if someone took it: claiming again
-              // keeps the generation when nobody did.
-              renew: async () => {
-                if (await extend()) return true;
-                try {
-                  const again = await claim();
-                  if (again.generation === lease.generation) return true;
-                  await store.releaseRunOwnership!({ runId, ownerId, generation: again.generation });
-                } catch (error) {
-                  if (!(error instanceof RunOwnershipHeldError)) throw error;
-                }
-                lost = true;
-                return false;
-              },
-            };
-          } catch (error) {
-            if (error instanceof RunOwnershipHeldError) {
-              // Another live worker owns this run. Its lease expiry is reclaim eligibility, so
-              // re-arm this run for recovery once that lease can have lapsed; the durable
-              // intent machinery re-dispatches it on a later pass. Without this, a held-lease
-              // back-off would consume the only recovery trigger and strand the run.
-              const retryAt = error.lease.expiresAt - Date.now() + 250;
-              setTimeout(() => {
-                if (closed) return;
-                pending.add(runId);
-                kick();
-              }, Math.max(250, retryAt));
-              return;
-            }
-            throw error;
-          }
-        }
-        try{
-          for (let attempt = 0; attempt < 5 && !closed; attempt++) if ((await executeOnce(core, runId, ownership)) === "done") return;
-        }finally{
-          clearInterval(heartbeat);
-          // Best-effort release: a reclaimed or already-released row simply refuses.
-          if (ownership) await store.releaseRunOwnership!({ runId, ownerId, generation: ownership.generation }).catch(() => {});
-          // The pass stopped part-way because another worker took the run. That worker may be gone by now.
-          if (lost && !closed) { pending.add(runId); kick(); }
-        }
+        // A lost pass stopped part-way. Claim again: either the run is free, or the holder's lease is waited out.
+        while (!closed && (await executeOwned(runId)) === "lost");
       }finally{release();}
     });
     const tracked = next.finally(() => {

@@ -749,11 +749,11 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
       const inputChild = isObject(input) ? input as unknown as RlmChildInput : undefined;
       const parentRunId = typeof metadata?.rlmParentRunId === "string" ? metadata.rlmParentRunId : inputChild?.runId;
       const invocationId = typeof metadata?.rlmInvocationId === "string" ? metadata.rlmInvocationId : inputChild?.invocationId;
-      if (!parentRunId || !invocationId || (inputChild && (inputChild.runId !== parentRunId || inputChild.invocationId !== invocationId))) throw new Halt(false);
+      if (!parentRunId || !invocationId || (inputChild && (inputChild.runId !== parentRunId || inputChild.invocationId !== invocationId))) throw new Halt("done");
       const command = async (c: Command): Promise<Outcome> => execute(store, parentRunId, c);
       const abort = (reason: string): Promise<Outcome> => command({ kind: "RecordDispatchAborted", invocationId, reason });
       const unwrapTerminal = (outcome: Outcome) => {
-        if (!outcome.ok && outcome.refusal.code === "withdrawn") throw new Halt(false);
+        if (!outcome.ok && outcome.refusal.code === "withdrawn") throw new Halt("done");
         return unwrap(outcome);
       };
       const finish = (status: string, terminal: import("./rlm-invocation.ts").TerminalDecision): Json => {
@@ -762,7 +762,7 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
           case "provider-refused": throw new Error(`provider refused the invocation (${terminal.code})`);
           case "ambiguous-no-outcome": throw new RlmRefusedError("rlm-invocation-ambiguous", `reconciliation of ${invocationId} must state an explicit result or failure`);
           case "ambiguous-contradiction": throw new RlmRefusedError("rlm-invocation-ambiguous", `the operator result for ${invocationId} contradicts the provider's ${terminal.providerStatus} view; override: true must be supplied in the original resolution (this invocation is now closed failed)`);
-          case "legacy-unresolved": throw new Halt(false);
+          case "legacy-unresolved": throw new Halt("done");
         }
       };
       const resolveLegacyTerminal = async (held: Attempt): Promise<import("./rlm-invocation.ts").TerminalDecision> => {
@@ -807,12 +807,12 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
           && metadata.startedBy === held.principalId && metadata.startedByKind === held.principalKind;
       };
       if (held?.accepted && !held.legacy) {
-        if (!(await ownsChild())) throw new Halt(false);
+        if (!(await ownsChild())) throw new Halt("done");
         const terminal = held.accepted.terminal.kind === "legacy-unresolved" ? await resolveLegacyTerminal(held) : held.accepted.terminal;
         return finish(held.accepted.status, terminal);
       }
       // An erased request cannot drive a new provider effect; post-intent recovery can still finish reconciliation via durable metadata.
-      if (!inputChild && !(held && !held.legacy && held.phase === "dispatching" && (await ownsChild()))) throw new Halt(false);
+      if (!inputChild && !(held && !held.legacy && held.phase === "dispatching" && (await ownsChild()))) throw new Halt("done");
       const providerId = inputChild?.providerId ?? held!.providerId;
       const attempt = inputChild?.attempt ?? held?.attempt ?? 1;
       const request: RlmInvokeRequest | undefined = inputChild
@@ -948,13 +948,13 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
         const events = await store.readStream(runStream(ctx.runId));
         const resumed = events.find((e) => e.eventType === "run.resumed" && e.metadata?.stepId === `wait:ambiguous:${invocationId}`);
         const persisted = isObject(resumed?.payload) ? resumed.payload.input : undefined;
-        if (!resumed || resumed.erasure || JSON.stringify(persisted) !== JSON.stringify(resolution)) throw new Halt(false);
+        if (!resumed || resumed.erasure || JSON.stringify(persisted) !== JSON.stringify(resolution)) throw new Halt("done");
         const classification = { kind: resolution?.failure ? "failure" as const : resolution?.result !== undefined && resolution.result !== null ? "result" as const : "none" as const, override: resolution?.override === true };
         try {
           const classified = unwrapTerminal(await execute(store, parentRunId, { kind: "ClassifyOperator", invocationId, classification }, { streamId: "$erasures", expectedVersion: erasuresVersion }));
           operatorClass = classified.state.attempts.get(invocationId)?.operatorClass;
-        } catch (error) { if (error instanceof ConcurrencyError) throw new Halt(true); throw error; }
-        if (!operatorClass) throw new Halt(false);
+        } catch (error) { if (error instanceof ConcurrencyError) throw new Halt("retry"); throw error; }
+        if (!operatorClass) throw new Halt("done");
       }
       const latestRaw = ((await ctx.step("rlm.reconcile.view", async () => {
         const held = (await readParent(store, parentRunId)).attempts.get(invocationId)?.providerClass;
@@ -966,7 +966,7 @@ export function createRlmAgent(options: { readonly registry: RlmRegistry; readon
       })) as unknown as { view: Json } | null) ?? { view: unverified("view erased") };
       const latest = asView(latestRaw.view) ?? asView(unverified("foreign view ignored"))!;
       const providerClass = (await readParent(store, parentRunId)).attempts.get(invocationId)?.providerClass;
-      if (!providerClass) throw new Halt(false); // old or erased step without a durable classification
+      if (!providerClass) throw new Halt("done"); // old or erased step without a durable classification
       const latestTied = providerClass.tied;
       const providerStatus = providerClass.status as RlmInvocationStatus;
       const providerTerminal = latestTied && isTerminalInvocationStatus(providerStatus);
