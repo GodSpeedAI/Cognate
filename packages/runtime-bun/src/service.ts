@@ -642,9 +642,10 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
       await authorize(caller, "run.state.update", request.runId);
       const stateStreamId = runStateStream(request.runId);
       for (let attempt = 0; attempt < 5; attempt++) {
+        const stateEvents = await store.readStream(stateStreamId);
+        // Read last, with nothing awaited before the commit: the run cannot end in between on an embedded store.
         const { view, events } = await readRun(caller, request.runId);
         if (isTerminal(view)) throw new ServiceError("failed_precondition", `run ${request.runId} is terminal`);
-        const stateEvents = await store.readStream(stateStreamId);
         const currentVersion = stateEvents.length;
         if (request.expectedVersion !== undefined && request.expectedVersion !== currentVersion) {
           throw new ServiceError("failed_precondition", `run ${request.runId} state is at version ${currentVersion}`);
