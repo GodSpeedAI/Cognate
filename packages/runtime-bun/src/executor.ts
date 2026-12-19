@@ -7,7 +7,7 @@ import { applyStateUpdate, type ArtifactInput, ContinuationClosedError, Frontend
 import { acceptLifecycleEvent, assignmentMetadata, assignmentOf, finalizeStoppedRun, foldAssignment, settleTerminalRun, lifecycleEvent, readLifecycle } from "./assignment.ts";
 import type { Core, RecallResultJson } from "./core.ts";
 import { assertAuthorityClaims, EventEmissionRefused } from "./governed-operation.ts";
-import { assignmentControlStream, field, foldRun, isTerminal, messageOf, meta, RESUME_HANDLER, runStateStream, runStream, threadStateStream, toJson } from "./fold.ts";
+import { assignmentControlStream, field, foldRun, isTerminal, messageOf, meta, RESUME_HANDLER, runStateStream, runStream, readThreadState, threadStateStream, toJson } from "./fold.ts";
 
 /** Internal control flow: the execution stops here (suspended, cancelled, or lost a write race). */
 export class Halt {
@@ -512,7 +512,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
       const caller = { tenant: view.tenant, actor: context.actor };
       const decision = await core.governor.govern({ kind: "action", caller, action: "thread.state.read", resource: view.correlationId });
       if (!decision.allow) throw new Error(`thread state read denied: ${decision.reason}`);
-      return context.step(`shared-state:${id}`, async () => foldState(await core.store.readStream(threadStateStream(view.tenant, view.correlationId))));
+      return context.step(`shared-state:${id}`, async () => (await readThreadState(core.store, view.tenant, view.correlationId)).state);
     },
 
     async updateSharedState(id: string, update): Promise<{ readonly state: Json; readonly version: number }> {
@@ -523,10 +523,10 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
       return context.step(`shared-state.update:${id}`, async () => {
         const streamId = threadStateStream(view.tenant, view.correlationId);
         for (let attempt = 0; attempt < 5; attempt++) {
-          const events = await core.store.readStream(streamId);
+          const current = await readThreadState(core.store, view.tenant, view.correlationId);
           let state: Json;
           try {
-            state = applyStateUpdate(foldState(events), update);
+            state = applyStateUpdate(current.state, update);
           } catch (error) {
             if (error instanceof StatePatchError) throw new Error(`invalid thread state update: ${error.message}`);
             throw error;
@@ -540,14 +540,14 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
               },
               appends: [{
                 streamId,
-                expectedVersion: events.length,
+                expectedVersion: current.version,
                 events: [{
                   eventType: "state.changed",
                   schemaVersion: 1,
                   occurredAt: new Date().toISOString(),
                   tenant: view.tenant,
                   correlationId: view.correlationId,
-                  causationId: events.at(-1)?.eventId ?? lastEventId,
+                  causationId: current.lastEventId ?? lastEventId,
                   runId,
                   scopeId: started.scopeId,
                   payload: toJson(update),
@@ -558,7 +558,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
                 }],
                 ...(ownership ? { runOwnership: { runId, ownerId: ownership.ownerId, generation: ownership.generation } } : {}),
               }],
-              result: { state, version: events.length + 1 },
+              result: { state, version: current.version + 1 },
             });
             return outcome.result as { readonly state: Json; readonly version: number };
           } catch (error) {

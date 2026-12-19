@@ -599,6 +599,14 @@ export function registerRuntimeService(router: ConnectRouter, service: RuntimeSe
         return offerInit(offer);
       } catch (e) { throwConnectError(e); }
     },
+    async getHeadPosition(_req, context) {
+      try {
+        const caller = await requireCaller(options, context);
+        return { position: BigInt(await withDeadline(context, service.headPosition(caller))) };
+      } catch (e) {
+        throwConnectError(e);
+      }
+    },
     async listRemoteOffers(req, context) {
       try {
         const caller = await requireCaller(options, context);
@@ -804,6 +812,11 @@ export function createRemoteRuntimeService(transport: Transport, tokenFor: (call
       try {
         const offer = await client.publishRemoteOffer({ leaseId: request.leaseId, agent: request.agent, capability: request.contract.id, contractVersion: request.contract.version, attributes: jsonToValue(request.contract.attributes ?? {}), description: request.description, inputSchema: jsonToValue(request.inputSchema), outputSchema: request.outputSchema === undefined ? undefined : jsonToValue(request.outputSchema), ttlMs: BigInt(request.ttlMs) }, { headers: headersFor(caller) });
         return offerFromWire(offer);
+      } catch (e) { throwServiceError(e); }
+    },
+    async headPosition(caller) {
+      try {
+        return Number((await client.getHeadPosition({}, { headers: headersFor(caller) })).position);
       } catch (e) { throwServiceError(e); }
     },
     async listRemoteOffers(caller, request) {

@@ -1,7 +1,7 @@
 // Run state is a fold over the run stream (spec §10, §32): nothing returned to callers is a stored copy,
 // so erasing an event payload removes its content from every view derived here.
-import type { Json, StoredEvent } from "@godspeedai/cognate-events";
-import type { RunView } from "@godspeedai/cognate-runtime-api";
+import type { DurableStore, Json, StoredEvent } from "@godspeedai/cognate-events";
+import { foldState, type RunView } from "@godspeedai/cognate-runtime-api";
 
 export const RUN_EXECUTE_TOPIC = "run.execute";
 export const RESUME_HANDLER = { id: "run.resume", version: "1" } as const;
@@ -21,6 +21,23 @@ export const runStateStream = (runId: string) => `run-state-${runId}`;
 export const assignmentControlStream = (runId: string) => `run-assignment-${runId}`;
 /** Tenant-qualified durable state shared by every run whose correlation id is this thread id. */
 export const threadStateStream = (tenant: string, threadId: string) => `thread-state:${encodeURIComponent(tenant)}:${encodeURIComponent(threadId)}`;
+/**
+ * A thread's current state: the fold of its stream, read from the newest whole snapshot on. What came before that
+ * cannot change the result, so a state written as snapshots costs the same however often it was written. An erased
+ * payload is no snapshot, so the read goes on to the one before it, as a fold of the whole stream would.
+ */
+export async function readThreadState(store: DurableStore, tenant: string, threadId: string): Promise<{ readonly state: Json; readonly version: number; readonly lastEventId: string | null }> {
+  const streamId = threadStateStream(tenant, threadId);
+  const version = await store.streamVersion(streamId);
+  for (let count = 1; ; count *= 8) {
+    const from = Math.max(0, version - count);
+    const events = await store.readStream(streamId, { afterSequence: from });
+    if (from === 0 || events.some((e) => (e.payload as { snapshot?: Json } | null)?.snapshot !== undefined)) {
+      const last = events.at(-1);
+      return { state: foldState(events), version: last?.streamSequence ?? 0, lastEventId: last?.eventId ?? null };
+    }
+  }
+}
 /**
  * Observations about one world-scoped resource. Keyed by (tenant, worldId, resource) so equal resource strings in
  * different execution worlds are distinct streams — the Phase-2 resource identity invariant at the stream level.

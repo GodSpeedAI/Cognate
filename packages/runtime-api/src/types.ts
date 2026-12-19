@@ -317,6 +317,8 @@ export interface RuntimeService {
    * `invalid_cursor:`) instead of blocking (R3, checked at open only).
    */
   events(caller: Caller, request: { readonly afterPosition?: number; readonly runId?: string; readonly correlationId?: string; readonly signal?: AbortSignal; readonly follow?: boolean; readonly requestId?: string }): AsyncIterable<StoredEvent>;
+  /** The newest committed position: where a client that only wants new events starts to follow `events`. */
+  headPosition(caller: Caller): Promise<number>;
   listContinuations(caller: Caller, request: { readonly runId?: string; readonly status?: ContinuationView["status"] }): Promise<ContinuationView[]>;
   resolveContinuation(
     caller: Caller,

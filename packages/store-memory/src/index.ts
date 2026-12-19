@@ -269,7 +269,9 @@ export function createMemoryStore(): DurableStore {
 
     async readAll(options) {
       const afterPosition = options?.afterPosition ?? 0;
-      let filtered = state.events.filter((e) => e.position > afterPosition);
+      let filtered = state.events.filter(
+        (e) => e.position > afterPosition && (options?.runId === undefined || e.runId === options.runId) && (options?.correlationId === undefined || e.correlationId === options.correlationId),
+      );
       if (options?.limit !== undefined) filtered = filtered.slice(0, options.limit);
       return clone(filtered);
     },

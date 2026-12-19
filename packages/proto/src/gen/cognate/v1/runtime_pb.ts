@@ -22,7 +22,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file cognate/v1/runtime.proto.
  */
 export const file_cognate_v1_runtime: GenFile = /*@__PURE__*/
-  fileDesc("Chhjb2duYXRlL3YxL3J1bnRpbWUucHJvdG8SCmNvZ25hdGUudjEizQEKE1N0cmVhbUV2ZW50c1JlcXVlc3QSGwoOYWZ0ZXJfcG9zaXRpb24YASABKARIAIgBARITCgZydW5faWQYAiABKAlIAYgBARIOCgZmb2xsb3cYAyABKAgSGwoOY29ycmVsYXRpb25faWQYBCABKAlIAogBARIXCgpyZXF1ZXN0X2lkGAUgASgJSAOIAQFCEQoPX2FmdGVyX3Bvc2l0aW9uQgkKB19ydW5faWRCEQoPX2NvcnJlbGF0aW9uX2lkQg0KC19yZXF1ZXN0X2lkIngKE1N0cmVhbUV2ZW50RW52ZWxvcGUSFwoPc2VxdWVuY2VfY3Vyc29yGAEgASgEEhcKCnJlcXVlc3RfaWQYAiABKAlIAIgBARIgCgVldmVudBgDIAEoCzIRLmNvZ25hdGUudjEuRXZlbnRCDQoLX3JlcXVlc3RfaWQiKwoWUmVhZFNoYXJlZFN0YXRlUmVxdWVzdBIRCgl0aHJlYWRfaWQYASABKAkiUQoXUmVhZFNoYXJlZFN0YXRlUmVzcG9uc2USJQoFc3RhdGUYASABKAsyFi5nb29nbGUucHJvdG9idWYuVmFsdWUSDwoHdmVyc2lvbhgCIAEoBCKjAQoYVXBkYXRlU2hhcmVkU3RhdGVSZXF1ZXN0EhEKCXRocmVhZF9pZBgBIAEoCRInCgZ1cGRhdGUYAiABKAsyFy5jb2duYXRlLnYxLlN0YXRlVXBkYXRlEhcKD2lkZW1wb3RlbmN5X2tleRgDIAEoCRIdChBleHBlY3RlZF92ZXJzaW9uGAQgASgESACIAQFCEwoRX2V4cGVjdGVkX3ZlcnNpb24iUwoZVXBkYXRlU2hhcmVkU3RhdGVSZXNwb25zZRIlCgVzdGF0ZRgBIAEoCzIWLmdvb2dsZS5wcm90b2J1Zi5WYWx1ZRIPCgd2ZXJzaW9uGAIgASgEIiUKFVJlYWRQcm9qZWN0aW9uUmVxdWVzdBIMCgRuYW1lGAEgASgJIkUKD1Byb2plY3Rpb25FbnRyeRILCgNrZXkYASABKAkSJQoFdmFsdWUYAiABKAsyFi5nb29nbGUucHJvdG9idWYuVmFsdWUingEKFFByb2plY3Rpb25DaGVja3BvaW50EgwKBG5hbWUYASABKAkSDwoHdmVyc2lvbhgCIAEoCRIQCghwb3NpdGlvbhgDIAEoBBIOCgZzdGF0dXMYBCABKAkSFgoOZXJyb3JfcG9zaXRpb24YBSABKAQSFgoOZXJyb3JfZXZlbnRfaWQYBiABKAkSFQoNZXJyb3JfbWVzc2FnZRgHIAEoCSJ8ChZSZWFkUHJvamVjdGlvblJlc3BvbnNlEiwKB2VudHJpZXMYASADKAsyGy5jb2duYXRlLnYxLlByb2plY3Rpb25FbnRyeRI0CgpjaGVja3BvaW50GAIgASgLMiAuY29nbmF0ZS52MS5Qcm9qZWN0aW9uQ2hlY2twb2ludCLNAgoVUmVtb3RlQ2FwYWJpbGl0eU9mZmVyEgoKAmlkGAEgASgJEhAKCGxlYXNlX2lkGAIgASgJEg0KBWFnZW50GAMgASgJEhAKCHNjb3BlX2lkGAQgASgJEhIKCmNhcGFiaWxpdHkYBSABKAkSGAoQY29udHJhY3RfdmVyc2lvbhgGIAEoCRIqCgphdHRyaWJ1dGVzGAcgASgLMhYuZ29vZ2xlLnByb3RvYnVmLlZhbHVlEhMKC2Rlc2NyaXB0aW9uGAggASgJEiwKDGlucHV0X3NjaGVtYRgJIAEoCzIWLmdvb2dsZS5wcm90b2J1Zi5WYWx1ZRIyCg1vdXRwdXRfc2NoZW1hGAogASgLMhYuZ29vZ2xlLnByb3RvYnVmLlZhbHVlSACIAQESEgoKZXhwaXJlc19hdBgLIAEoBEIQCg5fb3V0cHV0X3NjaGVtYSKvAgoZUHVibGlzaFJlbW90ZU9mZmVyUmVxdWVzdBIQCghsZWFzZV9pZBgBIAEoCRINCgVhZ2VudBgCIAEoCRISCgpjYXBhYmlsaXR5GAMgASgJEhgKEGNvbnRyYWN0X3ZlcnNpb24YBCABKAkSKgoKYXR0cmlidXRlcxgFIAEoCzIWLmdvb2dsZS5wcm90b2J1Zi5WYWx1ZRITCgtkZXNjcmlwdGlvbhgGIAEoCRIsCgxpbnB1dF9zY2hlbWEYByABKAsyFi5nb29nbGUucHJvdG9idWYuVmFsdWUSMgoNb3V0cHV0X3NjaGVtYRgIIAEoCzIWLmdvb2dsZS5wcm90b2J1Zi5WYWx1ZUgAiAEBEg4KBnR0bF9tcxgJIAEoBEIQCg5fb3V0cHV0X3NjaGVtYSIoChdMaXN0UmVtb3RlT2ZmZXJzUmVxdWVzdBINCgVhZ2VudBgBIAEoCSJNChhMaXN0UmVtb3RlT2ZmZXJzUmVzcG9uc2USMQoGb2ZmZXJzGAEgAygLMiEuY29nbmF0ZS52MS5SZW1vdGVDYXBhYmlsaXR5T2ZmZXIiLAoYUmV2b2tlUmVtb3RlT2ZmZXJSZXF1ZXN0EhAKCG9mZmVyX2lkGAEgASgJIhsKGVJldm9rZVJlbW90ZU9mZmVyUmVzcG9uc2Uy+QoKDlJ1bnRpbWVTZXJ2aWNlEjgKCFN0YXJ0UnVuEhsuY29nbmF0ZS52MS5TdGFydFJ1blJlcXVlc3QaDy5jb2duYXRlLnYxLlJ1bhJIChBTdGFydEFzc2lnbmVkUnVuEiMuY29nbmF0ZS52MS5TdGFydEFzc2lnbmVkUnVuUmVxdWVzdBoPLmNvZ25hdGUudjEuUnVuEjQKBkdldFJ1bhIZLmNvZ25hdGUudjEuR2V0UnVuUmVxdWVzdBoPLmNvZ25hdGUudjEuUnVuEjoKCUNhbmNlbFJ1bhIcLmNvZ25hdGUudjEuQ2FuY2VsUnVuUmVxdWVzdBoPLmNvZ25hdGUudjEuUnVuElIKDFN0cmVhbUV2ZW50cxIfLmNvZ25hdGUudjEuU3RyZWFtRXZlbnRzUmVxdWVzdBofLmNvZ25hdGUudjEuU3RyZWFtRXZlbnRFbnZlbG9wZTABEmAKEUxpc3RDb250aW51YXRpb25zEiQuY29nbmF0ZS52MS5MaXN0Q29udGludWF0aW9uc1JlcXVlc3QaJS5jb2duYXRlLnYxLkxpc3RDb250aW51YXRpb25zUmVzcG9uc2USZgoTUmVzb2x2ZUNvbnRpbnVhdGlvbhImLmNvZ25hdGUudjEuUmVzb2x2ZUNvbnRpbnVhdGlvblJlcXVlc3QaJy5jb2duYXRlLnYxLlJlc29sdmVDb250aW51YXRpb25SZXNwb25zZRI/CgZJbnZva2USGS5jb2duYXRlLnYxLkludm9rZVJlcXVlc3QaGi5jb2duYXRlLnYxLkludm9rZVJlc3BvbnNlEkMKC0dldEFydGlmYWN0Eh4uY29nbmF0ZS52MS5HZXRBcnRpZmFjdFJlcXVlc3QaFC5jb2duYXRlLnYxLkFydGlmYWN0ElcKDlJlYWRQcm9qZWN0aW9uEiEuY29nbmF0ZS52MS5SZWFkUHJvamVjdGlvblJlcXVlc3QaIi5jb2duYXRlLnYxLlJlYWRQcm9qZWN0aW9uUmVzcG9uc2USRQoITGlzdFJ1bnMSGy5jb2duYXRlLnYxLkxpc3RSdW5zUmVxdWVzdBocLmNvZ25hdGUudjEuTGlzdFJ1bnNSZXNwb25zZRJOCgtVcGRhdGVTdGF0ZRIeLmNvZ25hdGUudjEuVXBkYXRlU3RhdGVSZXF1ZXN0Gh8uY29nbmF0ZS52MS5VcGRhdGVTdGF0ZVJlc3BvbnNlEloKD1JlYWRTaGFyZWRTdGF0ZRIiLmNvZ25hdGUudjEuUmVhZFNoYXJlZFN0YXRlUmVxdWVzdBojLmNvZ25hdGUudjEuUmVhZFNoYXJlZFN0YXRlUmVzcG9uc2USYAoRVXBkYXRlU2hhcmVkU3RhdGUSJC5jb2duYXRlLnYxLlVwZGF0ZVNoYXJlZFN0YXRlUmVxdWVzdBolLmNvZ25hdGUudjEuVXBkYXRlU2hhcmVkU3RhdGVSZXNwb25zZRJeChJQdWJsaXNoUmVtb3RlT2ZmZXISJS5jb2duYXRlLnYxLlB1Ymxpc2hSZW1vdGVPZmZlclJlcXVlc3QaIS5jb2duYXRlLnYxLlJlbW90ZUNhcGFiaWxpdHlPZmZlchJdChBMaXN0UmVtb3RlT2ZmZXJzEiMuY29nbmF0ZS52MS5MaXN0UmVtb3RlT2ZmZXJzUmVxdWVzdBokLmNvZ25hdGUudjEuTGlzdFJlbW90ZU9mZmVyc1Jlc3BvbnNlEmAKEVJldm9rZVJlbW90ZU9mZmVyEiQuY29nbmF0ZS52MS5SZXZva2VSZW1vdGVPZmZlclJlcXVlc3QaJS5jb2duYXRlLnYxLlJldm9rZVJlbW90ZU9mZmVyUmVzcG9uc2ViBnByb3RvMw", [file_google_protobuf_struct, file_cognate_v1_artifact, file_cognate_v1_capability, file_cognate_v1_continuation, file_cognate_v1_event, file_cognate_v1_execution]);
+  fileDesc("Chhjb2duYXRlL3YxL3J1bnRpbWUucHJvdG8SCmNvZ25hdGUudjEizQEKE1N0cmVhbUV2ZW50c1JlcXVlc3QSGwoOYWZ0ZXJfcG9zaXRpb24YASABKARIAIgBARITCgZydW5faWQYAiABKAlIAYgBARIOCgZmb2xsb3cYAyABKAgSGwoOY29ycmVsYXRpb25faWQYBCABKAlIAogBARIXCgpyZXF1ZXN0X2lkGAUgASgJSAOIAQFCEQoPX2FmdGVyX3Bvc2l0aW9uQgkKB19ydW5faWRCEQoPX2NvcnJlbGF0aW9uX2lkQg0KC19yZXF1ZXN0X2lkIhgKFkdldEhlYWRQb3NpdGlvblJlcXVlc3QiKwoXR2V0SGVhZFBvc2l0aW9uUmVzcG9uc2USEAoIcG9zaXRpb24YASABKAQieAoTU3RyZWFtRXZlbnRFbnZlbG9wZRIXCg9zZXF1ZW5jZV9jdXJzb3IYASABKAQSFwoKcmVxdWVzdF9pZBgCIAEoCUgAiAEBEiAKBWV2ZW50GAMgASgLMhEuY29nbmF0ZS52MS5FdmVudEINCgtfcmVxdWVzdF9pZCIrChZSZWFkU2hhcmVkU3RhdGVSZXF1ZXN0EhEKCXRocmVhZF9pZBgBIAEoCSJRChdSZWFkU2hhcmVkU3RhdGVSZXNwb25zZRIlCgVzdGF0ZRgBIAEoCzIWLmdvb2dsZS5wcm90b2J1Zi5WYWx1ZRIPCgd2ZXJzaW9uGAIgASgEIqMBChhVcGRhdGVTaGFyZWRTdGF0ZVJlcXVlc3QSEQoJdGhyZWFkX2lkGAEgASgJEicKBnVwZGF0ZRgCIAEoCzIXLmNvZ25hdGUudjEuU3RhdGVVcGRhdGUSFwoPaWRlbXBvdGVuY3lfa2V5GAMgASgJEh0KEGV4cGVjdGVkX3ZlcnNpb24YBCABKARIAIgBAUITChFfZXhwZWN0ZWRfdmVyc2lvbiJTChlVcGRhdGVTaGFyZWRTdGF0ZVJlc3BvbnNlEiUKBXN0YXRlGAEgASgLMhYuZ29vZ2xlLnByb3RvYnVmLlZhbHVlEg8KB3ZlcnNpb24YAiABKAQiJQoVUmVhZFByb2plY3Rpb25SZXF1ZXN0EgwKBG5hbWUYASABKAkiRQoPUHJvamVjdGlvbkVudHJ5EgsKA2tleRgBIAEoCRIlCgV2YWx1ZRgCIAEoCzIWLmdvb2dsZS5wcm90b2J1Zi5WYWx1ZSKeAQoUUHJvamVjdGlvbkNoZWNrcG9pbnQSDAoEbmFtZRgBIAEoCRIPCgd2ZXJzaW9uGAIgASgJEhAKCHBvc2l0aW9uGAMgASgEEg4KBnN0YXR1cxgEIAEoCRIWCg5lcnJvcl9wb3NpdGlvbhgFIAEoBBIWCg5lcnJvcl9ldmVudF9pZBgGIAEoCRIVCg1lcnJvcl9tZXNzYWdlGAcgASgJInwKFlJlYWRQcm9qZWN0aW9uUmVzcG9uc2USLAoHZW50cmllcxgBIAMoCzIbLmNvZ25hdGUudjEuUHJvamVjdGlvbkVudHJ5EjQKCmNoZWNrcG9pbnQYAiABKAsyIC5jb2duYXRlLnYxLlByb2plY3Rpb25DaGVja3BvaW50Is0CChVSZW1vdGVDYXBhYmlsaXR5T2ZmZXISCgoCaWQYASABKAkSEAoIbGVhc2VfaWQYAiABKAkSDQoFYWdlbnQYAyABKAkSEAoIc2NvcGVfaWQYBCABKAkSEgoKY2FwYWJpbGl0eRgFIAEoCRIYChBjb250cmFjdF92ZXJzaW9uGAYgASgJEioKCmF0dHJpYnV0ZXMYByABKAsyFi5nb29nbGUucHJvdG9idWYuVmFsdWUSEwoLZGVzY3JpcHRpb24YCCABKAkSLAoMaW5wdXRfc2NoZW1hGAkgASgLMhYuZ29vZ2xlLnByb3RvYnVmLlZhbHVlEjIKDW91dHB1dF9zY2hlbWEYCiABKAsyFi5nb29nbGUucHJvdG9idWYuVmFsdWVIAIgBARISCgpleHBpcmVzX2F0GAsgASgEQhAKDl9vdXRwdXRfc2NoZW1hIq8CChlQdWJsaXNoUmVtb3RlT2ZmZXJSZXF1ZXN0EhAKCGxlYXNlX2lkGAEgASgJEg0KBWFnZW50GAIgASgJEhIKCmNhcGFiaWxpdHkYAyABKAkSGAoQY29udHJhY3RfdmVyc2lvbhgEIAEoCRIqCgphdHRyaWJ1dGVzGAUgASgLMhYuZ29vZ2xlLnByb3RvYnVmLlZhbHVlEhMKC2Rlc2NyaXB0aW9uGAYgASgJEiwKDGlucHV0X3NjaGVtYRgHIAEoCzIWLmdvb2dsZS5wcm90b2J1Zi5WYWx1ZRIyCg1vdXRwdXRfc2NoZW1hGAggASgLMhYuZ29vZ2xlLnByb3RvYnVmLlZhbHVlSACIAQESDgoGdHRsX21zGAkgASgEQhAKDl9vdXRwdXRfc2NoZW1hIigKF0xpc3RSZW1vdGVPZmZlcnNSZXF1ZXN0Eg0KBWFnZW50GAEgASgJIk0KGExpc3RSZW1vdGVPZmZlcnNSZXNwb25zZRIxCgZvZmZlcnMYASADKAsyIS5jb2duYXRlLnYxLlJlbW90ZUNhcGFiaWxpdHlPZmZlciIsChhSZXZva2VSZW1vdGVPZmZlclJlcXVlc3QSEAoIb2ZmZXJfaWQYASABKAkiGwoZUmV2b2tlUmVtb3RlT2ZmZXJSZXNwb25zZTLVCwoOUnVudGltZVNlcnZpY2USOAoIU3RhcnRSdW4SGy5jb2duYXRlLnYxLlN0YXJ0UnVuUmVxdWVzdBoPLmNvZ25hdGUudjEuUnVuEkgKEFN0YXJ0QXNzaWduZWRSdW4SIy5jb2duYXRlLnYxLlN0YXJ0QXNzaWduZWRSdW5SZXF1ZXN0Gg8uY29nbmF0ZS52MS5SdW4SNAoGR2V0UnVuEhkuY29nbmF0ZS52MS5HZXRSdW5SZXF1ZXN0Gg8uY29nbmF0ZS52MS5SdW4SOgoJQ2FuY2VsUnVuEhwuY29nbmF0ZS52MS5DYW5jZWxSdW5SZXF1ZXN0Gg8uY29nbmF0ZS52MS5SdW4SUgoMU3RyZWFtRXZlbnRzEh8uY29nbmF0ZS52MS5TdHJlYW1FdmVudHNSZXF1ZXN0Gh8uY29nbmF0ZS52MS5TdHJlYW1FdmVudEVudmVsb3BlMAESWgoPR2V0SGVhZFBvc2l0aW9uEiIuY29nbmF0ZS52MS5HZXRIZWFkUG9zaXRpb25SZXF1ZXN0GiMuY29nbmF0ZS52MS5HZXRIZWFkUG9zaXRpb25SZXNwb25zZRJgChFMaXN0Q29udGludWF0aW9ucxIkLmNvZ25hdGUudjEuTGlzdENvbnRpbnVhdGlvbnNSZXF1ZXN0GiUuY29nbmF0ZS52MS5MaXN0Q29udGludWF0aW9uc1Jlc3BvbnNlEmYKE1Jlc29sdmVDb250aW51YXRpb24SJi5jb2duYXRlLnYxLlJlc29sdmVDb250aW51YXRpb25SZXF1ZXN0GicuY29nbmF0ZS52MS5SZXNvbHZlQ29udGludWF0aW9uUmVzcG9uc2USPwoGSW52b2tlEhkuY29nbmF0ZS52MS5JbnZva2VSZXF1ZXN0GhouY29nbmF0ZS52MS5JbnZva2VSZXNwb25zZRJDCgtHZXRBcnRpZmFjdBIeLmNvZ25hdGUudjEuR2V0QXJ0aWZhY3RSZXF1ZXN0GhQuY29nbmF0ZS52MS5BcnRpZmFjdBJXCg5SZWFkUHJvamVjdGlvbhIhLmNvZ25hdGUudjEuUmVhZFByb2plY3Rpb25SZXF1ZXN0GiIuY29nbmF0ZS52MS5SZWFkUHJvamVjdGlvblJlc3BvbnNlEkUKCExpc3RSdW5zEhsuY29nbmF0ZS52MS5MaXN0UnVuc1JlcXVlc3QaHC5jb2duYXRlLnYxLkxpc3RSdW5zUmVzcG9uc2USTgoLVXBkYXRlU3RhdGUSHi5jb2duYXRlLnYxLlVwZGF0ZVN0YXRlUmVxdWVzdBofLmNvZ25hdGUudjEuVXBkYXRlU3RhdGVSZXNwb25zZRJaCg9SZWFkU2hhcmVkU3RhdGUSIi5jb2duYXRlLnYxLlJlYWRTaGFyZWRTdGF0ZVJlcXVlc3QaIy5jb2duYXRlLnYxLlJlYWRTaGFyZWRTdGF0ZVJlc3BvbnNlEmAKEVVwZGF0ZVNoYXJlZFN0YXRlEiQuY29nbmF0ZS52MS5VcGRhdGVTaGFyZWRTdGF0ZVJlcXVlc3QaJS5jb2duYXRlLnYxLlVwZGF0ZVNoYXJlZFN0YXRlUmVzcG9uc2USXgoSUHVibGlzaFJlbW90ZU9mZmVyEiUuY29nbmF0ZS52MS5QdWJsaXNoUmVtb3RlT2ZmZXJSZXF1ZXN0GiEuY29nbmF0ZS52MS5SZW1vdGVDYXBhYmlsaXR5T2ZmZXISXQoQTGlzdFJlbW90ZU9mZmVycxIjLmNvZ25hdGUudjEuTGlzdFJlbW90ZU9mZmVyc1JlcXVlc3QaJC5jb2duYXRlLnYxLkxpc3RSZW1vdGVPZmZlcnNSZXNwb25zZRJgChFSZXZva2VSZW1vdGVPZmZlchIkLmNvZ25hdGUudjEuUmV2b2tlUmVtb3RlT2ZmZXJSZXF1ZXN0GiUuY29nbmF0ZS52MS5SZXZva2VSZW1vdGVPZmZlclJlc3BvbnNlYgZwcm90bzM", [file_google_protobuf_struct, file_cognate_v1_artifact, file_cognate_v1_capability, file_cognate_v1_continuation, file_cognate_v1_event, file_cognate_v1_execution]);
 
 /**
  * @generated from message cognate.v1.StreamEventsRequest
@@ -67,6 +67,36 @@ export const StreamEventsRequestSchema: GenMessage<StreamEventsRequest> = /*@__P
   messageDesc(file_cognate_v1_runtime, 0);
 
 /**
+ * @generated from message cognate.v1.GetHeadPositionRequest
+ */
+export type GetHeadPositionRequest = Message<"cognate.v1.GetHeadPositionRequest"> & {
+};
+
+/**
+ * Describes the message cognate.v1.GetHeadPositionRequest.
+ * Use `create(GetHeadPositionRequestSchema)` to create a new message.
+ */
+export const GetHeadPositionRequestSchema: GenMessage<GetHeadPositionRequest> = /*@__PURE__*/
+  messageDesc(file_cognate_v1_runtime, 1);
+
+/**
+ * @generated from message cognate.v1.GetHeadPositionResponse
+ */
+export type GetHeadPositionResponse = Message<"cognate.v1.GetHeadPositionResponse"> & {
+  /**
+   * @generated from field: uint64 position = 1;
+   */
+  position: bigint;
+};
+
+/**
+ * Describes the message cognate.v1.GetHeadPositionResponse.
+ * Use `create(GetHeadPositionResponseSchema)` to create a new message.
+ */
+export const GetHeadPositionResponseSchema: GenMessage<GetHeadPositionResponse> = /*@__PURE__*/
+  messageDesc(file_cognate_v1_runtime, 2);
+
+/**
  * One streamed event with its resumable cursor (SEA-Forge#153, R1/R2): the wire-only
  * envelope around `Event` (which is unchanged). `sequence_cursor` is the event's
  * store-wide `position`, strictly monotonic within a stream; resume by passing the last
@@ -96,7 +126,7 @@ export type StreamEventEnvelope = Message<"cognate.v1.StreamEventEnvelope"> & {
  * Use `create(StreamEventEnvelopeSchema)` to create a new message.
  */
 export const StreamEventEnvelopeSchema: GenMessage<StreamEventEnvelope> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 1);
+  messageDesc(file_cognate_v1_runtime, 3);
 
 /**
  * @generated from message cognate.v1.ReadSharedStateRequest
@@ -113,7 +143,7 @@ export type ReadSharedStateRequest = Message<"cognate.v1.ReadSharedStateRequest"
  * Use `create(ReadSharedStateRequestSchema)` to create a new message.
  */
 export const ReadSharedStateRequestSchema: GenMessage<ReadSharedStateRequest> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 2);
+  messageDesc(file_cognate_v1_runtime, 4);
 
 /**
  * @generated from message cognate.v1.ReadSharedStateResponse
@@ -135,7 +165,7 @@ export type ReadSharedStateResponse = Message<"cognate.v1.ReadSharedStateRespons
  * Use `create(ReadSharedStateResponseSchema)` to create a new message.
  */
 export const ReadSharedStateResponseSchema: GenMessage<ReadSharedStateResponse> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 3);
+  messageDesc(file_cognate_v1_runtime, 5);
 
 /**
  * @generated from message cognate.v1.UpdateSharedStateRequest
@@ -167,7 +197,7 @@ export type UpdateSharedStateRequest = Message<"cognate.v1.UpdateSharedStateRequ
  * Use `create(UpdateSharedStateRequestSchema)` to create a new message.
  */
 export const UpdateSharedStateRequestSchema: GenMessage<UpdateSharedStateRequest> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 4);
+  messageDesc(file_cognate_v1_runtime, 6);
 
 /**
  * @generated from message cognate.v1.UpdateSharedStateResponse
@@ -189,7 +219,7 @@ export type UpdateSharedStateResponse = Message<"cognate.v1.UpdateSharedStateRes
  * Use `create(UpdateSharedStateResponseSchema)` to create a new message.
  */
 export const UpdateSharedStateResponseSchema: GenMessage<UpdateSharedStateResponse> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 5);
+  messageDesc(file_cognate_v1_runtime, 7);
 
 /**
  * @generated from message cognate.v1.ReadProjectionRequest
@@ -206,7 +236,7 @@ export type ReadProjectionRequest = Message<"cognate.v1.ReadProjectionRequest"> 
  * Use `create(ReadProjectionRequestSchema)` to create a new message.
  */
 export const ReadProjectionRequestSchema: GenMessage<ReadProjectionRequest> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 6);
+  messageDesc(file_cognate_v1_runtime, 8);
 
 /**
  * @generated from message cognate.v1.ProjectionEntry
@@ -228,7 +258,7 @@ export type ProjectionEntry = Message<"cognate.v1.ProjectionEntry"> & {
  * Use `create(ProjectionEntrySchema)` to create a new message.
  */
 export const ProjectionEntrySchema: GenMessage<ProjectionEntry> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 7);
+  messageDesc(file_cognate_v1_runtime, 9);
 
 /**
  * The fold checkpoint describing how far the projection that produced `entries` has processed the
@@ -281,7 +311,7 @@ export type ProjectionCheckpoint = Message<"cognate.v1.ProjectionCheckpoint"> & 
  * Use `create(ProjectionCheckpointSchema)` to create a new message.
  */
 export const ProjectionCheckpointSchema: GenMessage<ProjectionCheckpoint> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 8);
+  messageDesc(file_cognate_v1_runtime, 10);
 
 /**
  * @generated from message cognate.v1.ReadProjectionResponse
@@ -303,7 +333,7 @@ export type ReadProjectionResponse = Message<"cognate.v1.ReadProjectionResponse"
  * Use `create(ReadProjectionResponseSchema)` to create a new message.
  */
 export const ReadProjectionResponseSchema: GenMessage<ReadProjectionResponse> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 9);
+  messageDesc(file_cognate_v1_runtime, 11);
 
 /**
  * @generated from message cognate.v1.RemoteCapabilityOffer
@@ -370,7 +400,7 @@ export type RemoteCapabilityOffer = Message<"cognate.v1.RemoteCapabilityOffer"> 
  * Use `create(RemoteCapabilityOfferSchema)` to create a new message.
  */
 export const RemoteCapabilityOfferSchema: GenMessage<RemoteCapabilityOffer> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 10);
+  messageDesc(file_cognate_v1_runtime, 12);
 
 /**
  * @generated from message cognate.v1.PublishRemoteOfferRequest
@@ -427,7 +457,7 @@ export type PublishRemoteOfferRequest = Message<"cognate.v1.PublishRemoteOfferRe
  * Use `create(PublishRemoteOfferRequestSchema)` to create a new message.
  */
 export const PublishRemoteOfferRequestSchema: GenMessage<PublishRemoteOfferRequest> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 11);
+  messageDesc(file_cognate_v1_runtime, 13);
 
 /**
  * @generated from message cognate.v1.ListRemoteOffersRequest
@@ -444,7 +474,7 @@ export type ListRemoteOffersRequest = Message<"cognate.v1.ListRemoteOffersReques
  * Use `create(ListRemoteOffersRequestSchema)` to create a new message.
  */
 export const ListRemoteOffersRequestSchema: GenMessage<ListRemoteOffersRequest> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 12);
+  messageDesc(file_cognate_v1_runtime, 14);
 
 /**
  * @generated from message cognate.v1.ListRemoteOffersResponse
@@ -461,7 +491,7 @@ export type ListRemoteOffersResponse = Message<"cognate.v1.ListRemoteOffersRespo
  * Use `create(ListRemoteOffersResponseSchema)` to create a new message.
  */
 export const ListRemoteOffersResponseSchema: GenMessage<ListRemoteOffersResponse> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 13);
+  messageDesc(file_cognate_v1_runtime, 15);
 
 /**
  * @generated from message cognate.v1.RevokeRemoteOfferRequest
@@ -478,7 +508,7 @@ export type RevokeRemoteOfferRequest = Message<"cognate.v1.RevokeRemoteOfferRequ
  * Use `create(RevokeRemoteOfferRequestSchema)` to create a new message.
  */
 export const RevokeRemoteOfferRequestSchema: GenMessage<RevokeRemoteOfferRequest> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 14);
+  messageDesc(file_cognate_v1_runtime, 16);
 
 /**
  * @generated from message cognate.v1.RevokeRemoteOfferResponse
@@ -491,7 +521,7 @@ export type RevokeRemoteOfferResponse = Message<"cognate.v1.RevokeRemoteOfferRes
  * Use `create(RevokeRemoteOfferResponseSchema)` to create a new message.
  */
 export const RevokeRemoteOfferResponseSchema: GenMessage<RevokeRemoteOfferResponse> = /*@__PURE__*/
-  messageDesc(file_cognate_v1_runtime, 15);
+  messageDesc(file_cognate_v1_runtime, 17);
 
 /**
  * Runtime service (ADR-0011). Caller identity comes from transport authentication, never from messages (§32).
@@ -539,6 +569,16 @@ export const RuntimeService: GenService<{
     methodKind: "server_streaming";
     input: typeof StreamEventsRequestSchema;
     output: typeof StreamEventEnvelopeSchema;
+  },
+  /**
+   * The newest committed position: where a client that only wants new events starts StreamEvents.
+   *
+   * @generated from rpc cognate.v1.RuntimeService.GetHeadPosition
+   */
+  getHeadPosition: {
+    methodKind: "unary";
+    input: typeof GetHeadPositionRequestSchema;
+    output: typeof GetHeadPositionResponseSchema;
   },
   /**
    * @generated from rpc cognate.v1.RuntimeService.ListContinuations

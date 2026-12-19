@@ -200,6 +200,13 @@ export interface ProjectionCommit {
   readonly writes: readonly { readonly key: string; readonly value: Json | null }[];
 }
 
+export interface ReadAllOptions {
+  readonly afterPosition?: number;
+  readonly limit?: number;
+  readonly runId?: string;
+  readonly correlationId?: string;
+}
+
 export interface DurableStore {
   /** Atomically apply one decision. Throws ConcurrencyError / RecordConflictError / IdempotencyMismatchError; fails closed. */
   commit(request: CommitRequest): Promise<CommitOutcome>;
@@ -213,8 +220,8 @@ export interface DurableStore {
   commitBefore?(request: CommitRequest, expiresAtMs: number): Promise<CommitOutcome>;
   streamVersion(streamId: string): Promise<number>;
   readStream(streamId: string, options?: { readonly afterSequence?: number; readonly limit?: number }): Promise<StoredEvent[]>;
-  /** Events in store position order across all streams. */
-  readAll(options?: { readonly afterPosition?: number; readonly limit?: number }): Promise<StoredEvent[]>;
+  /** Events in store position order across all streams, or those of one run or correlation. */
+  readAll(options?: ReadAllOptions): Promise<StoredEvent[]>;
   /** Highest committed store position (the stream-cursor head, SEA-Forge#153), or 0 when empty.
    * Optional extension like `getIdempotency`: stores that cannot answer natively omit it and
    * callers use `storeHeadPosition`, which derives the same answer from `readAll`. */
