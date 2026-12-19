@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.2](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.28.1...cognate-events-v0.28.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* keep the process answering during SQLite reads, and time SEA-Forge fairly ([#157](https://github.com/GodSpeedAI/Cognate/issues/157)) ([db6415d](https://github.com/GodSpeedAI/Cognate/commit/db6415d350a30f35420e4d64547d3f1fa2a27008))
+
 ## [0.28.1](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.28.0...cognate-events-v0.28.1) (2026-12-19)
 
 
