@@ -54,6 +54,11 @@ Durability is configured for correctness over speed: `journal_mode=WAL` with
 SQLite has confirmed it. Payload erasure overwrites freed pages (`secure_delete`) and
 checkpoints the WAL, so erased content does not linger in sidecar files.
 
+The store also implements fenced run-write ownership: each pass over a run holds a lease with its own
+generation, so a runtime can recognise a step that an earlier pass started and left unfinished. It can do so
+only when that step recorded progress; one that left no trace looks like one that never started and runs again
+(see `docs/contracts/run-write-ownership.md`).
+
 ## Limitations
 
 - **One writer process.** Concurrent `commit` calls in one process serialize naturally, but

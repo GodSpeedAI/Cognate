@@ -11,13 +11,14 @@ import { assignmentControlStream, field, foldRun, isTerminal, messageOf, meta, R
 
 /** Internal control flow: the execution stops here (suspended, cancelled, or lost a write race). */
 export class Halt {
-  constructor(readonly retry: boolean) {}
+  constructor(readonly result: ExecutionResult) {}
 }
 
 /** The assignment lifecycle revision moved under a terminal commit: re-read the controls and decide again. */
 class LifecycleConflict extends Error {}
 
-export type ExecutionResult = "done" | "retry";
+/** "lost": another worker took the run, so this pass stopped part-way and the run needs a later look. */
+export type ExecutionResult = "done" | "retry" | "lost";
 
 /** The fenced run-write ownership a worker holds for one execution pass
  * (docs/contracts/run-write-ownership.md). The credential fences every run-scoped append; renew
@@ -97,13 +98,13 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
   const find = (stepId: string, eventType?: string) => recorded.get(stepId)?.find((e) => eventType === undefined || e.eventType === eventType);
 
   let halted: Halt | undefined;
-  const halt = (retry: boolean): never => {
-    halted ??= new Halt(retry);
+  const halt = (result: ExecutionResult): never => {
+    halted ??= new Halt(result);
     throw halted;
   };
   const guard = () => {
     if (halted) throw halted;
-    if (controller.signal.aborted) halt(false);
+    if (controller.signal.aborted) halt("done");
   };
 
   const caseContext = field<Json>(meta(started), "caseContext") ?? undefined;
@@ -125,7 +126,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
     const last = lifecycle.findLast((e) => e.eventType.startsWith("assignment.") && e.eventType !== "assignment.spend");
     // A budget stop is durable before the run's own terminal is: finish the run here rather than only stopping.
     if (last?.eventType === "assignment.failed") await finalizeStoppedRun(core, runId);
-    if (last && last.eventType !== "assignment.resumed") halt(false);
+    if (last && last.eventType !== "assignment.resumed") halt("done");
     // The version this guard validated: every commit it authorizes is fenced at exactly this, never at a shared variable.
     return lifecycle.length;
   };
@@ -234,10 +235,10 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
               if (!lifecycle) continue;
               throw new LifecycleConflict();
             }
-            halt(true);
+            halt("retry");
           }
           // Ownership was reclaimed or released: this worker is stale and must never retry the pass.
-          if (error instanceof StaleRunOwnerError) halt(false);
+          if (error instanceof StaleRunOwnerError) halt("lost");
           throw error;
         }
       }
@@ -306,15 +307,16 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
         // Refresh the ownership lease before any external effect: a lost lease must be discovered
         // before dispatch, not after (docs/contracts/run-write-ownership.md).
         await fence();
-        if (ownership && !(await ownership.renew())) halt(false);
+        if (ownership && !(await ownership.renew())) halt("lost");
         const priorProgress = (recorded.get(stepId) ?? []).filter((e) => e.eventType === "run.invocation.progress");
         // A previous owner's generation started this invocation and never recorded its outcome.
         // Under `ambiguousSteps: "wait"` the recovering owner does not re-perform the effect: it
         // records the ambiguity and waits for explicit reconciliation.
         if (ownership && ownership.ambiguousSteps === "wait") {
+          // Progress without a generation was recorded before the store owned runs: an earlier owner, generation 0.
           const priorGenerations = priorProgress
-            .map((e) => field<number>(meta(e), "ownerGeneration"))
-            .filter((generation): generation is number => typeof generation === "number" && generation < ownership.generation);
+            .map((e) => field<number>(meta(e), "ownerGeneration") ?? 0)
+            .filter((generation) => generation < ownership.generation);
           if (priorGenerations.length > 0) {
             const priorGeneration = Math.max(...priorGenerations);
             const ambiguousStepId = `${stepId}:ambiguous`;
@@ -478,7 +480,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
           await append({ eventType: "run.wait.closed", payload: { reason: record.resolution?.reason ?? null }, metadata: { stepId, continuationId, status: record.status }, semanticRef: record.semanticRef });
           throw new ContinuationClosedError(`continuation ${id} was ${record.status.toLowerCase()}`);
         default:
-          return halt(false);
+          return halt("done");
       }
     },
 
@@ -561,7 +563,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
             return outcome.result as { readonly state: Json; readonly version: number };
           } catch (error) {
             if (error instanceof ConcurrencyError) continue;
-            if (error instanceof StaleRunOwnerError) halt(false);
+            if (error instanceof StaleRunOwnerError) halt("lost");
             if (error instanceof IdempotencyMismatchError) throw new Error(`thread state update ${id} was replayed with different input`);
             throw error;
           }
@@ -626,7 +628,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
     }
     await writes;
     // A sentinel the agent swallowed still wins: the execution is suspended/cancelled, not finished.
-    if (halted || controller.signal.aborted) return halted?.retry ? "retry" : "done";
+    if (halted || controller.signal.aborted) return halted?.result ?? "done";
     // The terminal decision commits the run's event and the assignment's together under the lifecycle revision. A
     // control that landed since the last read moves the revision: the commit conflicts, the controls are re-read and
     // the decision is made again, so a late interrupt wins over completion and the terminal carries the final spend.
@@ -635,7 +637,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
       ? { name: "completed", reason: undefined, event: { eventType: "run.completed", payload: { output: outcome.value }, metadata: { agent: view.agent } } }
       : { name: "failed", reason: messageOf(outcome.error), event: { eventType: "run.failed", payload: { error: messageOf(outcome.error) }, metadata: { agent: view.agent } } };
     for (;;) {
-      if ((halted as Halt | undefined) || controller.signal.aborted) return (halted as Halt | undefined)?.retry ? "retry" : "done";
+      if ((halted as Halt | undefined) || controller.signal.aborted) return (halted as Halt | undefined)?.result ?? "done";
       const lifecycle = await readLifecycle(core, runId);
       const assignmentView = bound ? foldAssignment(runId, lifecycle.events, lifecycle.control) : undefined;
       if (assignmentView?.status === "interrupted") return "done"; // paused: resume re-runs the pass and replays its steps
@@ -665,7 +667,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
       }
     }
   } catch (error) {
-    if (error instanceof Halt) return error.retry ? "retry" : "done";
+    if (error instanceof Halt) return error.result;
     throw error;
   }
 }

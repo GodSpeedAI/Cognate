@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { ConcurrencyError, RecordConflictError, IdempotencyMismatchError, CheckpointConflictError, NotFoundError, assertCommitBefore, validateNewEvent } from "@godspeedai/cognate-events";
+import { ConcurrencyError, RecordConflictError, IdempotencyMismatchError, CheckpointConflictError, NotFoundError, RunOwnershipHeldError, StaleRunOwnerError, assertCommitBefore, validateNewEvent } from "@godspeedai/cognate-events";
 import type {
   DurableStore,
   NewEvent,
@@ -19,6 +19,9 @@ import type {
   ProjectionCheckpoint,
   ProjectionCommit,
   ProjectionSnapshot,
+  RunOwnershipClaim,
+  RunOwnershipIdentity,
+  RunOwnershipLease,
   Json,
 } from "@godspeedai/cognate-events";
 import { migrate } from "./schema.ts";
@@ -203,6 +206,26 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
     return { collection: write.collection, id: write.id, version, value: write.value };
   }
 
+  /**
+   * A credential must match the run's current owner and generation exactly, so a stale pass is refused with nothing
+   * appended. An uncredited write to an enrolled run is administrative (cancel, continuation resolution, artifacts) and
+   * commits under its own authorization; an unenrolled run writes as before, but a credential for it is refused.
+   */
+  function assertRunOwnership(request: CommitRequest): void {
+    const credentials = new Map<string, RunOwnershipIdentity>();
+    for (const { runOwnership } of request.appends) {
+      if (!runOwnership) continue;
+      const prior = credentials.get(runOwnership.runId);
+      if (prior && (prior.ownerId !== runOwnership.ownerId || prior.generation !== runOwnership.generation)) throw new StaleRunOwnerError(runOwnership.runId, undefined);
+      credentials.set(runOwnership.runId, runOwnership);
+    }
+    for (const [runId, credential] of credentials) {
+      const row = db.query("SELECT owner_id, generation FROM run_leases WHERE run_id = ?").get(runId) as Row | null;
+      if (!row) throw new StaleRunOwnerError(runId, undefined);
+      if (credential.ownerId !== (row.owner_id ?? "") || credential.generation !== row.generation) throw new StaleRunOwnerError(runId, { ownerId: row.owner_id, generation: row.generation });
+    }
+  }
+
   const commitTxn = db.transaction((request: CommitRequest, expiresAtMs?: number): CommitOutcome => {
     // Phase A — validate every envelope before anything is written (spec §10).
     for (const append of request.appends) for (const event of append.events) validateNewEvent(event);
@@ -231,6 +254,9 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
       if (current !== append.expectedVersion) throw new ConcurrencyError(append.streamId, append.expectedVersion, current);
       streamVersions.set(append.streamId, current);
     }
+
+    // Phase C2 — fenced run-write ownership (docs/contracts/run-write-ownership.md).
+    assertRunOwnership(request);
 
     // Phase D — CAS every record write before applying any of them.
     for (const write of request.records ?? []) {
@@ -274,6 +300,21 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
 
     assertCommitBefore(expiresAtMs);
     return { kind: "committed", events: storedEvents, records: storedRecords, result };
+  });
+
+  const claimRunOwnershipTxn = db.transaction(({ runId, ownerId, now, leaseMs }: RunOwnershipClaim): RunOwnershipLease => {
+    const row = db.query("SELECT owner_id, generation, claimed_until FROM run_leases WHERE run_id = ?").get(runId) as Row | null;
+    // The current owner refreshes its own lease and keeps the generation; anyone else waits for it to expire.
+    const refresh = row !== null && row.owner_id === ownerId;
+    if (row && !refresh && row.claimed_until > now) {
+      throw new RunOwnershipHeldError(runId, { ownerId: row.owner_id ?? "", generation: row.generation, expiresAt: row.claimed_until });
+    }
+    const generation: number = row ? (refresh ? row.generation : row.generation + 1) : 1;
+    db.query(
+      `INSERT INTO run_leases (run_id, owner_id, generation, claimed_until) VALUES (?, ?, ?, ?)
+       ON CONFLICT (run_id) DO UPDATE SET owner_id = excluded.owner_id, generation = excluded.generation, claimed_until = excluded.claimed_until`,
+    ).run(runId, ownerId, generation, now + leaseMs);
+    return { runId, ownerId, generation, expiresAt: now + leaseMs };
   });
 
   const claimOutboxTxn = db.transaction((topic: string, now: number, limit: number, leaseMs: number): OutboxItem[] => {
@@ -495,6 +536,26 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
     async settleOutboxLease(lease, settlement) {
       assertOpen();
       return settleOutboxLeaseTxn.immediate(lease.id, lease.ownerId, lease.generation, lease.now, settlement);
+    },
+
+    async claimRunOwnership(options) {
+      assertOpen();
+      return claimRunOwnershipTxn.immediate(options);
+    },
+
+    async renewRunOwnership(lease) {
+      assertOpen();
+      return db
+        .query("UPDATE run_leases SET claimed_until = ? WHERE run_id = ? AND owner_id = ? AND generation = ? AND claimed_until > ?")
+        .run(lease.now + lease.leaseMs, lease.runId, lease.ownerId, lease.generation, lease.now).changes === 1;
+    },
+
+    async releaseRunOwnership(lease) {
+      assertOpen();
+      // The row stays, ownerless and one generation on, so a late write from the released pass is refused for good.
+      return db
+        .query("UPDATE run_leases SET owner_id = NULL, claimed_until = 0, generation = generation + 1 WHERE run_id = ? AND owner_id = ? AND generation = ?")
+        .run(lease.runId, lease.ownerId, lease.generation).changes === 1;
     },
 
     async settleOutbox(id: string, settlement: OutboxSettlement): Promise<void> {

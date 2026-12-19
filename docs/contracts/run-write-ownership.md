@@ -74,16 +74,24 @@ and append cannot interleave.
 The executor integrates the contract directly: before executing a run it claims ownership (a
 held lease from another live worker makes it back off — that worker is executing the run), it
 presents the credential on every run-scoped append (run events and the thread-state updates its
-steps write), it renews the lease before each capability invocation so a lost lease is detected
-before the next external effect, it halts without retry on `StaleRunOwnerError` (the run is
-executing elsewhere), and it releases ownership when its execution pass ends, so a suspended run's
-resumer always claims fresh. Ownership is claimed automatically when the store implements the
-extension; SQLite and memory stores keep the legacy single-process behavior.
+steps write), it renews the lease on a timer while the pass is alive and again before each
+capability invocation, so a lost lease is detected before the next external effect, it stops the
+pass on `StaleRunOwnerError` (the run is executing elsewhere), and it releases ownership when
+its execution pass ends, so a suspended run's resumer always claims fresh. Ownership is claimed
+automatically when the store implements the extension, as the PostgreSQL and SQLite stores do;
+the memory store keeps the legacy single-process
+behavior, and a runtime asked to hold ambiguous steps refuses to start on it.
 
-Worker identity is per runtime instance, so a process restart reclaims with a new generation. The
+A lease that expired without a successor (the host slept, for example) is claimed again at the same
+generation and the pass continues. If another worker did take the run, the pass stops
+and claims the run again, which waits out that worker's lease, so the run is finished should that
+worker die.
+
+Worker identity is unique per runtime instance, whatever `ownerId` is configured, so a process restart
+reclaims with a new generation and two runtimes given one name cannot share ownership. The
 executor stamps the owning generation on its `run.invocation.progress` events. When a recovering
 owner re-enters an invocation that a previous generation started but never finished — progress
-events exist with no recorded outcome — two behaviors are configured through
+events exist with no recorded outcome, including events recorded before the store owned runs — two behaviors are configured through
 `execution.runOwnership.ambiguousSteps`:
 
 - `reexecute` (default, the historical behavior) re-runs the handler under a fresh attempt number,
@@ -103,5 +111,4 @@ ownership, stale-write fencing and observable loss, not exactly-once physics.
 Run ownership leases the execution right of one run and its run-scoped writes. It does not fence
 shared-state threads, commitments, inbox processing or arbitrary external operations, and it does
 not authenticate workers; production identities, tenant isolation and aggregate containment
-remain separate debts. The SQLite and memory stores remain legacy single-process adapters until
-they implement the fenced methods.
+remain separate debts. The memory store remains a legacy single-process adapter.
