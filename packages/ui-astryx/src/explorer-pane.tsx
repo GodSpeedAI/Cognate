@@ -387,7 +387,7 @@ export function ExplorerPane({
   const storeRef = useRef<WorkspaceStore | null>(null);
   if (!storeRef.current) storeRef.current = new WorkspaceStore(storageKey, restored?.openTabs ?? [], { activeTabId: restored?.activeTabId, selectedId: restored?.selectedId });
   const store = storeRef.current;
-  const model = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const model = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const scopeModel = model.scopes.get(model.active);
   const dirs = scopeModel?.dirs ?? EMPTY_DIRS;
   const openTabs: readonly TabModel[] = scopeModel?.tabs ?? NO_TABS;
@@ -1373,7 +1373,12 @@ export function ExplorerPane({
         });
       } catch (e) {
         store.dispatch({ t: "SaveFailed", scope, id: tab.id, rev: saving.rev, message: errText(e) });
-        store.commit(ticket, () => setOpError(errText(e)));
+        store.commit(ticket, () => {
+          // The open document states its own failed save. The pane speaks only when that document is not the one shown.
+          const left = store.getSnapshot().scopes.get(scope);
+          if (left?.activeTabId === tab.id && left.tabs.some((t) => t.id === tab.id && t.saveError)) return;
+          setOpError(`Could not save ${tab.name}: ${errText(e)}`);
+        });
       }
     },
     [rootByKey, fs, flashNotice, store],
