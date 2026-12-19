@@ -290,6 +290,7 @@ class RunStore implements Readable<RunState> {
 class ThreadSharedStateStore implements Readable<ThreadSharedState> {
   private value: ThreadSharedState = { state: null, version: 0 };
   private readonly listeners = new Set<(value: ThreadSharedState) => void>();
+  private closed = false;
   private hydrated = false;
   private readonly pending: StoredEvent[] = [];
   private readonly unsubscribe: () => void;
@@ -321,6 +322,7 @@ class ThreadSharedStateStore implements Readable<ThreadSharedState> {
   }
 
   close(): void {
+    this.closed = true;
     this.unsubscribe();
     this.listeners.clear();
   }
@@ -334,18 +336,18 @@ class ThreadSharedStateStore implements Readable<ThreadSharedState> {
   private async hydrate(): Promise<void> {
     // A snapshot older than the first event followed would miss the writes between the two.
     await this.started;
-    try {
-      const snapshot = await this.service.readSharedState(this.caller, { threadId: this.threadId });
-      if (snapshot.version > this.value.version) this.value = snapshot;
-      this.hydrated = true;
-      for (const event of this.pending) this.apply(event);
-      this.pending.length = 0;
-      this.publish();
-    } catch {
-      // Leave the current derived value available. The next matching durable event can still advance it.
-      this.hydrated = true;
-      this.pending.length = 0;
+    let snapshot: ThreadSharedState | undefined;
+    for (let attempt = 0; attempt < 5 && !snapshot && !this.closed; attempt++) {
+      if (attempt > 0) await sleep(100 * 2 ** attempt);
+      if (!this.closed) snapshot = await this.service.readSharedState(this.caller, { threadId: this.threadId }).catch(() => undefined);
     }
+    if (this.closed) return;
+    this.hydrated = true;
+    const waiting = this.pending.splice(0);
+    if (!snapshot) return; // Keep the current value. The next matching durable event can still advance it.
+    if (snapshot.version > this.value.version) this.value = snapshot;
+    for (const event of waiting) this.apply(event);
+    this.publish();
   }
 
   private isThreadEvent(event: StoredEvent): boolean {
@@ -442,10 +444,13 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
   private async readNow(): Promise<void> {
     const gen = ++this.gen;
     this.reading = true;
-    const settled = await this.readUntilCovered(gen);
-    if (gen !== this.gen) return;
-    this.reading = false;
-    if (this.target > settled) void this.readNow(); // an event came in while the loop was ending
+    let settled = Infinity;
+    try {
+      settled = await this.readUntilCovered(gen);
+    } finally {
+      if (gen === this.gen) this.reading = false; // also when a listener throws
+    }
+    if (gen === this.gen && this.target > settled) void this.readNow(); // an event came in while the loop was ending
   }
 
   /** Listeners hear about rows that differ from the last ones, not about every event that could have changed them. */

@@ -248,6 +248,21 @@ describe("headless client (§25.1)", () => {
     expect(reads).toBe(0);
   });
 
+  test("shared thread state is read again when the first read fails", async () => {
+    let states = 0;
+    const stub = {
+      headPosition: async () => 0,
+      readSharedState: async () => { if (++states === 1) throw new Error("not now"); return { state: { ok: true }, version: 3 }; },
+      subscribe: async function* (_: unknown, __: unknown, signal?: AbortSignal) { await new Promise((resolve) => signal?.addEventListener("abort", resolve)); },
+    } as unknown as RuntimeService;
+    const probe = createClient({ service: stub, caller: alice });
+    const state = probe.threadSharedState("t");
+    for (let i = 0; i < 100 && state.get().version !== 3; i++) await Bun.sleep(10);
+    expect(state.get()).toEqual({ state: { ok: true }, version: 3 });
+    expect(states).toBe(2);
+    await probe.close();
+  });
+
   test("a projection tells its listeners about rows that changed, not about every event", async () => {
     let reads = 0;
     let rows: { key: string; value: Json }[] = [{ key: "k", value: 1 }];

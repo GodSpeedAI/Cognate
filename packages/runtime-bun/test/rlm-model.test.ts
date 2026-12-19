@@ -747,7 +747,9 @@ describe("RLM invocation lifecycle: model-based invariants at ground truth", () 
           }
           await w.settle();
           await checkInvariants(w, "end");
-          await checkCancelDelivery(w, "end");
+          // Delivery is a promise about what happens in the end: a restarted worker finds what is left to deliver in a scan
+          // that idle() does not wait for.
+          await eventually("the cancels", () => checkCancelDelivery(w, "end").then(() => true, () => false)).catch(() => checkCancelDelivery(w, "end"));
         } finally {
           await w.close();
         }

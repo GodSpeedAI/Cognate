@@ -470,7 +470,7 @@ export async function exchange(socketPath: string, request: unknown, timeoutMs: 
     const backoff = Math.min(400, 20 * 2 ** attempt) * (0.5 + Math.random() / 2);
     if (deadline - Date.now() > backoff) {
       await Bun.sleep(backoff);
-      continue;
+      if (Date.now() < deadline) continue; // the sleep can take longer than asked
     }
     if (response instanceof NotConnectedError) throw response;
     return response;
