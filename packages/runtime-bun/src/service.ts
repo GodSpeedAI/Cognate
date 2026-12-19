@@ -1,7 +1,7 @@
 // In-process RuntimeService (ADR-0011): authorization, tenancy, and typed errors over the durable core.
 import { randomUUID } from "node:crypto";
 import type { ContinuationRecord, TransitionOutcome } from "@godspeedai/cognate-continuations";
-import { CommitDeadlineError, ConcurrencyError, fingerprint, IdempotencyMismatchError, readProjectionSnapshot, RecordConflictError, storeHeadPosition, type CommitRequest, type Json, type StoredEvent } from "@godspeedai/cognate-events";
+import { CommitDeadlineError, ConcurrencyError, fingerprint, IdempotencyMismatchError, readProjectionSnapshot, RecordConflictError, storeHeadPosition, takeTurn, type CommitRequest, type Json, type StoredEvent } from "@godspeedai/cognate-events";
 import { applyStateUpdate, AssignmentRefusedError, caseContextIssues, type Caller, spendOf, synthesizeVerifiedAssignment, traceIdFromTraceparent, validateAssignment, verifiedAssignmentMatches, type ContinuationView, foldState, invalidCursorError, type ObservationInput, type ObservationView, RLM_AGENT_ID, type RunView, type RuntimeService, ServiceError, type ServiceErrorCode, StatePatchError } from "@godspeedai/cognate-runtime-api";
 import { acceptLifecycleEvent, settleTerminalRun, finalizeStoppedRun, APPEND_MAX_ATTEMPTS, appendBackoffMs, assignmentMetadata, ASSIGNMENTS, foldAssignment, lifecycleEvent, readLifecycle } from "./assignment.ts";
 import type { Core } from "./core.ts";
@@ -909,6 +909,7 @@ async function* eventStream(core: Core, caller: Caller, request: { readonly afte
       const page = await core.store.readAll({ afterPosition: position, limit: PAGE });
       for (const event of page) {
         position = event.position;
+        await takeTurn(); // a long history does not hold up the other requests while it is sent
         if (visible(event)) yield event;
         if (signal?.aborted) return;
       }

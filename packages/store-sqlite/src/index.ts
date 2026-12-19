@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { ConcurrencyError, RecordConflictError, IdempotencyMismatchError, CheckpointConflictError, NotFoundError, RunOwnershipHeldError, StaleRunOwnerError, assertCommitBefore, validateNewEvent } from "@godspeedai/cognate-events";
+import { ConcurrencyError, RecordConflictError, IdempotencyMismatchError, CheckpointConflictError, NotFoundError, RunOwnershipHeldError, StaleRunOwnerError, assertCommitBefore, takeTurn, validateNewEvent } from "@godspeedai/cognate-events";
 import type {
   DurableStore,
   NewEvent,
@@ -430,19 +430,6 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
     return tombstone;
   });
 
-  // SQLite answers at once, so awaiting it never lets anything else run: a long chain of reads would hold every
-  // socket and timer of the process until its end. A read first gives them a turn when the last one was a while ago.
-  let lastTurn = performance.now();
-  let turn: Promise<void> | undefined;
-  const takeTurn = (): Promise<void> | undefined => {
-    if (performance.now() - lastTurn < 25) return undefined;
-    return (turn ??= new Promise<void>((resolve) => setImmediate(() => {
-      turn = undefined;
-      lastTurn = performance.now();
-      resolve();
-    })));
-  };
-
   async function commit(request: CommitRequest, expiresAtMs?: number): Promise<CommitOutcome> {
     assertOpen();
     const outcome = commitTxn.immediate(request, expiresAtMs);
@@ -463,7 +450,7 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
     },
 
     async streamVersion(streamId: string): Promise<number> {
-      await takeTurn();
+      await takeTurn(); // SQLite answers at once, so a chain of reads would otherwise hold the process until its end
       assertOpen();
       return streamVersionRow(streamId);
     },
