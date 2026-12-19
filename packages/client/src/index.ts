@@ -442,11 +442,10 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
   private async readNow(): Promise<void> {
     const gen = ++this.gen;
     this.reading = true;
-    try {
-      await this.readUntilCovered(gen);
-    } finally {
-      if (gen === this.gen) this.reading = false;
-    }
+    const settled = await this.readUntilCovered(gen);
+    if (gen !== this.gen) return;
+    this.reading = false;
+    if (this.target > settled) void this.readNow(); // an event came in while the loop was ending
   }
 
   /** Listeners hear about rows that differ from the last ones, not about every event that could have changed them. */
@@ -458,7 +457,8 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
     for (const listener of this.listeners) listener(rows);
   }
 
-  private async readUntilCovered(gen: number): Promise<void> {
+  /** Returns the target it stopped at. */
+  private async readUntilCovered(gen: number): Promise<number> {
     let attempt = 0;
     let published = false;
     for (;;) {
@@ -466,9 +466,9 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
       try {
         read = await this.service.readProjection(this.caller, { name: this.name });
       } catch {
-        return; // transient failure: keep the last published value; a later event or refresh() retries
+        return this.target; // transient failure: keep the last published value; a later event or refresh() retries
       }
-      if (gen !== this.gen) return;
+      if (gen !== this.gen) return this.target;
       const checkpoint = read.checkpoint;
       // No fold yet (null checkpoint) means empty rows; that only covers a target of zero — a pending
       // event position keeps the loop re-reading until the first fold lands (DEBT-021).
@@ -476,11 +476,11 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
       const nothingPending = checkpoint === null && this.target === 0;
       if (!published || covered || nothingPending) this.publish(read.rows);
       published = true;
-      if (covered || nothingPending) return;
-      if (checkpoint?.status === "error") return;
+      if (covered || nothingPending) return this.target;
+      if (checkpoint?.status === "error") return this.target;
       attempt += 1;
       await sleep(Math.min(500, 25 * 2 ** (Math.min(attempt, 5) - 1)));
-      if (gen !== this.gen) return;
+      if (gen !== this.gen) return this.target;
     }
   }
 }
@@ -516,6 +516,7 @@ class Engine {
   /** Settles once `position` is where this client began to follow. A past read before that could leave a gap. */
   private readonly started: Promise<void>;
   private begin!: () => void;
+  private readonly aborted: Promise<undefined>;
   private closed = false;
   private readonly controller = new AbortController();
   private readonly runStores = new Map<string, RunStore>();
@@ -535,6 +536,7 @@ class Engine {
     private readonly reconnect: { readonly baseMs: number; readonly maxMs: number },
   ) {
     this.started = new Promise((resolve) => (this.begin = resolve));
+    this.aborted = new Promise((resolve) => this.controller.signal.addEventListener("abort", () => resolve(undefined), { once: true }));
     this.loopDone = this.loop();
   }
 
@@ -545,10 +547,12 @@ class Engine {
       this.status.set(attempt === 0 ? "connecting" : "reconnecting");
       try {
         if (!begun) {
-          this.position = await this.service.headPosition(this.caller);
-          if (this.closed) break;
+          const head = await Promise.race([this.service.headPosition(this.caller), this.aborted]);
+          if (head === undefined || this.closed) break;
+          this.position = head;
           begun = true;
           this.begin();
+          void this.scanCapabilities(); // what began to wait before this is not among the new events
         }
         const iterable = this.service.events(this.caller, { afterPosition: this.position, follow: true, signal: this.controller.signal });
         this.status.set("live");
@@ -711,7 +715,9 @@ class Engine {
       store = created;
       this.projectionStores.set(name, store);
       // The first read must cover what was committed before this client began to follow: no later event asks for that.
-      void this.started.then(() => created.scheduleRefresh(this.position));
+      void this.started.then(() => {
+        if (!this.closed) created.scheduleRefresh(this.position);
+      });
     }
     return store;
   }

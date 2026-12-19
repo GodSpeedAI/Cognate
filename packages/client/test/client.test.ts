@@ -238,6 +238,16 @@ describe("headless client (§25.1)", () => {
     expect(seen.map((e) => e.position)).toEqual(await all());
   });
 
+  test("closing does not wait for a server that never says where to start, and nothing is read after it", async () => {
+    let reads = 0;
+    const stub = { headPosition: () => new Promise<number>(() => {}), readProjection: () => (reads++, Promise.reject(new Error("closed"))) } as unknown as RuntimeService;
+    const probe = createClient({ service: stub, caller: alice });
+    probe.projection("p");
+    const closed = await Promise.race([probe.close().then(() => "closed"), Bun.sleep(1000).then(() => "stuck")]);
+    expect(closed).toBe("closed");
+    expect(reads).toBe(0);
+  });
+
   test("a projection tells its listeners about rows that changed, not about every event", async () => {
     let reads = 0;
     let rows: { key: string; value: Json }[] = [{ key: "k", value: 1 }];
