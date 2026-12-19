@@ -41,6 +41,18 @@ describe("SEA-Forge server_busy backpressure", () => {
     expect(isServerBusy(null)).toBe(false);
   });
 
+  test("time in which this process was blocked does not count as SEA-Forge being silent", async () => {
+    const sf = fake(() => JSON.stringify({ ok: true }));
+    const answer = exchange(sf.path, { verb: "authority_approvals" }, 200, 1 << 16);
+    Bun.sleepSync(400);
+    expect(await answer).toEqual({ ok: true });
+    // Real silence still ends at the limit.
+    const path = join(tmpdir(), `cg-sf-silent-${process.pid}.sock`);
+    sockets.push(path);
+    servers.push(Bun.listen({ unix: path, socket: { data() {} } }));
+    await expect(exchange(path, { verb: "authority_approvals" }, 200, 1 << 16)).rejects.toThrow("no response within");
+  });
+
   test("busy answers are retried and the eventual answer is returned", async () => {
     const sf = fake((n) => (n <= 2 ? BUSY : JSON.stringify({ ok: true, answer: n })));
     const response = await exchange(sf.path, { verb: "authority_approvals" }, 5_000, 1 << 16);
