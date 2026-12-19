@@ -7,7 +7,8 @@
 import { expect, test } from "bun:test";
 import { openPostgresStore } from "@godspeedai/cognate-store-postgres";
 import type { AgentDefinition, RuntimeService } from "@godspeedai/cognate-runtime-api";
-import type { Json } from "@godspeedai/cognate-events";
+import { RunOwnershipHeldError, type DurableStore, type Json } from "@godspeedai/cognate-events";
+import { openSqliteStore } from "@godspeedai/cognate-store-sqlite";
 import { createMemoryStore } from "@godspeedai/cognate-store-memory";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -162,6 +163,87 @@ for (const kind of ["postgres", "sqlite"] as const) test(`${kind}: the recoverin
   }
 }, 45_000);
 
+/** The run.started event and intent a worker leaves behind, plus any later events of the run. */
+async function seedRun(store: DurableStore, runId: string, later: readonly { eventType: string; payload: Json; metadata: { [key: string]: Json } }[] = []) {
+  const event = (eventType: string, payload: Json, metadata: { [key: string]: Json }) => ({
+    eventType, schemaVersion: 1, occurredAt: new Date().toISOString(), tenant: caller.tenant, correlationId: runId, causationId: null, runId, scopeId: "test-scope", payload, metadata,
+  });
+  await store.commit({
+    appends: [{ streamId: `run-${runId}`, expectedVersion: 0, events: [
+      event("run.started", { input: {} }, { agent: "agent.worker", agentVersion: "1.0.0", startedBy: caller.actor.id, startedByKind: caller.actor.kind }),
+      ...later.map((e) => event(e.eventType, e.payload, e.metadata)),
+    ] }],
+    records: [{ collection: "runs", id: runId, expectedVersion: 0, value: { tenant: caller.tenant, agent: "agent.worker", correlationId: runId, startedBy: caller.actor.id, scopeId: "test-scope" } }],
+    outbox: [{ id: `run.execute:${runId}`, topic: "run.execute", payload: { runId } }],
+  });
+}
+
+/** A SQLite store on a fresh file, closed and removed afterwards. */
+async function withSqlite(use: (store: DurableStore, path: string) => Promise<void>) {
+  const dir = mkdtempSync(join(tmpdir(), "cognate-own-rt-"));
+  const path = join(dir, "cognate.sqlite");
+  const store = openSqliteStore({ path });
+  try { await use(store, path); } finally { await store.close(); rmSync(dir, { recursive: true, force: true }); }
+}
+
+test("a step that outlasts its lease keeps the run, and the next step still happens", () => withSqlite(async (store) => {
+  const gate = makeGate();
+  const tool = blockedTool(gate);
+  const twoSteps: AgentDefinition = { ...workerAgent, run: async (_input, ctx) => { await ctx.invoke("tool.blocked", { step: 1 }); return ctx.invoke("tool.blocked", { step: 2 }); } };
+  const runtime = await createRuntime({ store: { store }, agents: [twoSteps], components: [tool.component], execution: { runOwnership: { leaseMs: 200, ambiguousSteps: "wait" } }, ...allow });
+  try {
+    const { runId } = await runtime.service.startRun(caller, { agent: "agent.worker", input: {}, idempotencyKey: "long" });
+    await gate.started;
+    await Bun.sleep(700);
+    await expect(store.claimRunOwnership!({ runId, ownerId: "other", now: Date.now(), leaseMs: 200 })).rejects.toThrow(RunOwnershipHeldError);
+    gate.finishers[0]!();
+    while (gate.finishers.length < 2) await Bun.sleep(10);
+    gate.finishers[1]!();
+    expect((await awaitStatus(runtime.service, runId, "completed")).output).toEqual({ done: true, input: { step: 2 } });
+    expect(tool.count()).toBe(2);
+  } finally { for (const abort of gate.aborters) abort(); await runtime.close(); }
+}), 20_000);
+
+test("a lease that lapsed while nobody else wanted the run is taken up again", () => withSqlite(async (store) => {
+  // A host that slept: every renewal finds the lease already expired.
+  const slept: DurableStore = { ...store, renewRunOwnership: async () => false };
+  const gate = makeGate();
+  const tool = blockedTool(gate);
+  const runtime = await createRuntime({ store: { store: slept }, agents: [workerAgent], components: [tool.component], execution: { runOwnership: { leaseMs: 200 } }, ...allow });
+  try {
+    const { runId } = await runtime.service.startRun(caller, { agent: "agent.worker", input: {}, idempotencyKey: "slept" });
+    await gate.started;
+    gate.finishers[0]!();
+    await awaitStatus(runtime.service, runId, "completed");
+  } finally { for (const abort of gate.aborters) abort(); await runtime.close(); }
+}), 20_000);
+
+test("a configured owner name is not enough to share a run", () => withSqlite(async (store) => {
+  const gate = makeGate();
+  const tool = blockedTool(gate);
+  const runtime = await createRuntime({ store: { store }, agents: [workerAgent], components: [tool.component], execution: { runOwnership: { ownerId: "shared" } }, ...allow });
+  try {
+    const { runId } = await runtime.service.startRun(caller, { agent: "agent.worker", input: {}, idempotencyKey: "shared" });
+    await gate.started;
+    // A second runtime given the same name must not be let in as if it were the first.
+    await expect(store.claimRunOwnership!({ runId, ownerId: "shared", now: Date.now(), leaseMs: 1_000 })).rejects.toThrow(RunOwnershipHeldError);
+    gate.finishers[0]!();
+    await awaitStatus(runtime.service, runId, "completed");
+  } finally { for (const abort of gate.aborters) abort(); await runtime.close(); }
+}), 20_000);
+
+test("progress recorded before the store owned runs is held, not repeated", () => withSqlite(async (store) => {
+  const runId = `legacy-${crypto.randomUUID()}`;
+  await seedRun(store, runId, [{ eventType: "run.invocation.progress", payload: { started: true }, metadata: { stepId: "invoke:1", capability: "tool.blocked", attempt: 0, seq: 0 } }]);
+  const gate = makeGate();
+  const tool = blockedTool(gate);
+  const runtime = await createRuntime({ store: { store }, agents: [workerAgent], components: [tool.component], execution: { runOwnership: { ambiguousSteps: "wait" } }, ...allow });
+  try {
+    await awaitStatus(runtime.service, runId, "waiting");
+    expect(tool.count()).toBe(0);
+  } finally { for (const abort of gate.aborters) abort(); await runtime.close(); }
+}), 20_000);
+
 test("holding ambiguous steps is refused on a store that cannot own a run", async () => {
   await expect(createRuntime({
     store: { store: createMemoryStore() },
@@ -227,16 +309,7 @@ test("a held-lease back-off re-arms the run and recovers after the lease can lap
   // still-live ownership lease whose holder no longer exists. The recovering worker must refuse
   // the live lease, re-arm itself, and take the run over once the lease can have lapsed.
   const runId = `held-${crypto.randomUUID()}`;
-  await database.store.commit({
-    appends: [{ streamId: `run-${runId}`, expectedVersion: 0, events: [{
-      eventType: "run.started", schemaVersion: 1, occurredAt: new Date().toISOString(),
-      tenant: caller.tenant, correlationId: runId, causationId: null, runId, scopeId: "test-scope",
-      payload: { input: {} },
-      metadata: { agent: "agent.worker", agentVersion: "1.0.0", startedBy: caller.actor.id, startedByKind: caller.actor.kind },
-    }] }],
-    records: [{ collection: "runs", id: runId, expectedVersion: 0, value: { tenant: caller.tenant, agent: "agent.worker", correlationId: runId, startedBy: caller.actor.id, scopeId: "test-scope" } }],
-    outbox: [{ id: `run.execute:${runId}`, topic: "run.execute", payload: { runId } }],
-  });
+  await seedRun(database.store, runId);
   await database.store.claimRunOwnership!({ runId, ownerId: "dead-worker", now: Date.now(), leaseMs: 5_000 });
   let runtime;
   try {

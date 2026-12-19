@@ -123,9 +123,10 @@ export interface RuntimeOptions {
      * Runs sharing a key serialize in this process; this is not distributed ownership or OS isolation. */
     readonly resourceKeys?: (run: RunView, signal?: AbortSignal) => readonly string[] | Promise<readonly string[]>;
     /** Fenced run-write ownership tuning (docs/contracts/run-write-ownership.md). Claims happen
-     * automatically whenever the store implements the extension; SQLite/memory stay legacy. */
+     * automatically whenever the store implements the extension; the memory store stays legacy. */
     readonly runOwnership?: {
-      /** Stable worker identity for claims; defaults to a per-runtime random id. */
+      /** Readable name for this worker's claims. Each runtime instance adds its own random suffix, so
+       * two runtimes with one name never share ownership. Defaults to "worker". */
       readonly ownerId?: string;
       /** Lease duration in milliseconds; default 30_000. Expiry is reclaim eligibility, not
        * ownership loss — a matching generation stays writable until someone reclaims. */

@@ -312,9 +312,10 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
         // Under `ambiguousSteps: "wait"` the recovering owner does not re-perform the effect: it
         // records the ambiguity and waits for explicit reconciliation.
         if (ownership && ownership.ambiguousSteps === "wait") {
+          // Progress without a generation was recorded before the store owned runs: an earlier owner, generation 0.
           const priorGenerations = priorProgress
-            .map((e) => field<number>(meta(e), "ownerGeneration"))
-            .filter((generation): generation is number => typeof generation === "number" && generation < ownership.generation);
+            .map((e) => field<number>(meta(e), "ownerGeneration") ?? 0)
+            .filter((generation) => generation < ownership.generation);
           if (priorGenerations.length > 0) {
             const priorGeneration = Math.max(...priorGenerations);
             const ambiguousStepId = `${stepId}:ambiguous`;
