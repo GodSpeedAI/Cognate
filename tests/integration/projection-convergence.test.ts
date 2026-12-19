@@ -78,7 +78,7 @@ for (;;) {
 `,
 );
 
-// ── Client (process B): reads through the Connect wire; reports every accepted read ──
+// ── Client (process B): reads through the Connect wire; reports every read and every value it shows ──
 writeFileSync(
   join(dir, "client.ts"),
   `import { createClient } from ${JSON.stringify(resolve("packages/client/src/index.ts"))};
@@ -90,7 +90,17 @@ const [url] = process.argv.slice(2);
 const bypassBunFetchCache = ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, { ...init, cache: "no-store" })) as typeof fetch;
 const service = createRemoteRuntimeService(createConnectTransport({ baseUrl: url, useBinaryFormat: true, fetch: bypassBunFetchCache }), () => "tenant-a:alice");
 const caller = { actor: { id: "alice", kind: "user" }, tenant: "tenant-a" };
-const client = createClient({ service, caller });
+const client = createClient({
+  caller,
+  service: {
+    ...service,
+    async readProjection(who, request) {
+      const read = await service.readProjection(who, request);
+      console.log(JSON.stringify({ read: read.rows }));
+      return read;
+    },
+  },
+});
 // Bootstrap wait: let the engine's initial catch-up dispatch before creating the projection store,
 // so its convergence target includes every event already committed. The parent's stale-then-converged
 // proof starts only after this.
@@ -177,7 +187,7 @@ test("a second-process client converges through the wire after the final event",
     let sawStale = false;
     for (let i = 0; i < 40; i++) {
       const message = await client.next();
-        if (listsEqual(rowsOf(message), ["a"])) {
+      if (listsEqual((message.read as unknown[] | undefined) ?? [], ["a"])) {
         sawStale = true;
         break;
       }
