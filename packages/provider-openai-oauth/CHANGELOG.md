@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.2](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-openai-oauth-v0.28.1...cognate-provider-openai-oauth-v0.28.2) (2026-12-19)
+
+
+### Miscellaneous Chores
+
+* **cognate-provider-openai-oauth:** Synchronize cognate SDK packages versions
+
 ## [0.28.1](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-openai-oauth-v0.28.0...cognate-provider-openai-oauth-v0.28.1) (2026-12-19)
 
 
