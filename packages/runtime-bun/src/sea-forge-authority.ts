@@ -453,19 +453,35 @@ export function isServerBusy(response: unknown): boolean {
 }
 
 /**
- * One request/response exchange with SEA-Forge, retrying only `server_busy` answers that carry
- * `no_side_effect: true`, with jittered exponential backoff inside the same `timeoutMs` budget. When the budget
- * runs out the last busy answer is returned unchanged, so callers interpret it exactly as before.
+ * One request/response exchange with SEA-Forge, retrying only what cannot have had an effect: a `server_busy` answer
+ * that carries `no_side_effect: true`, and a connection that was never made. The jittered exponential backoff stays
+ * inside the same `timeoutMs` budget. When that runs out the last busy answer is returned, or the connection error thrown.
  */
 export async function exchange(socketPath: string, request: unknown, timeoutMs: number, maxBytes: number): Promise<unknown> {
   const deadline = Date.now() + timeoutMs;
   for (let attempt = 0; ; attempt++) {
     const remaining = deadline - Date.now();
-    const response = await exchangeOnce(socketPath, request, Math.max(1, remaining), maxBytes);
-    if (!isServerBusy(response)) return response;
+    const response = await exchangeOnce(socketPath, request, Math.max(1, remaining), maxBytes).catch((error: unknown) => {
+      // Nothing was sent, as with a busy server: SEA-Forge is starting or restarting.
+      if (error instanceof NotConnectedError) return error;
+      throw error;
+    });
+    if (!(response instanceof NotConnectedError) && !isServerBusy(response)) return response;
     const backoff = Math.min(400, 20 * 2 ** attempt) * (0.5 + Math.random() / 2);
-    if (deadline - Date.now() <= backoff) return response;
-    await Bun.sleep(backoff);
+    if (deadline - Date.now() > backoff) {
+      await Bun.sleep(backoff);
+      continue;
+    }
+    if (response instanceof NotConnectedError) throw response;
+    return response;
+  }
+}
+
+/** Thrown by `exchangeOnce` when no connection was made, so the request cannot have been received. */
+export class NotConnectedError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = "NotConnectedError";
   }
 }
 
@@ -539,7 +555,7 @@ export function exchangeOnce(socketPath: string, request: unknown, timeoutMs: nu
         socket = s;
         if (settled) s.end();
       },
-      (error: unknown) => finish(error instanceof Error ? error : new Error(String(error))),
+      (error: unknown) => finish(new NotConnectedError(error)),
     );
   });
 }

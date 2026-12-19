@@ -494,6 +494,11 @@ interface Subscriber {
   readonly controller: AbortController;
 }
 
+interface RunLog {
+  readonly events: StoredEvent[];
+  readonly listeners: Set<(event: StoredEvent) => void>;
+}
+
 interface CapabilityEntry {
   readonly capability: string;
   readonly offerId?: string;
@@ -514,6 +519,7 @@ class Engine {
   private closed = false;
   private readonly controller = new AbortController();
   private readonly runStores = new Map<string, RunStore>();
+  private readonly runLogs = new Map<string, RunLog>();
   private readonly threadStores = new Map<string, ThreadSharedStateStore>();
   private readonly projectionStores = new Map<string, ProjectionStore>();
   private readonly subscribers = new Set<Subscriber>();
@@ -617,7 +623,40 @@ class Engine {
   }
 
   subscribe(options: { readonly afterPosition?: number; readonly runId?: string }, listener: (event: StoredEvent) => void): () => void {
-    const past = options.runId !== undefined || options.afterPosition !== undefined;
+    if (options.runId === undefined) return this.follow({ afterPosition: options.afterPosition }, listener);
+    const log = this.getRunLog(options.runId);
+    let last = options.afterPosition ?? 0;
+    let stopped = false;
+    const deliver = (event: StoredEvent) => {
+      if (stopped || event.position <= last) return;
+      last = event.position;
+      listener(event);
+    };
+    for (const event of [...log.events]) deliver(event);
+    log.listeners.add(deliver);
+    return () => {
+      stopped = true;
+      log.listeners.delete(deliver);
+    };
+  }
+
+  /** One run's events, read once however many parts of a page show that run. */
+  private getRunLog(runId: string): RunLog {
+    let log = this.runLogs.get(runId);
+    if (!log) {
+      const created: RunLog = { events: [], listeners: new Set() };
+      log = created;
+      this.runLogs.set(runId, created);
+      this.follow({ runId, afterPosition: 0 }, (event) => {
+        created.events.push(event);
+        for (const listener of [...created.listeners]) listener(event);
+      });
+    }
+    return log;
+  }
+
+  private follow(options: { readonly afterPosition: number | undefined; readonly runId?: string }, listener: (event: StoredEvent) => void): () => void {
+    const past = options.afterPosition !== undefined;
     const sub: Subscriber = { runId: options.runId, afterPosition: options.afterPosition ?? 0, listener, queued: past ? [] : undefined, controller: new AbortController() };
     this.subscribers.add(sub);
     if (past) void this.deliverPast(sub);

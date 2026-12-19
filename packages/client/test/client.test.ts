@@ -225,6 +225,10 @@ describe("headless client (§25.1)", () => {
     client.subscribe({ runId: first.runId }, (e) => seen.push(e));
     expect((await until(() => client.run(first.runId).get(), (s) => s.status === "waiting", "the past of the run")).text).toBe("Looking into it");
     expect(sent.every((e) => e.runId === first.runId)).toBe(true);
+    expect(new Set(sent.map((e) => e.position)).size).toBe(sent.length); // two readers of the run, one read
+    const again: StoredEvent[] = [];
+    client.subscribe({ runId: first.runId }, (e) => again.push(e))();
+    expect(again.map((e) => e.position)).toEqual(sent.map((e) => e.position)); // a known run is given at once
     f.cut();
     const [c] = await runtime.service.listContinuations(alice, { runId: first.runId });
     await runtime.service.resolveContinuation(alice, { continuationId: c!.id, action: "resume", input: { approved: true }, idempotencyKey: "y" });
