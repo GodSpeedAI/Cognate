@@ -430,6 +430,19 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
     return tombstone;
   });
 
+  // SQLite answers at once, so awaiting it never lets anything else run: a long chain of reads would hold every
+  // socket and timer of the process until its end. A read first gives them a turn when the last one was a while ago.
+  let lastTurn = performance.now();
+  let turn: Promise<void> | undefined;
+  const takeTurn = (): Promise<void> | undefined => {
+    if (performance.now() - lastTurn < 25) return undefined;
+    return (turn ??= new Promise<void>((resolve) => setImmediate(() => {
+      turn = undefined;
+      lastTurn = performance.now();
+      resolve();
+    })));
+  };
+
   async function commit(request: CommitRequest, expiresAtMs?: number): Promise<CommitOutcome> {
     assertOpen();
     const outcome = commitTxn.immediate(request, expiresAtMs);
@@ -450,11 +463,13 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
     },
 
     async streamVersion(streamId: string): Promise<number> {
+      await takeTurn();
       assertOpen();
       return streamVersionRow(streamId);
     },
 
     async readStream(streamId: string, options?: { readonly afterSequence?: number; readonly limit?: number }): Promise<StoredEvent[]> {
+      await takeTurn();
       assertOpen();
       let sql = `${EVENT_SELECT} WHERE e.stream_id = ?`;
       const params: unknown[] = [streamId];
@@ -472,6 +487,7 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
     },
 
     async readAll(options?: { readonly afterPosition?: number; readonly limit?: number }): Promise<StoredEvent[]> {
+      await takeTurn();
       assertOpen();
       let sql = `${EVENT_SELECT} WHERE 1 = 1`;
       const params: unknown[] = [];
@@ -506,12 +522,14 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
     },
 
     async getRecord(collection: string, id: string): Promise<StoredRecord | undefined> {
+      await takeTurn();
       assertOpen();
       const row = db.query("SELECT * FROM records WHERE collection = ? AND id = ?").get(collection, id) as Row;
       return row ? mapRecordRow(row) : undefined;
     },
 
     async listRecords(collection: string, where?: { readonly [field: string]: string | number | boolean | null }): Promise<StoredRecord[]> {
+      await takeTurn();
       assertOpen();
       const { sql, params } = buildListRecordsQuery(collection, where);
       const rows = db.query(sql).all(...(params as [])) as Row[];
@@ -586,6 +604,7 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
     },
 
     async getProjection(name: string): Promise<ProjectionCheckpoint | undefined> {
+      await takeTurn();
       assertOpen();
       const row = db.query("SELECT * FROM projection_checkpoints WHERE name = ?").get(name) as Row;
       return row ? mapCheckpointRow(row) : undefined;
@@ -606,18 +625,21 @@ export function openSqliteStore(options: SqliteStoreOptions): DurableStore {
     },
 
     async readProjection(name: string, key: string): Promise<Json | undefined> {
+      await takeTurn();
       assertOpen();
       const row = db.query("SELECT value FROM projection_state WHERE name = ? AND key = ?").get(name, key) as { value: string } | null;
       return row ? (JSON.parse(row.value) as Json) : undefined;
     },
 
     async listProjection(name: string): Promise<{ readonly key: string; readonly value: Json }[]> {
+      await takeTurn();
       assertOpen();
       const rows = db.query("SELECT key, value FROM projection_state WHERE name = ? ORDER BY key").all(name) as Row[];
       return rows.map((row) => ({ key: row.key, value: JSON.parse(row.value) as Json }));
     },
 
     async readProjectionSnapshot(name: string): Promise<ProjectionSnapshot> {
+      await takeTurn();
       assertOpen();
       // One statement, one snapshot: the checkpoint can never be ahead of the rows it is returned
       // with, even with another process folding concurrently (DEBT-021).
