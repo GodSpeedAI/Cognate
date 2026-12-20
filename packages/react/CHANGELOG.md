@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.6](https://github.com/GodSpeedAI/Cognate/compare/cognate-react-v0.28.5...cognate-react-v0.28.6) (2026-12-20)
+
+
+### Miscellaneous Chores
+
+* **cognate-react:** Synchronize cognate SDK packages versions
+
 ## [0.28.5](https://github.com/GodSpeedAI/Cognate/compare/cognate-react-v0.28.4...cognate-react-v0.28.5) (2026-12-20)
 
 

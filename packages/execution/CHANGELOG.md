@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.6](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-v0.28.5...cognate-execution-v0.28.6) (2026-12-20)
+
+
+### Bug Fixes
+
+* **execution:** read the containment showing before the measured command runs ([#167](https://github.com/GodSpeedAI/Cognate/issues/167)) ([1fa8057](https://github.com/GodSpeedAI/Cognate/commit/1fa8057f3d6c768fc9336ae8190ccef7b0de2d4f))
+
 ## [0.28.5](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-v0.28.4...cognate-execution-v0.28.5) (2026-12-20)
 
 
