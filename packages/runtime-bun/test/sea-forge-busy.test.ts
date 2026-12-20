@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { exchange, isServerBusy } from "../src/sea-forge-authority.ts";
+import { SeaForgeAuthority, exchange, isServerBusy } from "../src/sea-forge-authority.ts";
 
 type Obj = Record<string, unknown>;
 const BUSY = JSON.stringify({ error: "server request-work admission is full; retry after an admitted request settles", error_class: "server_busy", no_side_effect: true });
@@ -72,6 +72,14 @@ describe("SEA-Forge server_busy backpressure", () => {
     expect(await answer).toEqual({ ok: true });
     expect(seen).toBe(1);
     await expect(exchange(join(tmpdir(), "cg-sf-never.sock"), {}, 200, 1 << 16)).rejects.toThrow(/connect/i);
+  });
+
+  test("a list a person waits for says at once that the server is not there", async () => {
+    const authority = new SeaForgeAuthority({ socketPath: join(tmpdir(), "cg-sf-never.sock"), timeoutMs: 5_000 });
+    const started = performance.now();
+    expect(await authority.listApprovals()).toMatchObject({ ok: false, errorClass: "unreachable" });
+    expect(await authority.listTransitions()).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   test("a connection that closes without an answer is not retried: the request may have been taken", async () => {
