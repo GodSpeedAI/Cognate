@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.4](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-wire-v0.28.3...cognate-provider-wire-v0.28.4) (2026-12-20)
+
+
+### Miscellaneous Chores
+
+* **cognate-provider-wire:** Synchronize cognate SDK packages versions
+
 ## [0.28.3](https://github.com/GodSpeedAI/Cognate/compare/cognate-provider-wire-v0.28.2...cognate-provider-wire-v0.28.3) (2026-12-19)
 
 

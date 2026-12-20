@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.4](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-api-v0.28.3...cognate-runtime-api-v0.28.4) (2026-12-20)
+
+
+### Miscellaneous Chores
+
+* **cognate-runtime-api:** Synchronize cognate SDK packages versions
+
 ## [0.28.3](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-api-v0.28.2...cognate-runtime-api-v0.28.3) (2026-12-19)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.4](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.28.3...cognate-events-v0.28.4) (2026-12-20)
+
+
+### Bug Fixes
+
+* **events:** take a turn on a timer, not an immediate ([#162](https://github.com/GodSpeedAI/Cognate/issues/162)) ([08468fe](https://github.com/GodSpeedAI/Cognate/commit/08468feb4ccd8a327bb739d9d0f71ea213bb99bf))
+
 ## [0.28.3](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.28.2...cognate-events-v0.28.3) (2026-12-19)
 
 
