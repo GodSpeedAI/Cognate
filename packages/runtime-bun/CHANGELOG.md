@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.5](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.28.4...cognate-runtime-bun-v0.28.5) (2026-12-20)
+
+
+### Bug Fixes
+
+* **runtime-bun:** say at once that SEA-Forge is not there, where a person waits ([#165](https://github.com/GodSpeedAI/Cognate/issues/165)) ([f6fc82f](https://github.com/GodSpeedAI/Cognate/commit/f6fc82f9ab456acb04df357c3bcab47db7b9139c))
+
 ## [0.28.4](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.28.3...cognate-runtime-bun-v0.28.4) (2026-12-20)
 
 
