@@ -339,6 +339,44 @@ describe("bubblewrap OS containment (explicit privileged integration gate)", () 
     }finally{await rm(root,{recursive:true,force:true});}
   });
 
+  // The command is held inside the sandbox until its showing is read. Before that, a check that ended quickly, or ran
+  // while the host was busy, came back with every fact "unsupported" and could not settle anything.
+  test.skipIf(!runOsTests)("a command that ends at once keeps an evidence-eligible showing, also on a busy host",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"cognate-bwrap-short-"));
+    try{
+      const provider=await bubblewrapExecutionWorld(osWorldOptions(root));
+      const busy=setInterval(()=>{const end=performance.now()+40;while(performance.now()<end);},1);
+      try{
+        for(let i=0;i<10;i+=1){
+          const result=await provider.process.exec({argv:["/usr/bin/true"],cwd:root,readOnlyWorkspace:true});
+          expect(result.exitCode).toBe(0);
+          expect(result.showing!.facts.map(fact=>fact.result)).toEqual(["shown","shown","shown","shown"]);
+          expect(result.showing!.evidenceEligible).toBe(true);
+        }
+      }finally{clearInterval(busy);await provider.dispose();}
+    }finally{await rm(root,{recursive:true,force:true});}
+  },30_000);
+
+  test.skipIf(!runOsTests)("a world whose runtime roots hold no bash is refused when it is built",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"cognate-bwrap-nobash-"));
+    try{await expect(bubblewrapExecutionWorld({...osWorldOptions(root),runtimeRoots:["/usr/lib","/lib","/lib64"]})).rejects.toThrow("preflight failed");}
+    finally{await rm(root,{recursive:true,force:true});}
+  });
+
+  test.skipIf(!runOsTests)("a held command gets its exact arguments, an empty input and its own exit code",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"cognate-bwrap-held-"));
+    try{
+      const provider=await bubblewrapExecutionWorld(osWorldOptions(root));
+      const run=(argv:string[])=>provider.process.exec({argv,cwd:root});
+      const words=["a b","$HOME","","*","-n","'q'"];
+      expect((await run(["/usr/bin/printf","[%s]",...words])).stdout).toBe(words.map(word=>`[${word}]`).join(""));
+      expect((await run(["/usr/bin/cat"])).stdout).toBe("");
+      expect((await run(["/usr/bin/bash","-c","exit 7"])).exitCode).toBe(7);
+      expect((await run(["/no/such/program"])).exitCode).not.toBe(0);
+      await provider.dispose();
+    }finally{await rm(root,{recursive:true,force:true});}
+  },30_000);
+
   test.skipIf(!runOsTests)("an interrupted execution still carries its showing, never silently lost",async()=>{
     const root=await mkdtemp(join(tmpdir(),"cognate-bwrap-abort-"));
     const seen:ContainmentShowing[]=[];
