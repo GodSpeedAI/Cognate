@@ -27,6 +27,7 @@ Defines the framework-owned execution-world ports — `FileSystemPort`, `Process
 - `resolve` is the containment boundary and must throw `PathEscapeError` for anything outside `root` `[types.ts:FileSystemPort]`
 - `bubblewrapExecutionWorld` refuses non-Linux hosts, unverified binary provenance, and any `runtimeRoots` outside the explicit public executable/library set `[bubblewrap.ts:bubblewrapExecutionWorld]`
 - Every `process.exec` on the bubblewrap world produces a showing bound to that execution and read from `/proc/<pid>`; launch configuration, the provider's name and any process-tree report are separate inputs `[bubblewrap.ts:bubblewrapExecutionWorld]`
+- The measured command is held inside the finished sandbox until the host has read those facts, so a command that ends at once still has its showing; its time limit starts when it is released `[bubblewrap.ts:HELD_COMMAND]`
 - A fact whose kernel reads cannot be taken is `unsupported` and one read but not holding is `refuted`; neither is evidence-eligible `[containment.ts:observeContainment]`
 - `createRootGuard.assertContained` adds the symlink check the lexical rule cannot do, probing the nearest existing parent for a file about to be created `[posix.ts:createRootGuard]`
 - `exec` with an empty `argv` or an invalid environment name throws `[posix.ts:execScript]`

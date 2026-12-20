@@ -29,6 +29,13 @@ export interface BubblewrapExecutionWorldOptions {
 }
 const PUBLIC_ROOTS=new Set(["/usr/bin","/usr/lib","/usr/lib64","/bin","/lib","/lib64"]);
 const ENVIRONMENT=new Set(["LANG","LC_ALL","TZ","TERM"]);
+/**
+ * Holds a measured command inside the finished sandbox until the host has read the kernel's record of it. Without this the
+ * reading races the command, and a short check ends before its showing is read. A closed pipe never starts the command.
+ */
+const HELD_COMMAND=["/usr/bin/bash","-c",'read -r _ && exec -- "$@" </dev/null',"held-command"];
+/** How long the host waits for the sandbox to settle. The command's own time limit starts when it is released. */
+const SETTLE_LIMIT_MS=10_000;
 const inside=(root:string,path:string)=>{const rel=relative(root,path);return rel==="" || (rel!==".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));};
 
 export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldOptions):Promise<ExecutionWorldProvider>{
@@ -88,27 +95,20 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
     const raw=await kernelReader.read(`/proc/${pid}/task/${pid}/children`);
     return raw===undefined ? undefined : raw.trim().split(/\s+/).filter(Boolean).map(Number);
   };
-  // bubblewrap's init is PID 1 in the new namespace; it forks the workload and only then drops its
-  // capabilities. Read the settled sandbox: a known init that has handed off to the workload.
-  const locateSandbox=async(monitorPid:number):Promise<number|undefined>=>{
-    let seen:number|undefined;
-    for(let attempt=0;attempt<250;attempt+=1){
-      const sandbox=await childrenOf(monitorPid);
-      if(sandbox===undefined)return seen;
-      const init=sandbox[0];
-      if(init!==undefined){
-        seen=init;
-        const workload=await childrenOf(init);
-        if(workload===undefined)return seen;
-        if(workload.length>0){
-          const status=await kernelReader.read(`/proc/${init}/status`);
-          const capEff=status?.split("\n").find(line=>line.startsWith("CapEff:"))?.slice("CapEff:".length).trim();
-          if(capEff!==undefined && /^0+$/.test(capEff))return init;
-        }
+  // bubblewrap's init is PID 1 in the new namespace; it forks the (held) workload and only then drops its
+  // capabilities. Only that settled sandbox is read: an earlier reading would describe a half-built one.
+  const locateSandbox=async(monitorPid:number,running:()=>boolean):Promise<number|undefined>=>{
+    const deadline=performance.now()+SETTLE_LIMIT_MS;
+    while(running() && performance.now()<deadline){
+      const init=(await childrenOf(monitorPid))?.[0];
+      if(init!==undefined && (await childrenOf(init))?.length){
+        const status=await kernelReader.read(`/proc/${init}/status`);
+        const capEff=status?.split("\n").find(line=>line.startsWith("CapEff:"))?.slice("CapEff:".length).trim();
+        if(capEff!==undefined && /^0+$/.test(capEff))return init;
       }
       await Bun.sleep(2);
     }
-    return seen;
+    return undefined;
   };
   const profileId=launchProfileId({executable,binarySha256:proof.binarySha256,workspace,runtimeRoots:[...new Set(options.runtimeRoots)],bunExecutable,timeoutMs,maxOutputBytes:outputLimit});
   const deliver=(showing:ContainmentShowing)=>{try{options.onShowing?.(showing);}catch{}};
@@ -126,14 +126,19 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
       "--tmpfs","/tmp","--proc","/proc","--dev","/dev","--dir","/opt/cognate/bin",
       ...(bunExecutable ? ["--ro-bind",bunExecutable,"/opt/cognate/bin/bun"]:[]),
       ...(spec.readOnlyWorkspace ? ["--ro-bind",workspace,"/workspace"] : ["--bind",workspace,"/workspace"]),"--chdir",cwd,"--setenv","PATH","/opt/cognate/bin:/usr/bin:/bin","--setenv","HOME","/nonexistent",
-      ...Object.entries(spec.env ?? {}).flatMap(([key,value])=>["--setenv",key,value]),"--",...spec.argv];
+      ...Object.entries(spec.env ?? {}).flatMap(([key,value])=>["--setenv",key,value]),"--",...(measure ? HELD_COMMAND : []),...spec.argv];
     const binding:ShowingBinding={executionId:randomUUID(),invocation:spec.invocation,world:{id:worldId,kind:"linux-bubblewrap"},providerName:"linux-bubblewrap",binarySha256:proof.binarySha256,profileId};
     let proc:ReturnType<typeof Bun.spawn>;
-    try{proc=Bun.spawn(args,{env:{},stdin:"ignore",stdout:"pipe",stderr:"pipe"});}
+    try{proc=Bun.spawn(args,{env:{},stdin:measure ? "pipe" : "ignore",stdout:"pipe",stderr:"pipe"});}
     catch(error){if(measure)deliver(noProcessShowing(binding,"spawn_failed"));throw error;}
     live.add(proc);
-    // Read the kernel's record for this execution as soon as its process exists, while it is alive.
-    const facts:readonly ContainmentFact[]=measure ? await observeContainment(await locateSandbox(proc.pid),kernelReader) : [];
+    // Read the kernel's record for this execution while its command is held, then let the command start.
+    let facts:readonly ContainmentFact[]=[];
+    if(measure){
+      const running=()=>proc.exitCode===null && proc.signalCode===null && !signal?.aborted;
+      facts=await observeContainment(await locateSandbox(proc.pid,running),kernelReader);
+      if(running()){const gate=proc.stdin as import("bun").FileSink;gate.write("\n");await gate.end();}
+    }
     const finish=(status:ExecutionStatus):ContainmentShowing|undefined=>{
       if(!measure)return undefined;
       const showing=assembleShowing(binding,status,"pid_namespace",facts);
