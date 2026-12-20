@@ -357,6 +357,12 @@ describe("bubblewrap OS containment (explicit privileged integration gate)", () 
     }finally{await rm(root,{recursive:true,force:true});}
   },30_000);
 
+  test.skipIf(!runOsTests)("a world whose runtime roots hold no bash is refused when it is built",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"cognate-bwrap-nobash-"));
+    try{await expect(bubblewrapExecutionWorld({...osWorldOptions(root),runtimeRoots:["/usr/lib","/lib","/lib64"]})).rejects.toThrow("preflight failed");}
+    finally{await rm(root,{recursive:true,force:true});}
+  });
+
   test.skipIf(!runOsTests)("a held command gets its exact arguments, an empty input and its own exit code",async()=>{
     const root=await mkdtemp(join(tmpdir(),"cognate-bwrap-held-"));
     try{

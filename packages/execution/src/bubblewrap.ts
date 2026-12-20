@@ -182,7 +182,8 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
     readText:async path=>commandFs.readText(assertHostPath(path)),list:async path=>commandFs.list(assertHostPath(path)),
     writeText:async(path,content)=>commandFs.writeText(assertHostPath(path),content),version:async path=>commandFs.version(assertHostPath(path)),
   };
-  const probe=await launch({argv:["/usr/bin/true"],cwd:workspace,timeoutMs:5000});
+  // File access and held commands both need bash in the sandbox, so a world without it is refused here.
+  const probe=await launch({argv:["/usr/bin/bash","-c",":"],cwd:workspace,timeoutMs:5000});
   if(probe.exitCode!==0 || probe.timedOut)unavailable("bubblewrap namespace preflight failed: "+probe.stderr.slice(0,500));
   return {worldId,kind:"linux-bubblewrap",metadata:{containment:"linux-child-process-namespaces",network:"denied",workspace:basename(workspace),binarySha256:proof.binarySha256,resourceLimits:"wall-time-and-output-only"},fileSystem,
     process:{exec:(spec,execOptions)=>launch(spec,execOptions?.signal,true)},async dispose(){if(disposed)return;disposed=true;for(const proc of live){try{proc.kill("SIGKILL");}catch{}}await Promise.all([...live].map(proc=>proc.exited));}};
