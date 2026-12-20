@@ -1466,6 +1466,7 @@ export class SeaForgeAuthority implements GovernanceAuthority {
       { verb: "authority_closure", operation_id: input.operationId, discrimination_observation_id: input.discriminationObservationId, verification_observation_ids: [...input.verificationObservationIds], request_id: `${prefix}:closure:${input.operationId}`, actor: this.actor },
       input.timeoutMs,
       this.maxBytes,
+      "wait",
     );
     if (!sent.ok) return sent;
     const { b, c, committed_at, on_time } = sent.body;
@@ -1474,10 +1475,10 @@ export class SeaForgeAuthority implements GovernanceAuthority {
   }
 
   /** One exchange, classified. Never throws. */
-  private async call(request: Obj, timeoutMs: number | undefined, maxBytes: number): Promise<{ ok: true; body: Obj } | AuthorityFailure> {
+  private async call(request: Obj, timeoutMs: number | undefined, maxBytes: number, absent: "wait" | "fail" = "fail"): Promise<{ ok: true; body: Obj } | AuthorityFailure> {
     let response: unknown;
     try {
-      response = await exchange(this.options.socketPath, request, timeoutMs ?? this.timeoutMs, maxBytes, "fail");
+      response = await exchange(this.options.socketPath, request, timeoutMs ?? this.timeoutMs, maxBytes, absent);
     } catch (error) {
       if (error instanceof ResponseTooLargeError) return { ok: false, errorClass: "response_too_large", error: error.message };
       if (error instanceof MalformedResponseError) return { ok: false, errorClass: "malformed_response", error: error.message };
