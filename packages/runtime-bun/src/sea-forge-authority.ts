@@ -456,14 +456,16 @@ export function isServerBusy(response: unknown): boolean {
  * One request/response exchange with SEA-Forge, retrying only what cannot have had an effect: a `server_busy` answer
  * that carries `no_side_effect: true`, and a connection that was never made. The jittered exponential backoff stays
  * inside the same `timeoutMs` budget. When that runs out the last busy answer is returned, or the connection error thrown.
+ * Work that would fail for good waits for a server that is starting. What a person is waiting for (a list, a preview, an
+ * answer they gave) passes `absent: "fail"` and says at once that SEA-Forge is not there.
  */
-export async function exchange(socketPath: string, request: unknown, timeoutMs: number, maxBytes: number): Promise<unknown> {
+export async function exchange(socketPath: string, request: unknown, timeoutMs: number, maxBytes: number, absent: "wait" | "fail" = "wait"): Promise<unknown> {
   const deadline = Date.now() + timeoutMs;
   for (let attempt = 0; ; attempt++) {
     const remaining = deadline - Date.now();
     const response = await exchangeOnce(socketPath, request, Math.max(1, remaining), maxBytes).catch((error: unknown) => {
       // Nothing was sent, as with a busy server: SEA-Forge is starting or restarting.
-      if (error instanceof NotConnectedError) return error;
+      if (absent === "wait" && error instanceof NotConnectedError) return error;
       throw error;
     });
     if (!(response instanceof NotConnectedError) && !isServerBusy(response)) return response;
@@ -1234,7 +1236,7 @@ export class SeaForgeAuthority implements GovernanceAuthority {
     }
     let response: unknown;
     try {
-      response = await exchange(this.options.socketPath, { verb: "authority_preview", envelope: snapshot, actor: this.actor }, this.timeoutMs, this.maxBytes);
+      response = await exchange(this.options.socketPath, { verb: "authority_preview", envelope: snapshot, actor: this.actor }, this.timeoutMs, this.maxBytes, "fail");
     } catch (error) {
       if (error instanceof ResponseTooLargeError) return indeterminate("response_too_large");
       if (error instanceof MalformedResponseError) return indeterminate("malformed_response");
@@ -1247,7 +1249,7 @@ export class SeaForgeAuthority implements GovernanceAuthority {
   async listTransitions(): Promise<RecordedTransition[]> {
     let response: unknown;
     try {
-      response = await exchange(this.options.socketPath, { verb: "authority_transitions" }, this.timeoutMs, this.maxBytes);
+      response = await exchange(this.options.socketPath, { verb: "authority_transitions" }, this.timeoutMs, this.maxBytes, "fail");
     } catch {
       return [];
     }
@@ -1464,6 +1466,7 @@ export class SeaForgeAuthority implements GovernanceAuthority {
       { verb: "authority_closure", operation_id: input.operationId, discrimination_observation_id: input.discriminationObservationId, verification_observation_ids: [...input.verificationObservationIds], request_id: `${prefix}:closure:${input.operationId}`, actor: this.actor },
       input.timeoutMs,
       this.maxBytes,
+      "wait",
     );
     if (!sent.ok) return sent;
     const { b, c, committed_at, on_time } = sent.body;
@@ -1472,10 +1475,10 @@ export class SeaForgeAuthority implements GovernanceAuthority {
   }
 
   /** One exchange, classified. Never throws. */
-  private async call(request: Obj, timeoutMs: number | undefined, maxBytes: number): Promise<{ ok: true; body: Obj } | AuthorityFailure> {
+  private async call(request: Obj, timeoutMs: number | undefined, maxBytes: number, absent: "wait" | "fail" = "fail"): Promise<{ ok: true; body: Obj } | AuthorityFailure> {
     let response: unknown;
     try {
-      response = await exchange(this.options.socketPath, request, timeoutMs ?? this.timeoutMs, maxBytes);
+      response = await exchange(this.options.socketPath, request, timeoutMs ?? this.timeoutMs, maxBytes, absent);
     } catch (error) {
       if (error instanceof ResponseTooLargeError) return { ok: false, errorClass: "response_too_large", error: error.message };
       if (error instanceof MalformedResponseError) return { ok: false, errorClass: "malformed_response", error: error.message };
