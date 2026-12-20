@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.4](https://github.com/GodSpeedAI/Cognate/compare/cognate-kernel-api-v0.28.3...cognate-kernel-api-v0.28.4) (2026-12-20)
+
+
+### Miscellaneous Chores
+
+* **cognate-kernel-api:** Synchronize cognate SDK packages versions
+
 ## [0.28.3](https://github.com/GodSpeedAI/Cognate/compare/cognate-kernel-api-v0.28.2...cognate-kernel-api-v0.28.3) (2026-12-19)
 
 
