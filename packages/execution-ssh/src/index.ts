@@ -206,6 +206,9 @@ export function sshExecutionWorld(options: SshWorldOptions): ExecutionWorldProvi
   async function exec(spec: ExecSpec, o?: { readonly signal?: AbortSignal }): Promise<ExecResult> {
     const client = await getClient();
     const command = `exec sh -c ${shellQuote(supervisedExecScript(spec.argv, spec.cwd, spec.env))}`;
+    // The connection may have taken a while: whoever asked can still take the command back.
+    await o?.beforeSend?.();
+    o?.signal?.throwIfAborted();
     return new Promise<ExecResult>((resolve, reject) => {
       let timedOut = false;
       let stream: ClientChannel | undefined;

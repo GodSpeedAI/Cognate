@@ -127,6 +127,12 @@ export interface ContainmentShowing {
 export interface ExecOptions {
   /** Aborted when the invoking run is cancelled; a provider must terminate the process. */
   readonly signal?: AbortSignal;
+  /**
+   * Awaited by a provider that first has to wait (for a connection, a reconnect) once that wait is over,
+   * last thing before the command leaves. A rejection means nothing is sent, and `exec` rejects with it.
+   * Permission given before the wait may no longer hold after it.
+   */
+  readonly beforeSend?: () => Promise<void>;
 }
 
 /**

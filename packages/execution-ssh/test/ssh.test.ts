@@ -79,6 +79,23 @@ describe("ssh provider specifics", () => {
     await expect(wRevoked.process.exec({ argv: ["true"], cwd: "/tmp" })).rejects.toThrow(HostKeyMismatchError);
   });
 
+  test("a command taken back while the connection was being made is never sent", async () => {
+    const f = await fx();
+    const root = await dir();
+    const argv = ["sh", "-c", "echo ran > marker"];
+    const refused = world(base(f));
+    let asked = 0;
+    await expect(refused.process.exec({ argv, cwd: root }, { beforeSend: async () => { asked++; throw new Error("no longer allowed"); } })).rejects.toThrow("no longer allowed");
+    expect(asked).toBe(1);
+    const aborted = world(base(f, { worldId: "aborted" }));
+    const stop = new AbortController();
+    const sent = aborted.process.exec({ argv, cwd: root }, { signal: stop.signal });
+    stop.abort(new Error("stopped while connecting"));
+    await expect(sent).rejects.toThrow("stopped while connecting");
+    expect(f.stats.execs).toBe(0);
+    expect(existsSync(join(root, "marker"))).toBe(false);
+  });
+
   test("public-key auth works; a wrong password fails closed without leaking it", async () => {
     const kp = utils.generateKeyPairSync("ed25519");
     const f = await fx({ users: { dev: { password: PASSWORD, publicKeys: [kp.public] } } });
