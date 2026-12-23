@@ -17,6 +17,8 @@ export interface SshFixtureOptions {
   readonly hostKeyPem?: string;
   /** Set to refuse `signal` requests like a server that ignores them. */
   readonly ignoreSignals?: boolean;
+  /** Set to leave every session unanswered until `open` is called, like a host that hangs. */
+  readonly onSession?: (open: () => void) => void;
 }
 
 export interface SshFixture {
@@ -63,6 +65,7 @@ export async function startSshFixture(options: SshFixtureOptions): Promise<SshFi
     });
     client.on("ready", () => {
       client.on("session", (accept) => {
+        const opened = () => {
         const session = accept();
         let child: ReturnType<typeof Bun.spawn> | undefined;
         session.on("signal", (acc) => { acc?.(); if (!options.ignoreSignals) child?.kill(); });
@@ -84,6 +87,8 @@ export async function startSshFixture(options: SshFixtureOptions): Promise<SshFi
           });
         });
         session.on("sftp", (acc) => { stats.sftp++; serveSftp(acc(), stats); });
+        };
+        if (options.onSession) options.onSession(opened); else opened();
       });
       client.on("tcpip", (acc, rej, info) => {
         const sock = connect(info.destPort, info.destIP);

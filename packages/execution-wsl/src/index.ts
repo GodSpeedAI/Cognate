@@ -15,8 +15,8 @@
 //    them. A session's lifetime is bound to a stdin pipe, so it ends by itself if this process dies.
 //  * No Windows path ever enters the contract: roots are POSIX paths inside the distribution.
 import { randomUUID } from "node:crypto";
-import { commandFileSystem, execScript, shellQuote, WorldUnavailableError } from "@godspeedai/cognate-execution";
-import type { ExecResult, ExecSpec, ExecutionWorldProvider, ProcessPort, RunScript } from "@godspeedai/cognate-execution";
+import { askBeforeSend, commandFileSystem, execScript, shellQuote, WorldUnavailableError } from "@godspeedai/cognate-execution";
+import type { ExecOptions, ExecResult, ExecSpec, ExecutionWorldProvider, ProcessPort, RunScript } from "@godspeedai/cognate-execution";
 
 export interface WslWorldOptions {
   readonly worldId: string;
@@ -206,10 +206,11 @@ export function wslExecutionWorld(options: WslWorldOptions): ExecutionWorldProvi
   }
 
   // File operations: framed on a pooled session; a stalled request closes that session and retries once.
-  const run: RunScript = async (script) => {
+  const run: RunScript = async (script, o) => {
     assertOpen();
     for (let attempt = 1; ; attempt++) {
       const s = await checkout();
+      try { await o?.beforeSend?.(); assertOpen(); } catch (error) { checkin(s, true); throw error; }
       const r = await s.start(() => script, maxOut).wait(fileBudget);
       if (r.done) { checkin(s, true); return { stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode }; }
       checkin(s, false);
@@ -228,10 +229,15 @@ export function wslExecutionWorld(options: WslWorldOptions): ExecutionWorldProvi
 
   // Commands run inside a pooled session, in their own process group (setsid), so a timeout or abort
   // can end the whole tree. The pid is announced on stdout and stripped from the result.
-  async function execIn(spec: ExecSpec, o?: { readonly signal?: AbortSignal }): Promise<ExecResult> {
+  async function execIn(spec: ExecSpec, o?: ExecOptions): Promise<ExecResult> {
     assertOpen();
     const timeoutMs = spec.timeoutMs ?? options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     const s = await checkout();
+    try {
+      const answer = await askBeforeSend(o, timeoutMs);
+      assertOpen();
+      if (answer !== "send") { checkin(s, true); return { stdout: "", stderr: "", exitCode: -1, timedOut: answer === "timedOut" }; }
+    } catch (error) { checkin(s, true); throw error; }
     const body = (token: string) => {
       const inner = `printf '\\n${token}:pid:%s\\n' "$$"; ${execScript(spec.argv, spec.cwd, spec.env)}`;
       return `S=; command -v setsid >/dev/null 2>&1 && S=setsid; $S sh -c ${shellQuote(inner)}`;

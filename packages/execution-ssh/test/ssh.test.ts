@@ -79,6 +79,20 @@ describe("ssh provider specifics", () => {
     await expect(wRevoked.process.exec({ argv: ["true"], cwd: "/tmp" })).rejects.toThrow(HostKeyMismatchError);
   });
 
+  test("stopping works although the host does not open the channel, and a channel opened later is closed", async () => {
+    let openLate = () => {};
+    const f = await fx({ users: { dev: { password: PASSWORD } }, onSession: (open) => { openLate = open; } });
+    const root = await dir();
+    const w = world(base(f));
+    expect(await w.process.exec({ argv: ["sleep", "30"], cwd: root, timeoutMs: 100 })).toMatchObject({ exitCode: -1, timedOut: true });
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(), 200);
+    expect(await w.process.exec({ argv: ["sleep", "30"], cwd: root }, { signal: stop.signal })).toMatchObject({ exitCode: -1, timedOut: false });
+    openLate();
+    for (let i = 0; i < 100 && (f.stats.execs === 0 || f.stats.liveExecs > 0); i++) await Bun.sleep(50);
+    expect(f.stats).toMatchObject({ execs: 1, liveExecs: 0 });
+  }, 20_000);
+
   test("a command taken back while the connection was being made is never sent", async () => {
     const f = await fx();
     const root = await dir();
@@ -106,6 +120,8 @@ describe("ssh provider specifics", () => {
     // A write asks as well.
     writeFileSync(join(root, "kept.txt"), "kept");
     await expect(aborted.fileSystem.writeText(join(root, "kept.txt"), "lost", { beforeSend: async () => { throw new Error("no longer allowed"); } })).rejects.toThrow("no longer allowed");
+    // The connection closing while asking ends the write instead of leaving it waiting.
+    await expect(aborted.fileSystem.writeText(join(root, "kept.txt"), "lost", { beforeSend: () => aborted.dispose() })).rejects.toThrow("the connection closed");
     expect(readFileSync(join(root, "kept.txt"), "utf8")).toBe("kept");
     expect(f.stats.execs).toBe(0);
     expect(existsSync(join(root, "marker"))).toBe(false);
