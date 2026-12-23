@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { Client } from "ssh2";
 import type { ClientChannel, ConnectConfig, SFTPWrapper } from "ssh2";
 import { PathEscapeError, WorldUnavailableError, createRootGuard, shellQuote, supervisedExecScript } from "@godspeedai/cognate-execution";
-import type { DirEntry, ExecResult, ExecSpec, ExecutionWorldProvider, FileStat } from "@godspeedai/cognate-execution";
+import type { DirEntry, ExecOptions, ExecResult, ExecSpec, ExecutionWorldProvider, FileStat } from "@godspeedai/cognate-execution";
 import { checkKnownHosts, fingerprintOf, policyIsEmpty, verifyHostKey } from "./hostKeys.ts";
 import type { HostKeyPolicy } from "./hostKeys.ts";
 
@@ -203,7 +203,7 @@ export function sshExecutionWorld(options: SshWorldOptions): ExecutionWorldProvi
   // stat, doubling file-operation latency and adding a remote command to every read (DEBT-026).
   const versionOf = (st: { size: number; mtime: number }) => `${st.mtime}:${st.size}`;
 
-  async function exec(spec: ExecSpec, o?: { readonly signal?: AbortSignal }): Promise<ExecResult> {
+  async function exec(spec: ExecSpec, o?: ExecOptions): Promise<ExecResult> {
     const client = await getClient();
     const command = `exec sh -c ${shellQuote(supervisedExecScript(spec.argv, spec.cwd, spec.env))}`;
     // The connection may have taken a while: whoever asked can still take the command back.
