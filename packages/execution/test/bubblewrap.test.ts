@@ -395,4 +395,15 @@ describe("bubblewrap OS containment (explicit privileged integration gate)", () 
       await provider.dispose();
     }finally{await rm(root,{recursive:true,force:true});}
   });
+
+  test.skipIf(!runOsTests)("a start or a write taken back while the caller was asked does not happen", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cognate-bwrap-ask-"));
+    const provider = await bubblewrapExecutionWorld(osWorldOptions(root));
+    const beforeSend = async () => { throw new Error("no longer allowed"); };
+    await expect(provider.process.exec({ argv: ["/usr/bin/bash", "-c", "echo ran > marker"], cwd: "/workspace" }, { beforeSend })).rejects.toThrow("no longer allowed");
+    await expect(provider.fileSystem.writeText("/workspace/marker", "x", { beforeSend })).rejects.toThrow("no longer allowed");
+    expect(await Bun.file(join(root, "marker")).exists()).toBe(false);
+    await provider.dispose?.();
+    await rm(root, { recursive: true, force: true });
+  });
 });

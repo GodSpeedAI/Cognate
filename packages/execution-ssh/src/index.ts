@@ -210,7 +210,8 @@ export function sshExecutionWorld(options: SshWorldOptions): ExecutionWorldProvi
     const command = `exec sh -c ${shellQuote(supervisedExecScript(spec.argv, spec.cwd, spec.env))}`;
     const timeoutMs = spec.timeoutMs ?? options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     // The connection may have taken a while: whoever asked can still take the command back.
-    const answer = await askBeforeSend(o, timeoutMs);
+    const asked = await askBeforeSend(o, timeoutMs);
+    const answer = asked === "send" && o?.signal?.aborted ? "aborted" : asked;
     if (answer !== "send") return { stdout: "", stderr: "", exitCode: -1, timedOut: answer === "timedOut" };
     return new Promise<ExecResult>((resolve, reject) => {
       let timedOut = false;

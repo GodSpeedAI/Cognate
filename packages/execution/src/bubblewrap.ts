@@ -4,9 +4,10 @@ import { createHash,randomUUID } from "node:crypto";
 import { realpathSync,statSync } from "node:fs";
 import { readFile,readlink,realpath } from "node:fs/promises";
 import { basename,dirname,isAbsolute,relative,resolve,sep } from "node:path";
+import { askBeforeSend } from "./ask.ts";
 import { commandFileSystem } from "./command.ts";
 import { assembleShowing,launchProfileId,noProcessShowing,observeContainment,type KernelReader,type ShowingBinding } from "./containment.ts";
-import { PathEscapeError,WorldUnavailableError,type ContainmentFact,type ContainmentShowing,type ExecResult,type ExecSpec,type ExecutionStatus,type ExecutionWorldProvider,type FileSystemPort } from "./types.ts";
+import { PathEscapeError,WorldUnavailableError,type ContainmentFact,type ContainmentShowing,type ExecOptions,type ExecResult,type ExecSpec,type ExecutionStatus,type ExecutionWorldProvider,type FileSystemPort } from "./types.ts";
 
 export interface BubblewrapExecutionWorldOptions {
   readonly worldId?:string;
@@ -114,8 +115,9 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
   const deliver=(showing:ContainmentShowing)=>{try{options.onShowing?.(showing);}catch{}};
   // `measure` marks an execution the caller is measuring (process.exec), which carries a showing.
   // The preflight and the filesystem helper launches are provider plumbing, not measured executions.
-  const launch=async(spec:ExecSpec,signal?:AbortSignal,measure=false):Promise<ExecResult>=>{
+  const launch=async(spec:ExecSpec,sendOptions?:ExecOptions,measure=false):Promise<ExecResult>=>{
     if(disposed)unavailable("Execution world is disposed");
+    const signal=sendOptions?.signal;
     if(signal?.aborted)throw new DOMException("Execution cancelled","AbortError");
     if(!spec.argv.length || spec.argv.some(arg=>typeof arg!=="string" || arg.includes("\0")))throw new Error("Invalid process argv");
     if(spec.readOnlyWorkspace!==undefined && typeof spec.readOnlyWorkspace!=="boolean")throw new Error("Invalid readOnlyWorkspace");
@@ -128,6 +130,10 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
       ...(spec.readOnlyWorkspace ? ["--ro-bind",workspace,"/workspace"] : ["--bind",workspace,"/workspace"]),"--chdir",cwd,"--setenv","PATH","/opt/cognate/bin:/usr/bin:/bin","--setenv","HOME","/nonexistent",
       ...Object.entries(spec.env ?? {}).flatMap(([key,value])=>["--setenv",key,value]),"--",...(measure ? HELD_COMMAND : []),...spec.argv];
     const binding:ShowingBinding={executionId:randomUUID(),invocation:spec.invocation,world:{id:worldId,kind:"linux-bubblewrap"},providerName:"linux-bubblewrap",binarySha256:proof.binarySha256,profileId};
+    const answer=await askBeforeSend(sendOptions,spec.timeoutMs===undefined ? timeoutMs:Math.min(timeoutMs,spec.timeoutMs));
+    if(disposed)unavailable("Execution world is disposed");
+    if(answer==="timedOut")return {stdout:"",stderr:"",exitCode:-1,timedOut:true};
+    if(answer==="aborted" || signal?.aborted)throw new DOMException("Execution cancelled","AbortError");
     let proc:ReturnType<typeof Bun.spawn>;
     try{proc=Bun.spawn(args,{env:{},stdin:measure ? "pipe" : "ignore",stdout:"pipe",stderr:"pipe"});}
     catch(error){if(measure)deliver(noProcessShowing(binding,"spawn_failed"));throw error;}
@@ -174,17 +180,17 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
   };
   // All filesystem effects also execute in the namespace. Host path checks improve errors;
   // they are not the containment boundary and cannot remove all host-side TOCTOU races.
-  const commandFs=commandFileSystem(script=>launch({argv:["/usr/bin/bash","-c",script],cwd:workspace}));
+  const commandFs=commandFileSystem((script,options)=>launch({argv:["/usr/bin/bash","-c",script],cwd:workspace},options));
   commandFs.resolve("/workspace",".");
   const fileSystem:FileSystemPort={
     resolve(root,path){return assertHostPath(resolve(assertHostPath(root),path));},
     stat:async path=>commandFs.stat(assertHostPath(path)),exists:async path=>commandFs.exists(assertHostPath(path)),
     readText:async path=>commandFs.readText(assertHostPath(path)),list:async path=>commandFs.list(assertHostPath(path)),
-    writeText:async(path,content)=>commandFs.writeText(assertHostPath(path),content),version:async path=>commandFs.version(assertHostPath(path)),
+    writeText:async(path,content,options)=>commandFs.writeText(assertHostPath(path),content,options),version:async path=>commandFs.version(assertHostPath(path)),
   };
   // File access and held commands both need bash in the sandbox, so a world without it is refused here.
   const probe=await launch({argv:["/usr/bin/bash","-c",":"],cwd:workspace,timeoutMs:5000});
   if(probe.exitCode!==0 || probe.timedOut)unavailable("bubblewrap namespace preflight failed: "+probe.stderr.slice(0,500));
   return {worldId,kind:"linux-bubblewrap",metadata:{containment:"linux-child-process-namespaces",network:"denied",workspace:basename(workspace),binarySha256:proof.binarySha256,resourceLimits:"wall-time-and-output-only"},fileSystem,
-    process:{exec:(spec,execOptions)=>launch(spec,execOptions?.signal,true)},async dispose(){if(disposed)return;disposed=true;for(const proc of live){try{proc.kill("SIGKILL");}catch{}}await Promise.all([...live].map(proc=>proc.exited));}};
+    process:{exec:(spec,execOptions)=>launch(spec,execOptions,true)},async dispose(){if(disposed)return;disposed=true;for(const proc of live){try{proc.kill("SIGKILL");}catch{}}await Promise.all([...live].map(proc=>proc.exited));}};
 }

@@ -12,14 +12,13 @@ export async function askBeforeSend(options: ExecOptions | undefined, timeoutMs:
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort = () => {};
   try {
-    return await Promise.race([
-      beforeSend().then(() => "send" as const),
-      new Promise<"aborted" | "timedOut">((resolve) => {
-        onAbort = () => resolve("aborted");
-        signal?.addEventListener("abort", onAbort, { once: true });
-        timer = setTimeout(() => resolve("timedOut"), timeoutMs);
-      }),
-    ]);
+    // Listening starts before the asking, which may itself abort.
+    const ended = new Promise<"aborted" | "timedOut">((resolve) => {
+      onAbort = () => resolve("aborted");
+      signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => resolve("timedOut"), timeoutMs);
+    });
+    return await Promise.race([ended, beforeSend().then(() => (signal?.aborted ? "aborted" as const : "send" as const))]);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);

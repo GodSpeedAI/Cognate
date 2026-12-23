@@ -234,7 +234,8 @@ export function wslExecutionWorld(options: WslWorldOptions): ExecutionWorldProvi
     const timeoutMs = spec.timeoutMs ?? options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     const s = await checkout();
     try {
-      const answer = await askBeforeSend(o, timeoutMs);
+      const asked = await askBeforeSend(o, timeoutMs);
+    const answer = asked === "send" && o?.signal?.aborted ? "aborted" : asked;
       assertOpen();
       if (answer !== "send") { checkin(s, true); return { stdout: "", stderr: "", exitCode: -1, timedOut: answer === "timedOut" }; }
     } catch (error) { checkin(s, true); throw error; }
