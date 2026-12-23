@@ -3,10 +3,10 @@
 // `filesystem.*` contract, with no transport type crossing this boundary. Content travels as base64
 // inside the script, so it is binary-safe and bounded only by the world's own limits.
 import { createRootGuard, shellQuote } from "./posix.ts";
-import type { DirEntry, FileStat, FileSystemPort } from "./types.ts";
+import type { DirEntry, ExecOptions, FileStat, FileSystemPort, SendOptions } from "./types.ts";
 
 export interface ScriptResult { readonly stdout: string; readonly stderr: string; readonly exitCode: number }
-export type RunScript = (script: string, options?: { readonly signal?: AbortSignal }) => Promise<ScriptResult>;
+export type RunScript = (script: string, options?: ExecOptions) => Promise<ScriptResult>;
 
 const KIND: Record<string, FileStat["kind"]> = { f: "file", d: "directory" };
 
@@ -24,8 +24,8 @@ export function nanoseconds(secondsWithFraction: string | undefined): string {
 
 export function commandFileSystem(run: RunScript): FileSystemPort {
   const q = shellQuote;
-  const ok = async (script: string): Promise<string> => {
-    const r = await run(script);
+  const ok = async (script: string, options?: SendOptions): Promise<string> => {
+    const r = await run(script, options);
     if (r.exitCode !== 0) throw new Error(r.stderr.trim() || `command failed (exit ${r.exitCode})`);
     return r.stdout;
   };
@@ -65,10 +65,10 @@ export function commandFileSystem(run: RunScript): FileSystemPort {
       for (let i = 0; i + 1 < parts.length; i += 2) entries.push({ name: parts[i + 1]!, kind: (KIND[parts[i]!] ?? "other") as DirEntry["kind"] });
       return entries;
     },
-    async writeText(path, content) {
+    async writeText(path, content, options) {
       await guard.assertContained(path);
       const b64 = Buffer.from(content, "utf8").toString("base64");
-      await ok(`printf %s ${q(b64)} | base64 -d > ${q(path)}`);
+      await ok(`printf %s ${q(b64)} | base64 -d > ${q(path)}`, options);
     },
     async version(path) {
       return (await statOf(path))?.version;

@@ -63,7 +63,7 @@ describe("wsl provider specifics", () => {
   test("a relative or Windows-style root is rejected; disposal fails closed", async () => {
     const p = make();
     expect(() => p.fileSystem.resolve("relative/dir", "x")).toThrow(PathEscapeError);
-    expect(() => p.fileSystem.resolve("C:\\Users\\x", "y")).toThrow(PathEscapeError);
+    expect(() => p.fileSystem.resolve("C:\\Windows", "y")).toThrow(PathEscapeError);
     await p.dispose();
     await expect(p.process.exec({ argv: ["true"], cwd: "/" })).rejects.toThrow(WorldUnavailableError);
     await expect(p.fileSystem.readText("/etc/hostname")).rejects.toThrow(WorldUnavailableError);
@@ -132,6 +132,27 @@ describe("wsl session pool", () => {
       const rs = await Promise.all([1, 2, 3, 4].map((n) => p.process.exec({ argv: ["sh", "-c", `sleep 0.5; printf %s ${n}`], cwd: root })));
       expect(rs.map((r) => r.stdout)).toEqual(["1", "2", "3", "4"]);
       expect(Date.now() - started).toBeLessThan(1900); // parallel, not 4 x 0.5s
+    } finally { await p.dispose(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  test("a command or a write taken back while waiting for a session is never sent", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wsl-ask-"));
+    const p = make();
+    try {
+      const argv = ["sh", "-c", "echo ran > marker"];
+      const no = async () => { throw new Error("no longer allowed"); };
+      await expect(p.process.exec({ argv, cwd: root }, { beforeSend: no })).rejects.toThrow("no longer allowed");
+      await expect(p.fileSystem.writeText(join(root, "marker"), "written", { beforeSend: no })).rejects.toThrow("no longer allowed");
+      // Stopped or out of time while the answer is awaited: a yes after that sends nothing.
+      let yes = () => {};
+      const beforeSend = () => new Promise<void>((resolve) => { yes = resolve; });
+      const stop = new AbortController();
+      setTimeout(() => stop.abort(), 50);
+      expect(await p.process.exec({ argv, cwd: root }, { signal: stop.signal, beforeSend })).toMatchObject({ exitCode: -1, timedOut: false });
+      yes();
+      expect(await p.process.exec({ argv, cwd: root, timeoutMs: 50 }, { beforeSend })).toMatchObject({ exitCode: -1, timedOut: true });
+      yes();
+      expect((await p.process.exec({ argv: ["ls", "-A"], cwd: root }, { beforeSend: async () => {} })).stdout).toBe("");
     } finally { await p.dispose(); await rm(root, { recursive: true, force: true }); }
   });
 });

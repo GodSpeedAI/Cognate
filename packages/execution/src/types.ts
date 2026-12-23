@@ -124,7 +124,16 @@ export interface ContainmentShowing {
   readonly evidenceEligible: boolean;
 }
 
-export interface ExecOptions {
+export interface SendOptions {
+  /**
+   * Awaited by a provider that first has to wait (for a connection, a reconnect) once that wait is over,
+   * last thing before the command or the write leaves. A rejection means nothing is sent, and the call
+   * rejects with it. Permission given before the wait may no longer hold after it.
+   */
+  readonly beforeSend?: () => Promise<void>;
+}
+
+export interface ExecOptions extends SendOptions {
   /** Aborted when the invoking run is cancelled; a provider must terminate the process. */
   readonly signal?: AbortSignal;
 }
@@ -139,7 +148,7 @@ export interface FileSystemPort {
   exists(path: string): Promise<boolean>;
   readText(path: string): Promise<string>;
   list(path: string): Promise<readonly DirEntry[]>;
-  writeText(path: string, content: string): Promise<void>;
+  writeText(path: string, content: string, options?: SendOptions): Promise<void>;
   /**
    * Optional: the fully symlink-resolved path of `path`, or `undefined` when it does not exist (or is a dangling link).
    * Providers whose paths can traverse symlinks implement it so callers that must not follow links (`program.run`) can verify.

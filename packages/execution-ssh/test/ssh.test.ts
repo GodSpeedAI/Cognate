@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile, readFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createHmac, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -77,6 +77,54 @@ describe("ssh provider specifics", () => {
     expect((await w.process.exec({ argv: ["printf", "ok"], cwd: "/tmp" })).stdout).toBe("ok");
     const wRevoked = world(base(f, { worldId: "r", hostKeys: { knownHosts: `@revoked ${plain}`, fingerprints: [f.fingerprint] } }));
     await expect(wRevoked.process.exec({ argv: ["true"], cwd: "/tmp" })).rejects.toThrow(HostKeyMismatchError);
+  });
+
+  test("stopping works although the host does not open the channel, and a channel opened later is closed", async () => {
+    let openLate = () => {};
+    const f = await fx({ users: { dev: { password: PASSWORD } }, onSession: (open) => { openLate = open; } });
+    const root = await dir();
+    const w = world(base(f));
+    expect(await w.process.exec({ argv: ["sleep", "30"], cwd: root, timeoutMs: 100 })).toMatchObject({ exitCode: -1, timedOut: true });
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(), 200);
+    expect(await w.process.exec({ argv: ["sleep", "30"], cwd: root }, { signal: stop.signal })).toMatchObject({ exitCode: -1, timedOut: false });
+    openLate();
+    for (let i = 0; i < 100 && (f.stats.execs === 0 || f.stats.liveExecs > 0); i++) await Bun.sleep(50);
+    expect(f.stats).toMatchObject({ execs: 1, liveExecs: 0 });
+  }, 20_000);
+
+  test("a command taken back while the connection was being made is never sent", async () => {
+    const f = await fx();
+    const root = await dir();
+    const argv = ["sh", "-c", "echo ran > marker"];
+    const refused = world(base(f));
+    let asked = 0;
+    await expect(refused.process.exec({ argv, cwd: root }, { beforeSend: async () => { asked++; throw new Error("no longer allowed"); } })).rejects.toThrow("no longer allowed");
+    expect(asked).toBe(1);
+    const aborted = world(base(f, { worldId: "aborted" }));
+    const stop = new AbortController();
+    const sent = aborted.process.exec({ argv, cwd: root }, { signal: stop.signal });
+    stop.abort();
+    expect(await sent).toMatchObject({ exitCode: -1, timedOut: false });
+    // Stopping and the time limit also hold while the answer is still awaited, and a late yes sends nothing.
+    let yes = () => {};
+    const beforeSend = () => new Promise<void>((resolve) => { yes = resolve; });
+    const halt = new AbortController();
+    const waiting = aborted.process.exec({ argv, cwd: root }, { signal: halt.signal, beforeSend });
+    setTimeout(() => halt.abort(), 50);
+    expect(await waiting).toMatchObject({ timedOut: false });
+    yes();
+    expect(await aborted.process.exec({ argv, cwd: root, timeoutMs: 50 }, { beforeSend })).toMatchObject({ timedOut: true });
+    yes();
+    await Bun.sleep(50);
+    // A write asks as well.
+    writeFileSync(join(root, "kept.txt"), "kept");
+    await expect(aborted.fileSystem.writeText(join(root, "kept.txt"), "lost", { beforeSend: async () => { throw new Error("no longer allowed"); } })).rejects.toThrow("no longer allowed");
+    // The connection closing while asking ends the write instead of leaving it waiting.
+    await expect(aborted.fileSystem.writeText(join(root, "kept.txt"), "lost", { beforeSend: () => aborted.dispose() })).rejects.toThrow("the connection closed");
+    expect(readFileSync(join(root, "kept.txt"), "utf8")).toBe("kept");
+    expect(f.stats.execs).toBe(0);
+    expect(existsSync(join(root, "marker"))).toBe(false);
   });
 
   test("public-key auth works; a wrong password fails closed without leaking it", async () => {

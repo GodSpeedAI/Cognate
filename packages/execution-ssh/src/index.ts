@@ -11,8 +11,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { Client } from "ssh2";
 import type { ClientChannel, ConnectConfig, SFTPWrapper } from "ssh2";
-import { PathEscapeError, WorldUnavailableError, createRootGuard, shellQuote, supervisedExecScript } from "@godspeedai/cognate-execution";
-import type { DirEntry, ExecResult, ExecSpec, ExecutionWorldProvider, FileStat } from "@godspeedai/cognate-execution";
+import { PathEscapeError, WorldUnavailableError, askBeforeSend, createRootGuard, shellQuote, supervisedExecScript } from "@godspeedai/cognate-execution";
+import type { DirEntry, ExecOptions, ExecResult, ExecSpec, ExecutionWorldProvider, FileStat, SendOptions } from "@godspeedai/cognate-execution";
 import { checkKnownHosts, fingerprintOf, policyIsEmpty, verifyHostKey } from "./hostKeys.ts";
 import type { HostKeyPolicy } from "./hostKeys.ts";
 
@@ -50,6 +50,8 @@ export class HostKeyMismatchError extends WorldUnavailableError {
   }
 }
 
+/** How long a stopped command's channel may still take to open before the caller gets its answer. */
+const OPEN_GRACE_MS = 2_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT = 10 * 1024 * 1024;
 const NO_SUCH_FILE = 2;
@@ -203,38 +205,54 @@ export function sshExecutionWorld(options: SshWorldOptions): ExecutionWorldProvi
   // stat, doubling file-operation latency and adding a remote command to every read (DEBT-026).
   const versionOf = (st: { size: number; mtime: number }) => `${st.mtime}:${st.size}`;
 
-  async function exec(spec: ExecSpec, o?: { readonly signal?: AbortSignal }): Promise<ExecResult> {
+  async function exec(spec: ExecSpec, o?: ExecOptions): Promise<ExecResult> {
     const client = await getClient();
     const command = `exec sh -c ${shellQuote(supervisedExecScript(spec.argv, spec.cwd, spec.env))}`;
+    const timeoutMs = spec.timeoutMs ?? options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+    // The connection may have taken a while: whoever asked can still take the command back.
+    const asked = await askBeforeSend(o, timeoutMs);
+    const answer = asked === "send" && o?.signal?.aborted ? "aborted" : asked;
+    if (answer !== "send") return { stdout: "", stderr: "", exitCode: -1, timedOut: answer === "timedOut" };
     return new Promise<ExecResult>((resolve, reject) => {
       let timedOut = false;
       let stream: ClientChannel | undefined;
       let settled = false;
+      let unanswered: ReturnType<typeof setTimeout> | undefined;
       const out: Buffer[] = []; const err: Buffer[] = [];
       let outSize = 0; let errSize = 0;
       const kill = () => {
-        if (!stream) return;
+        if (!stream) {
+          // Not open yet. It is ended as soon as it is; a host that never answers does not keep the caller.
+          unanswered ??= setTimeout(() => finish({ stdout: "", stderr: "", exitCode: -1, timedOut }), OPEN_GRACE_MS);
+          return;
+        }
         // TERM reaches the supervisor (which ends the command's process group); closing the channel
         // is the fallback for servers that ignore signal requests: stdin EOF triggers the same cleanup.
         try { stream.signal("TERM"); } catch { /* server may ignore signals */ }
         try { stream.close(); } catch { /* already closed */ }
       };
-      const timer = setTimeout(() => { timedOut = true; kill(); }, spec.timeoutMs ?? options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS);
+      const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
       const onAbort = () => kill();
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true; clearTimeout(timer); clearTimeout(unanswered); o?.signal?.removeEventListener("abort", onAbort);
+        reject(error);
+      };
       const finish = (r: ExecResult) => {
         if (settled) return;
-        settled = true; clearTimeout(timer); o?.signal?.removeEventListener("abort", onAbort);
-        if (stream) channels.delete(stream);
+        settled = true; clearTimeout(timer); clearTimeout(unanswered); o?.signal?.removeEventListener("abort", onAbort);
         resolve(r);
       };
-      client.exec(command, { pty: false }, (e, s) => {
-        if (e) { clearTimeout(timer); reject(new WorldUnavailableError(worldId, `exec failed: ${e.message}`)); return; }
+      o?.signal?.addEventListener("abort", onAbort, { once: true });
+      try { client.exec(command, { pty: false }, (e, s) => {
+        if (e) return fail(new WorldUnavailableError(worldId, `exec failed: ${e.message}`));
         stream = s; channels.add(s);
         s.on("data", (d: Buffer) => { if (outSize < maxOut) { out.push(d); outSize += d.length; } });
         s.stderr.on("data", (d: Buffer) => { if (errSize < maxOut) { err.push(d); errSize += d.length; } });
+        s.on("close", () => channels.delete(s));
         s.on("close", (code: number | null) => finish({ stdout: Buffer.concat(out).subarray(0, maxOut).toString("utf8"), stderr: Buffer.concat(err).subarray(0, maxOut).toString("utf8"), exitCode: code ?? -1, timedOut }));
-        if (o?.signal?.aborted) kill(); else o?.signal?.addEventListener("abort", onAbort, { once: true });
-      });
+        if (settled || timedOut || o?.signal?.aborted) kill();
+      }); } catch (error) { fail(new WorldUnavailableError(worldId, `exec failed: ${(error as Error).message}`)); } // closed meanwhile
     });
   }
 
@@ -267,11 +285,14 @@ export function sshExecutionWorld(options: SshWorldOptions): ExecutionWorldProvi
           .filter((e) => e.filename !== "." && e.filename !== "..")
           .map((e) => ({ name: e.filename, kind: kindOf(e.attrs) })));
       },
-      async writeText(path, content) {
+      async writeText(path, content, o?: SendOptions) {
         await guard.assertContained(path);
         if (disposed) closed();
         // Writes are not retried: a half-completed write must surface, not repeat.
         const s = await getSftp();
+        await o?.beforeSend?.();
+        // A closed session drops a write without an answer, so one that closed while asking is refused here.
+        if (disposed || sftp !== s) throw new WorldUnavailableError(worldId, "the connection closed before the write was sent");
         await call<void>((cb) => s.writeFile(path, Buffer.from(content, "utf8"), cb as never));
       },
     },
