@@ -1,6 +1,6 @@
 {
   "name": "@godspeedai/cognate-realitytrace",
-  "version": "0.28.7",
+  "version": "0.28.8",
   "description": "Observation port, committed-outbox delivery, receipts, strict gating, and the SXR CLI adapter (spec §20). RealityTrace stays unchanged.",
   "type": "module",
   "license": "Apache-2.0",
