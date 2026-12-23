@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.7](https://github.com/GodSpeedAI/Cognate/compare/cognate-profile-harness-v0.28.6...cognate-profile-harness-v0.28.7) (2026-12-23)
+
+
+### Miscellaneous Chores
+
+* **cognate-profile-harness:** Synchronize cognate SDK packages versions
+
 ## [0.28.6](https://github.com/GodSpeedAI/Cognate/compare/cognate-profile-harness-v0.28.5...cognate-profile-harness-v0.28.6) (2026-12-20)
 
 
