@@ -349,6 +349,8 @@ function throwServiceError(e: unknown): never {
 /** Race a unary call against the handler's deadline signal (spec §32); the signal is set up by the transport. */
 function withDeadline<T>(context: HandlerContext, work: Promise<T>): Promise<T> {
   if (context.signal.aborted) {
+    // The work is under way with nobody left to answer: its failure must not end the process as an unhandled rejection.
+    work.catch(() => {});
     return Promise.reject(new ConnectError("deadline exceeded", Code.DeadlineExceeded));
   }
   return new Promise<T>((resolve, reject) => {
