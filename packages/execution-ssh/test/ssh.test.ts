@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile, readFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createHmac, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -90,8 +90,23 @@ describe("ssh provider specifics", () => {
     const aborted = world(base(f, { worldId: "aborted" }));
     const stop = new AbortController();
     const sent = aborted.process.exec({ argv, cwd: root }, { signal: stop.signal });
-    stop.abort(new Error("stopped while connecting"));
-    await expect(sent).rejects.toThrow("stopped while connecting");
+    stop.abort();
+    expect(await sent).toMatchObject({ exitCode: -1, timedOut: false });
+    // Stopping and the time limit also hold while the answer is still awaited, and a late yes sends nothing.
+    let yes = () => {};
+    const beforeSend = () => new Promise<void>((resolve) => { yes = resolve; });
+    const halt = new AbortController();
+    const waiting = aborted.process.exec({ argv, cwd: root }, { signal: halt.signal, beforeSend });
+    setTimeout(() => halt.abort(), 50);
+    expect(await waiting).toMatchObject({ timedOut: false });
+    yes();
+    expect(await aborted.process.exec({ argv, cwd: root, timeoutMs: 50 }, { beforeSend })).toMatchObject({ timedOut: true });
+    yes();
+    await Bun.sleep(50);
+    // A write asks as well.
+    writeFileSync(join(root, "kept.txt"), "kept");
+    await expect(aborted.fileSystem.writeText(join(root, "kept.txt"), "lost", { beforeSend: async () => { throw new Error("no longer allowed"); } })).rejects.toThrow("no longer allowed");
+    expect(readFileSync(join(root, "kept.txt"), "utf8")).toBe("kept");
     expect(f.stats.execs).toBe(0);
     expect(existsSync(join(root, "marker"))).toBe(false);
   });

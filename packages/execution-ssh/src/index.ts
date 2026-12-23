@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { Client } from "ssh2";
 import type { ClientChannel, ConnectConfig, SFTPWrapper } from "ssh2";
 import { PathEscapeError, WorldUnavailableError, createRootGuard, shellQuote, supervisedExecScript } from "@godspeedai/cognate-execution";
-import type { DirEntry, ExecOptions, ExecResult, ExecSpec, ExecutionWorldProvider, FileStat } from "@godspeedai/cognate-execution";
+import type { DirEntry, ExecOptions, ExecResult, ExecSpec, ExecutionWorldProvider, FileStat, SendOptions } from "@godspeedai/cognate-execution";
 import { checkKnownHosts, fingerprintOf, policyIsEmpty, verifyHostKey } from "./hostKeys.ts";
 import type { HostKeyPolicy } from "./hostKeys.ts";
 
@@ -206,16 +206,16 @@ export function sshExecutionWorld(options: SshWorldOptions): ExecutionWorldProvi
   async function exec(spec: ExecSpec, o?: ExecOptions): Promise<ExecResult> {
     const client = await getClient();
     const command = `exec sh -c ${shellQuote(supervisedExecScript(spec.argv, spec.cwd, spec.env))}`;
-    // The connection may have taken a while: whoever asked can still take the command back.
-    await o?.beforeSend?.();
-    o?.signal?.throwIfAborted();
     return new Promise<ExecResult>((resolve, reject) => {
       let timedOut = false;
       let stream: ClientChannel | undefined;
       let settled = false;
       const out: Buffer[] = []; const err: Buffer[] = [];
       let outSize = 0; let errSize = 0;
+      let sent = false;
       const kill = () => {
+        // Stopped or out of time while still being asked: there is nothing to end, and nothing will be sent.
+        if (!sent) return finish({ stdout: "", stderr: "", exitCode: -1, timedOut });
         if (!stream) return;
         // TERM reaches the supervisor (which ends the command's process group); closing the channel
         // is the fallback for servers that ignore signal requests: stdin EOF triggers the same cleanup.
@@ -224,20 +224,30 @@ export function sshExecutionWorld(options: SshWorldOptions): ExecutionWorldProvi
       };
       const timer = setTimeout(() => { timedOut = true; kill(); }, spec.timeoutMs ?? options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS);
       const onAbort = () => kill();
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true; clearTimeout(timer); o?.signal?.removeEventListener("abort", onAbort);
+        reject(error);
+      };
       const finish = (r: ExecResult) => {
         if (settled) return;
         settled = true; clearTimeout(timer); o?.signal?.removeEventListener("abort", onAbort);
         if (stream) channels.delete(stream);
         resolve(r);
       };
-      client.exec(command, { pty: false }, (e, s) => {
-        if (e) { clearTimeout(timer); reject(new WorldUnavailableError(worldId, `exec failed: ${e.message}`)); return; }
+      if (o?.signal?.aborted) return kill();
+      o?.signal?.addEventListener("abort", onAbort, { once: true });
+      const send = () => { if (settled) return; sent = true; client.exec(command, { pty: false }, (e, s) => {
+        if (e) return fail(new WorldUnavailableError(worldId, `exec failed: ${e.message}`));
         stream = s; channels.add(s);
         s.on("data", (d: Buffer) => { if (outSize < maxOut) { out.push(d); outSize += d.length; } });
         s.stderr.on("data", (d: Buffer) => { if (errSize < maxOut) { err.push(d); errSize += d.length; } });
         s.on("close", (code: number | null) => finish({ stdout: Buffer.concat(out).subarray(0, maxOut).toString("utf8"), stderr: Buffer.concat(err).subarray(0, maxOut).toString("utf8"), exitCode: code ?? -1, timedOut }));
-        if (o?.signal?.aborted) kill(); else o?.signal?.addEventListener("abort", onAbort, { once: true });
-      });
+        if (timedOut || o?.signal?.aborted) kill();
+      }); };
+      // The connection may have taken a while: whoever asked can still take the command back.
+      const ask = o?.beforeSend;
+      if (ask) Promise.resolve().then(ask).then(send).catch(fail); else send();
     });
   }
 
@@ -270,11 +280,12 @@ export function sshExecutionWorld(options: SshWorldOptions): ExecutionWorldProvi
           .filter((e) => e.filename !== "." && e.filename !== "..")
           .map((e) => ({ name: e.filename, kind: kindOf(e.attrs) })));
       },
-      async writeText(path, content) {
+      async writeText(path, content, o?: SendOptions) {
         await guard.assertContained(path);
         if (disposed) closed();
         // Writes are not retried: a half-completed write must surface, not repeat.
         const s = await getSftp();
+        await o?.beforeSend?.();
         await call<void>((cb) => s.writeFile(path, Buffer.from(content, "utf8"), cb as never));
       },
     },

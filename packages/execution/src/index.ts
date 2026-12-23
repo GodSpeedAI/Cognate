@@ -12,6 +12,7 @@ export type {
   ContainmentShowing,
   DirEntry,
   ExecOptions,
+  SendOptions,
   ExecResult,
   ExecSpec,
   ExecutionIdentity,
