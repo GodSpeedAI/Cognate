@@ -390,6 +390,9 @@ class ThreadSharedStateStore implements Readable<ThreadSharedState> {
   }
 }
 
+/** Answers of the service itself: asking again changes nothing. */
+const REFUSED: ReadonlySet<string> = new Set(["not_found", "permission_denied", "unauthenticated", "invalid_argument", "failed_precondition"]);
+
 class ProjectionStore implements Readable<readonly { readonly key: string; readonly value: Json }[] | undefined> {
   private readonly listeners = new Set<(value: readonly { readonly key: string; readonly value: Json }[] | undefined) => void>();
   private value: readonly { readonly key: string; readonly value: Json }[] | undefined;
@@ -399,6 +402,7 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
   private target = 0;
   /** A read loop is running; it goes on until it covers `target`, so a new event only has to raise that. */
   private reading = false;
+  private waiting = new AbortController();
   private text: string | undefined;
 
   constructor(
@@ -430,7 +434,14 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
 
   /** Stop in-flight convergence loops (engine shutdown); a later refresh starts a fresh one. */
   cancel(): void {
-    this.gen += 1;
+    this.supersede();
+  }
+
+  /** Ends the running loop, also while it waits: no timer of it outlives this. */
+  private supersede(): number {
+    this.waiting.abort();
+    this.waiting = new AbortController();
+    return ++this.gen;
   }
 
   /**
@@ -442,7 +453,7 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
    * stops the loop: the condition surfaces instead of spinning behind it.
    */
   private async readNow(): Promise<void> {
-    const gen = ++this.gen;
+    const gen = this.supersede();
     this.reading = true;
     let settled = Infinity;
     try {
@@ -465,13 +476,20 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
   /** Returns the target it stopped at. */
   private async readUntilCovered(gen: number): Promise<number> {
     let attempt = 0;
+    let failures = 0;
     let published = false;
     for (;;) {
       let read: Awaited<ReturnType<RuntimeService["readProjection"]>>;
       try {
         read = await this.service.readProjection(this.caller, { name: this.name });
-      } catch {
-        return this.target; // transient failure: keep the last published value; a later event or refresh() retries
+      } catch (error) {
+        // Keep the last published value. A refusal stands until an event or refresh() asks again. Anything else may be
+        // over in a moment, and nothing else would ask: a view whose first read failed would stay empty for good.
+        if (error instanceof ServiceError && REFUSED.has(error.code)) return this.target;
+        failures += 1;
+        await sleep(Math.min(5_000, 100 * 2 ** (Math.min(failures, 7) - 1)), this.waiting.signal);
+        if (gen !== this.gen) return this.target;
+        continue;
       }
       if (gen !== this.gen) return this.target;
       const checkpoint = read.checkpoint;
@@ -484,7 +502,7 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
       if (covered || nothingPending) return this.target;
       if (checkpoint?.status === "error") return this.target;
       attempt += 1;
-      await sleep(Math.min(500, 25 * 2 ** (Math.min(attempt, 5) - 1)));
+      await sleep(Math.min(500, 25 * 2 ** (Math.min(attempt, 5) - 1)), this.waiting.signal);
       if (gen !== this.gen) return this.target;
     }
   }
