@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.7](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-v0.28.6...cognate-execution-v0.28.7) (2026-12-23)
+
+
+### Bug Fixes
+
+* **execution-ssh:** ask once more after connecting, before anything is sent ([#170](https://github.com/GodSpeedAI/Cognate/issues/170)) ([48f8e88](https://github.com/GodSpeedAI/Cognate/commit/48f8e88ac2ed03e9949b259b335d253819165b5f))
+
 ## [0.28.6](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-v0.28.5...cognate-execution-v0.28.6) (2026-12-20)
 
 
