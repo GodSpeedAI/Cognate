@@ -390,6 +390,9 @@ class ThreadSharedStateStore implements Readable<ThreadSharedState> {
   }
 }
 
+/** Answers of the service itself: asking again changes nothing. */
+const REFUSED: ReadonlySet<string> = new Set(["not_found", "permission_denied", "unauthenticated", "invalid_argument", "failed_precondition"]);
+
 class ProjectionStore implements Readable<readonly { readonly key: string; readonly value: Json }[] | undefined> {
   private readonly listeners = new Set<(value: readonly { readonly key: string; readonly value: Json }[] | undefined) => void>();
   private value: readonly { readonly key: string; readonly value: Json }[] | undefined;
@@ -465,13 +468,20 @@ class ProjectionStore implements Readable<readonly { readonly key: string; reado
   /** Returns the target it stopped at. */
   private async readUntilCovered(gen: number): Promise<number> {
     let attempt = 0;
+    let failures = 0;
     let published = false;
     for (;;) {
       let read: Awaited<ReturnType<RuntimeService["readProjection"]>>;
       try {
         read = await this.service.readProjection(this.caller, { name: this.name });
-      } catch {
-        return this.target; // transient failure: keep the last published value; a later event or refresh() retries
+      } catch (error) {
+        // Keep the last published value. A refusal stands until an event or refresh() asks again. Anything else may be
+        // over in a moment, and nothing else would ask: a view whose first read failed would stay empty for good.
+        if (error instanceof ServiceError && REFUSED.has(error.code)) return this.target;
+        failures += 1;
+        await sleep(Math.min(5_000, 100 * 2 ** (Math.min(failures, 7) - 1)));
+        if (gen !== this.gen) return this.target;
+        continue;
       }
       if (gen !== this.gen) return this.target;
       const checkpoint = read.checkpoint;
