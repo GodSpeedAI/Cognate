@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.8](https://github.com/GodSpeedAI/Cognate/compare/cognate-client-v0.28.7...cognate-client-v0.28.8) (2026-12-23)
+
+
+### Bug Fixes
+
+* **client:** a view whose first read fails asks again ([#172](https://github.com/GodSpeedAI/Cognate/issues/172)) ([f4d026d](https://github.com/GodSpeedAI/Cognate/commit/f4d026d82a2ffce61139429e6ae5fad92964b9f0))
+
 ## [0.28.7](https://github.com/GodSpeedAI/Cognate/compare/cognate-client-v0.28.6...cognate-client-v0.28.7) (2026-12-23)
 
 
