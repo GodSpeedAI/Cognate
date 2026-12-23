@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.9](https://github.com/GodSpeedAI/Cognate/compare/cognate-protocol-connect-bun-v0.28.8...cognate-protocol-connect-bun-v0.28.9) (2026-12-23)
+
+
+### Bug Fixes
+
+* **protocol-connect:** a request that timed out cannot end the server ([#174](https://github.com/GodSpeedAI/Cognate/issues/174)) ([b862b4f](https://github.com/GodSpeedAI/Cognate/commit/b862b4f6afed97a493fc33392461b1f4d59efe56))
+
 ## [0.28.8](https://github.com/GodSpeedAI/Cognate/compare/cognate-protocol-connect-bun-v0.28.7...cognate-protocol-connect-bun-v0.28.8) (2026-12-23)
 
 

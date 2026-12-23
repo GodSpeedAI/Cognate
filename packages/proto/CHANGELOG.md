@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.9](https://github.com/GodSpeedAI/Cognate/compare/cognate-proto-v0.28.8...cognate-proto-v0.28.9) (2026-12-23)
+
+
+### Miscellaneous Chores
+
+* **cognate-proto:** Synchronize cognate SDK packages versions
+
 ## [0.28.8](https://github.com/GodSpeedAI/Cognate/compare/cognate-proto-v0.28.7...cognate-proto-v0.28.8) (2026-12-23)
 
 

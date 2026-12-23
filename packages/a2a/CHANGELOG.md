@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.9](https://github.com/GodSpeedAI/Cognate/compare/cognate-a2a-v0.28.8...cognate-a2a-v0.28.9) (2026-12-23)
+
+
+### Miscellaneous Chores
+
+* **cognate-a2a:** Synchronize cognate SDK packages versions
+
 ## [0.28.8](https://github.com/GodSpeedAI/Cognate/compare/cognate-a2a-v0.28.7...cognate-a2a-v0.28.8) (2026-12-23)
 
 
