@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.9](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-v0.28.8...cognate-execution-v0.28.9) (2026-12-23)
+
+
+### Miscellaneous Chores
+
+* **cognate-execution:** Synchronize cognate SDK packages versions
+
 ## [0.28.8](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-v0.28.7...cognate-execution-v0.28.8) (2026-12-23)
 
 
