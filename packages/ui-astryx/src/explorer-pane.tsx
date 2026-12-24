@@ -52,6 +52,7 @@ import {
   type ExplorerRow,
   type GitFileStatus,
   type OpenDocumentTab,
+  type PersistedExplorerState,
   type ResourceId,
 } from "./explorer-model.ts";
 import {
@@ -80,6 +81,17 @@ const VIRTUALIZE_THRESHOLD = 120;
 const OVERSCAN = 15;
 const FILTER_DEBOUNCE_MS = 120;
 const MAX_TABS = 24;
+
+// Hydration-aware reads. A never-notifying store gives useSyncExternalStore exactly the split the
+// browser-only values need: the server snapshot serves the server render and the first hydration
+// render, the client snapshot serves a client-only mount, and React re-reads once hydration is done.
+const subscribeNever = (): (() => void) => () => {};
+const readHydrated = (): boolean => true;
+const readUnhydrated = (): boolean => false;
+const readNoSavedState = (): PersistedExplorerState | undefined => undefined;
+// Stands in as the store's scope while a hydrating mount has not adopted the saved workspace yet.
+// Real scope keys always carry the `godspeed.explorer.v1:` prefix, so this never collides.
+const HOLDING_SCOPE = "godspeed.explorer.v1-holding";
 
 const isDirtyTab = (t: TabModel) => t.draft !== undefined && t.draft.text !== t.data?.text;
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -251,6 +263,12 @@ export interface ExplorerOpenRequest {
   readonly passage?: Passage | undefined;
 }
 
+export interface ExplorerReloadSignal {
+  readonly rootId: string;
+  readonly environmentId?: string | undefined;
+  readonly path: string;
+}
+
 export interface ExplorerPaneProps {
   readonly devicePane?: ReactNode;
   readonly deviceDirty?: boolean | undefined;
@@ -271,14 +289,20 @@ export interface ExplorerPaneProps {
   readonly onDiscuss?: ((question: string) => void) | undefined;
   /** Optional hook when operator clicks Edit on a read-only local workspace file (Workbench device edit). */
   readonly onEditReadOnlyLocal?:
-    | ((file: { readonly name: string; readonly path: string; readonly text: string }) => Promise<boolean>)
+    | ((file: {
+        readonly name: string;
+        readonly path: string;
+        readonly text: string;
+        readonly rootId: string;
+        readonly environmentId: string;
+      }) => Promise<boolean>)
     | undefined;
   /** Optional extra toolbar/empty-state buttons (e.g. "Open Folder", "Device Files"). */
   readonly headerActions?: ReactNode | undefined;
   /** Optional empty-state content when `roots` is empty. */
   readonly emptyState?: ReactNode | undefined;
-  /** Increment to trigger a reload of the currently active document (e.g. after external device save). */
-  readonly reloadSignal?: number | undefined;
+  /** Signal that an external save finished: names `{ rootId, environmentId?, path }` to reload/stale only that document (or a legacy counter for the active document). */
+  readonly reloadSignal?: ExplorerReloadSignal | number | undefined;
 }
 
 type InlineOp =
@@ -309,8 +333,8 @@ type DeleteConfirmState = {
   readonly path: string;
   readonly name: string;
   readonly kind: "file" | "directory" | "symlink";
-  /** A file's revision when the question was asked: the delete is conditional on it where the provider allows. */
-  readonly revision?: "pending" | "failed" | { readonly version?: string | undefined } | undefined;
+  /** A file's revision when the question was asked: conditional where supported, or "path-only" when declared by the provider. */
+  readonly revision?: "pending" | "failed" | "path-only" | { readonly version?: string | undefined } | undefined;
 };
 
 /** The one root an open request names: by environment when given, else the only root with that id. */
@@ -344,7 +368,11 @@ export function ExplorerPane({
     const browser = createBrowserDirectoryFs((id) => handles.current.get(id));
     return composeExplorerFs((root) => (handles.current.has(root.id) ? browser : hostFs));
   }, [hostFs]);
-  const canMount = typeof window !== "undefined" && "showDirectoryPicker" in window;
+  // The picker exists only in browsers that have it, but a hydrating mount must not show the button
+  // while it is still keeping the server markup: the server rendered none. `hydrated` is false on the
+  // server and through the first hydration render, true immediately for a client-only mount.
+  const hydrated = useSyncExternalStore(subscribeNever, readHydrated, readUnhydrated);
+  const canMount = hydrated && "showDirectoryPicker" in window;
   async function mountFolder() {
     // The result belongs to the workspace visit that asked for it: checked after every await, before anything is published.
     const ticket = store.ticket();
@@ -380,12 +408,30 @@ export function ExplorerPane({
     }
   }
   const storageKey = persistenceKey ? `godspeed.explorer.v1:${persistenceKey}` : undefined;
-  const restored = useMemo(() => (storageKey ? loadPersistedExplorerState(storageKey) : undefined), [storageKey]);
+  // The saved workspace joins the first render only when no server markup is kept: on the server and
+  // through the first hydration render the read answers nothing (the server had no storage), React
+  // re-reads the client snapshot right after hydration, and a client-only mount reads storage during
+  // its first render. The value is cached per key: getSnapshot must return the same reference until
+  // the key changes.
+  const savedRef = useRef<{ key: ScopeKey | null; value: PersistedExplorerState | undefined }>({ key: null, value: undefined });
+  const readSaved = useCallback((): PersistedExplorerState | undefined => {
+    if (savedRef.current.key !== storageKey) {
+      savedRef.current = { key: storageKey, value: storageKey ? loadPersistedExplorerState(storageKey) : undefined };
+    }
+    return savedRef.current.value;
+  }, [storageKey]);
+  const restored = useSyncExternalStore(subscribeNever, readSaved, readNoSavedState);
 
   // The one model of tabs, drafts, saves and listings. Every async result is an event addressed to the scope
   // that started it; nothing below writes that state any other way.
   const storeRef = useRef<WorkspaceStore | null>(null);
-  if (!storeRef.current) storeRef.current = new WorkspaceStore(storageKey, restored?.openTabs ?? [], { activeTabId: restored?.activeTabId, selectedId: restored?.selectedId });
+  if (!storeRef.current) {
+    // A mount that is keeping server markup starts on the holding scope: its saved workspace is
+    // adopted by the scope effect below after hydration, never during the render that must still
+    // match the server HTML. A client-only mount seeds the real scope here, without a flash.
+    const initial = !hydrated && storageKey !== undefined ? HOLDING_SCOPE : storageKey;
+    storeRef.current = new WorkspaceStore(initial, restored?.openTabs ?? [], { activeTabId: restored?.activeTabId, selectedId: restored?.selectedId });
+  }
   const store = storeRef.current;
   const model = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const scopeModel = model.scopes.get(model.active);
@@ -467,7 +513,9 @@ export function ExplorerPane({
   useEffect(() => {
     if (store.active === storageKey) return;
     const previousScope = store.active;
-    deviceByScope.current.set(previousScope, { folders: [...foldersRef.current], handles: new Map(handles.current) });
+    if (previousScope !== HOLDING_SCOPE) {
+      deviceByScope.current.set(previousScope, { folders: [...foldersRef.current], handles: new Map(handles.current) });
+    }
     loadedRootsRef.current = new Set();
     const next = storageKey ? loadPersistedExplorerState(storageKey) : undefined;
     store.dispatch({
@@ -581,9 +629,9 @@ export function ExplorerPane({
     [fs, store],
   );
 
-  // Lazy load roots only when the Files panel is visible
+  // Lazy load roots only when the Files panel is visible (and after hydration adopts the real scope)
   useEffect(() => {
-    if (!active) return;
+    if (!active || model.active === HOLDING_SCOPE) return;
     for (const root of roots) {
       const key = rootKeyOf(root.environmentId, root.id);
       if (loadedRootsRef.current.has(key)) continue;
@@ -605,7 +653,7 @@ export function ExplorerPane({
         }
       }
     }
-  }, [active, roots, loadDir, loadGitStatus]);
+  }, [active, model.active, roots, loadDir, loadGitStatus]);
 
   /** Read a document into its tab. The result is addressed to the scope and token that started the read. */
   const readTab = useCallback(
@@ -691,24 +739,49 @@ export function ExplorerPane({
     void openDocument(root, openRequest.path, true);
   }, [openRequest, active, roots, openDocument]);
 
-  // Reload active document when reloadSignal increments (e.g. after device edit save)
-  const lastReloadRef = useRef(reloadSignal ?? 0);
+  // Reload or mark stale when an external save completes (`reloadSignal`).
+  // A structured target `{ rootId, environmentId?, path }` marks matching tabs stale across all
+  // scopes and reloads only that open document in the active scope (never an unrelated workspace).
+  const lastReloadRef = useRef<ExplorerReloadSignal | number | undefined>(reloadSignal);
   useEffect(() => {
-    const sig = reloadSignal ?? 0;
-    if (sig === lastReloadRef.current) return;
-    lastReloadRef.current = sig;
-    if (!activeTabId) return;
-    const tab = openTabs.find((t) => t.id === activeTabId);
-    if (!tab) return;
-    const root = rootByKey.get(rootKeyOf(tab.environmentId, tab.rootId));
-    if (root) void openDocument(root, tab.path, true);
-  }, [reloadSignal, activeTabId, openTabs, rootByKey, openDocument]);
+    if (reloadSignal === lastReloadRef.current) return;
+    lastReloadRef.current = reloadSignal;
+    if (reloadSignal === undefined) return;
+    if (typeof reloadSignal === "number") {
+      if (!activeTabId) return;
+      const tab = openTabs.find((t) => t.id === activeTabId);
+      if (!tab) return;
+      const root = rootByKey.get(rootKeyOf(tab.environmentId, tab.rootId));
+      if (root) void openDocument(root, tab.path, true);
+      return;
+    }
+    store.dispatch({
+      t: "ExternalChanged",
+      scope: store.active,
+      environmentId: reloadSignal.environmentId,
+      rootId: reloadSignal.rootId,
+      path: reloadSignal.path,
+    });
+    const norm = normalizeRelPath(reloadSignal.path);
+    const root = resolveOpenRoot(roots, {
+      rootId: reloadSignal.rootId,
+      environmentId: reloadSignal.environmentId,
+      path: norm,
+    });
+    if (!root) return;
+    const id = makeResourceId(root.environmentId, root.id, norm);
+    const tab = openTabs.find((t) => t.id === id);
+    if (tab && !isDirtyTab(tab)) {
+      void readTab(root, tab.id, tab.path, store.active);
+    }
+  }, [reloadSignal, activeTabId, openTabs, roots, rootByKey, openDocument, readTab, store]);
 
-  // Ensure persisted active tab loads its content when shown
+  // Ensure persisted or stale active tab loads its content when shown (never clobbering a dirty draft)
   useEffect(() => {
     if (!active || !activeTabId) return;
     const tab = openTabs.find((t) => t.id === activeTabId);
-    if (!tab || tab.data || tab.loading || tab.error) return;
+    if (!tab || tab.loading || tab.error || tab.deleted) return;
+    if (tab.data && (!tab.stale || isDirtyTab(tab))) return;
     const root = rootByKey.get(rootKeyOf(tab.environmentId, tab.rootId));
     if (root) void openDocument(root, tab.path, true);
   }, [active, activeTabId, openTabs, rootByKey, openDocument]);
@@ -1213,18 +1286,29 @@ export function ExplorerPane({
   }, [inlineOp, inlineBusy, inlineValue, fs, loadDir, openDocument, beginMove, commitMove, abortMove, flashNotice, store]);
 
   /**
-   * Ask before deleting. A file's question is pinned to the revision read now, and the delete carries it: a provider
-   * that can delete conditionally refuses when the file was replaced since, so the confirmed file is the one removed.
+   * Ask before deleting. By default a file's question is pinned to its current revision (via `fs.revision` when
+   * provided, else `fs.read`), and the delete carries it so a provider refuses if the file changed since. When a
+   * provider explicitly declares `deleteByPath`, deletion proceeds by path without reading content and says so.
    */
   const askDelete = useCallback(
     (root: ExplorerRoot, path: string, kind: "file" | "directory" | "symlink") => {
-      const ask: DeleteConfirmState = { root, path, name: baseName(path), kind, revision: kind === "file" ? "pending" : undefined };
+      const pathOnly = kind === "file" && root.capabilities.deleteByPath === true;
+      const ask: DeleteConfirmState = {
+        root,
+        path,
+        name: baseName(path),
+        kind,
+        revision: kind !== "file" ? undefined : pathOnly ? "path-only" : "pending",
+      };
       setDeleteConfirm(ask);
-      if (kind !== "file") return;
+      if (kind !== "file" || pathOnly) return;
       const settle = (revision: DeleteConfirmState["revision"]) =>
         setDeleteConfirm((cur) => (cur === ask ? { ...ask, revision } : cur));
-      fs.read(root, path).then(
-        (c) => settle({ version: c.version }),
+      const probe = fs.revision
+        ? fs.revision(root, path).then((v) => (v !== undefined ? v : fs.read(root, path).then((c) => c.version)))
+        : fs.read(root, path).then((c) => c.version);
+      probe.then(
+        (version) => settle({ version }),
         () => settle("failed"),
       );
     },
@@ -1248,7 +1332,8 @@ export function ExplorerPane({
       // The delete applies to the documents open at the path now, not to one opened there while it settles.
       const insts = captureInstances(store.getSnapshot(), root.environmentId, root.id, path);
       try {
-        await fs.delete(root, path, kind, revision?.version);
+        const expectedVersion = revision === "path-only" || revision === undefined ? undefined : revision.version;
+        await fs.delete(root, path, kind, expectedVersion);
       } catch (err) {
         void loadDir(root, parentRelPath(path), ticket.scope);
         throw err;
@@ -1659,6 +1744,11 @@ export function ExplorerPane({
           <span>
             Delete {deleteConfirm.kind === "directory" ? "folder" : "file"} <strong>{deleteConfirm.name}</strong>?
             {deleteConfirm.revision === "failed" && " Its current revision could not be read, so it cannot be deleted from here."}
+            {deleteConfirm.revision === "path-only" && " Deletes by path without checking whether the file changed since."}
+            {deleteConfirm.kind === "file" &&
+              typeof deleteConfirm.revision === "object" &&
+              deleteConfirm.revision.version !== undefined &&
+              " Only this revision will be deleted."}
           </span>
           <div className="gxp-confirm-actions">
             <button
@@ -2172,6 +2262,8 @@ export function ExplorerPane({
                         name: activeTab.name,
                         path: activeTab.path,
                         text: activeTab.data?.text ?? "",
+                        rootId: activeTab.rootId,
+                        environmentId: activeTab.environmentId,
                       }),
                     ).then((ok) => {
                       if (ok) showDevice(true);

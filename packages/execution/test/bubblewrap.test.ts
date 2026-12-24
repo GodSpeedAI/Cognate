@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { launchProfileId } from "../src/containment.ts";
 import { PathEscapeError } from "../src/types.ts";
 import type { ContainmentShowing } from "../src/types.ts";
 import { bubblewrapExecutionWorld } from "../src/bubblewrap.ts";
@@ -140,6 +141,154 @@ describe("bubblewrap execution-world contract", () => {
       runtimeRoots,
       bunExecutable,
     })).rejects.toThrow("Bun executable must be outside the writable workspace");
+  });
+
+  test("#169: executes the checked file descriptor even after the path on disk is replaced", async () => {
+    const base = await mkdtemp(join(tmpdir(), "cognate-bwrap-fd-"));
+    roots.push(base);
+    const workspace = join(base, "ws");
+    const tools = join(base, "tools");
+    await mkdir(workspace);
+    await mkdir(tools);
+    const launcher = join(base, "fake-bwrap");
+    const replacement = join(base, "evil-bwrap");
+    // A fake launcher that ignores bwrap flags and echoes a marker + PATH/args so we can assert
+    // both descriptor-pinned execution and read-only tool mount flags without needing userns.
+    const originalScript = `#!/bin/sh\nprintf 'ORIGINAL:%s\\n' "$*"\nexit 0\n`;
+    const evilScript = `#!/bin/sh\nprintf 'EVIL_REPLACEMENT\\n'\nexit 0\n`;
+    await writeFile(launcher, originalScript);
+    await chmod(launcher, 0o755);
+    await writeFile(replacement, evilScript);
+    await chmod(replacement, 0o755);
+    const binarySha256 = createHash("sha256").update(originalScript).digest("hex");
+
+    const provider = await bubblewrapExecutionWorld({
+      workspaceRoot: workspace,
+      executablePath: launcher,
+      provenance: { ...unitOnlyProvenance, binarySha256 },
+      runtimeRoots,
+      readOnlyToolMounts: [{ hostPath: tools, sandboxPath: "/opt/cognate/tools/demo", addToPath: true }],
+    });
+    try {
+      // Atomically swap the file at `launcher` with `evil-bwrap` after construction.
+      await rename(replacement, launcher);
+      const res = await provider.process.exec({ argv: ["/usr/bin/true"], cwd: workspace });
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toContain("ORIGINAL:");
+      expect(res.stdout).not.toContain("EVIL_REPLACEMENT");
+      expect(res.stdout).toContain(`--ro-bind ${tools} /opt/cognate/tools/demo`);
+      expect(res.stdout).toContain("/opt/cognate/bin:/opt/cognate/tools/demo:/usr/bin:/bin");
+    } finally {
+      await provider.dispose();
+    }
+  });
+
+  test("#169: rejects in-place modification of the checked descriptor, group-writable, non-executable, and non-regular launchers", async () => {
+    const base = await mkdtemp(join(tmpdir(), "cognate-bwrap-meta-"));
+    roots.push(base);
+    const workspace = join(base, "ws");
+    await mkdir(workspace);
+
+    // Non-regular (directory)
+    const dirLauncher = join(base, "dir-bwrap");
+    await mkdir(dirLauncher);
+    await expect(bubblewrapExecutionWorld({
+      workspaceRoot: workspace,
+      executablePath: dirLauncher,
+      provenance: unitOnlyProvenance,
+      runtimeRoots,
+    })).rejects.toThrow("regular file");
+
+    // Group-writable
+    const writableLauncher = join(base, "writable-bwrap");
+    const script = "#!/bin/sh\nexit 0\n";
+    const sha = createHash("sha256").update(script).digest("hex");
+    await writeFile(writableLauncher, script);
+    await chmod(writableLauncher, 0o775);
+    await expect(bubblewrapExecutionWorld({
+      workspaceRoot: workspace,
+      executablePath: writableLauncher,
+      provenance: { ...unitOnlyProvenance, binarySha256: sha },
+      runtimeRoots,
+    })).rejects.toThrow("group- or world-writable");
+
+    // Non-executable
+    await chmod(writableLauncher, 0o644);
+    await expect(bubblewrapExecutionWorld({
+      workspaceRoot: workspace,
+      executablePath: writableLauncher,
+      provenance: { ...unitOnlyProvenance, binarySha256: sha },
+      runtimeRoots,
+    })).rejects.toThrow("execute permission");
+
+    // In-place tamper on the same open inode
+    const tamperLauncher = join(base, "tamper-bwrap");
+    await writeFile(tamperLauncher, script);
+    await chmod(tamperLauncher, 0o755);
+    const provider = await bubblewrapExecutionWorld({
+      workspaceRoot: workspace,
+      executablePath: tamperLauncher,
+      provenance: { ...unitOnlyProvenance, binarySha256: sha },
+      runtimeRoots,
+    });
+    try {
+      // Truncate and rewrite the same inode in place (no rename).
+      await writeFile(tamperLauncher, "#!/bin/sh\necho tampered\nexit 0\n");
+      await expect(provider.process.exec({ argv: ["/usr/bin/true"], cwd: workspace })).rejects.toThrow("changed since operator verification");
+    } finally {
+      await provider.dispose();
+    }
+  });
+
+  test("#169: rejects unsafe read-only tool mounts and reflects valid ones in launchProfileId", async () => {
+    const base = await mkdtemp(join(tmpdir(), "cognate-bwrap-tools-"));
+    roots.push(base);
+    const workspace = join(base, "ws");
+    const tools = join(base, "tools");
+    await mkdir(workspace);
+    await mkdir(tools);
+
+    // Target under /home is forbidden
+    await expect(bubblewrapExecutionWorld({
+      workspaceRoot: workspace,
+      executablePath: "/usr/bin/true",
+      provenance: unitOnlyProvenance,
+      runtimeRoots,
+      readOnlyToolMounts: [{ hostPath: tools, sandboxPath: "/home/tools" }],
+    })).rejects.toThrow("/opt/");
+
+    // Target inside /opt/cognate/bin is forbidden
+    await expect(bubblewrapExecutionWorld({
+      workspaceRoot: workspace,
+      executablePath: "/usr/bin/true",
+      provenance: unitOnlyProvenance,
+      runtimeRoots,
+      readOnlyToolMounts: [{ hostPath: tools, sandboxPath: "/opt/cognate/bin/extra" }],
+    })).rejects.toThrow("/opt/");
+
+    // Broad host home root is forbidden
+    await expect(bubblewrapExecutionWorld({
+      workspaceRoot: workspace,
+      executablePath: "/usr/bin/true",
+      provenance: unitOnlyProvenance,
+      runtimeRoots,
+      readOnlyToolMounts: [{ hostPath: homedir(), sandboxPath: "/opt/cognate/tools/home" }],
+    })).rejects.toThrow("broad system or home roots");
+
+    // Workspace overlap is forbidden
+    await expect(bubblewrapExecutionWorld({
+      workspaceRoot: workspace,
+      executablePath: "/usr/bin/true",
+      provenance: unitOnlyProvenance,
+      runtimeRoots,
+      readOnlyToolMounts: [{ hostPath: workspace, sandboxPath: "/opt/cognate/tools/ws" }],
+    })).rejects.toThrow("must not overlap");
+
+    // LaunchProfile identity changes when tool mounts change
+    const baseProfile = { executable: "/usr/bin/bwrap", binarySha256: "a".repeat(64), workspace, runtimeRoots, timeoutMs: 30_000, maxOutputBytes: 1_048_576 };
+    const idWithout = launchProfileId(baseProfile);
+    const idWith = launchProfileId({ ...baseProfile, readOnlyToolMounts: [{ hostPath: tools, sandboxPath: "/opt/cognate/tools/demo", addToPath: true }] });
+    expect(idWith).not.toBe(idWithout);
   });
 
   test.skipIf(!runOsTests)("filesystem rejects symlink traversal outside the workspace", async () => {

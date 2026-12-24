@@ -1,4 +1,4 @@
-export { ExplorerPane, type ExplorerOpenRequest, type ExplorerPaneProps } from "./explorer-pane.tsx";
+export { ExplorerPane, type ExplorerOpenRequest, type ExplorerPaneProps, type ExplorerReloadSignal } from "./explorer-pane.tsx";
 export {
   ancestorResourceIds,
   baseName,

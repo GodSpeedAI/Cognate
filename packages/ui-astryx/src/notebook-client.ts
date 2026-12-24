@@ -32,6 +32,19 @@ const warnOf = () => (e: BeforeUnloadEvent) => {
  */
 type Kept = { key: string; row: Row; lineage: readonly number[] };
 const unsent = new Map<string, Kept[]>();
+/** Live shelves holding adopted drafts, keyed by identity, so a closed ancestor's late ack reaches them. */
+const liveAdopters = new Map<string, Set<NotebookShelf>>();
+const trackAdopter = (shelf: NotebookShelf) => {
+  let set = liveAdopters.get(shelf.identity);
+  if (!set) liveAdopters.set(shelf.identity, (set = new Set()));
+  set.add(shelf);
+};
+const untrackAdopter = (shelf: NotebookShelf) => {
+  const set = liveAdopters.get(shelf.identity);
+  if (!set) return;
+  set.delete(shelf);
+  if (!set.size) liveAdopters.delete(shelf.identity);
+};
 const unsentWarn = warnOf();
 const syncUnsentWarning = () => {
   if (unsent.size) window.addEventListener("beforeunload", unsentWarn);
@@ -81,7 +94,7 @@ export class NotebookShelf {
   /** Stable across shelf instances: scope, endpoint and owner (or credential). Never contains the token itself. */
   readonly identity: string;
   /** Decided with the identity: only a shelf whose owner is evidenced may hand drafts on. */
-  private readonly canPark: boolean;
+  readonly canPark: boolean;
   private listeners = new Set<() => void>();
   /** This shelf's own page-exit warning: its lifetime follows this shelf's obligations, not any other shelf's. */
   private warn = warnOf();
@@ -165,6 +178,7 @@ export class NotebookShelf {
   close() {
     if (this.closed) return;
     this.closed = true;
+    untrackAdopter(this);
     this.keepUnsent();
     this.notify();
   }
@@ -189,18 +203,34 @@ export class NotebookShelf {
     return (unsent.get(this.identity) ?? []).filter((k) => k.key === key && k.lineage.includes(this.id));
   }
   /**
-   * Our own write landed after close, replacing revision `base`: a parked draft descended from it that is still
-   * based on `base` was typed on top of that write, so it is now based on the new revision.
+   * Our own write landed after close, replacing revision `base`: a parked or adopted draft descended from it
+   * that is still based on `base` was typed on top of that write, so it is now based on the new revision.
    */
   private rebase(key: string, base: number, version: number) {
     if (!this.closed) return;
     for (const k of this.descendants(key)) if (k.row.version === base) k.row.version = version;
+    for (const s of liveAdopters.get(this.identity) ?? []) {
+      if (s === this || s.closed || !s.inherited.get(key)?.includes(this.id)) continue;
+      const row = s.rows.get(key);
+      if (row && row.version === base) row.version = version;
+    }
   }
   /** A write in flight when this shelf closed landed after all: a descended draft with exactly that text is not unsent. */
   private settled(key: string, raw: string, version: number) {
     if (!this.closed) return;
     const done = new Set(this.descendants(key).filter((k) => k.row.raw === raw && k.row.version === version));
     if (done.size) setParked(this.identity, unsent.get(this.identity)!.filter((k) => !done.has(k)));
+    for (const s of [...(liveAdopters.get(this.identity) ?? [])]) {
+      if (s === this || s.closed || !s.inherited.get(key)?.includes(this.id)) continue;
+      const row = s.rows.get(key);
+      if (row && row.raw === raw && row.version === version && !s.depth.has(key) && !s.conflicts.has(key)) {
+        s.unacked.delete(key);
+        s.errors.delete(key);
+        s.inherited.delete(key);
+        if (!s.inherited.size) untrackAdopter(s);
+        s.notify();
+      }
+    }
   }
   /** Bring back drafts an earlier shelf with this identity could not send, as failed saves awaiting Retry. */
   private adoptUnsent() {
@@ -221,6 +251,7 @@ export class NotebookShelf {
       this.unacked.add(k.key);
       this.errors.set(k.key, k.row.name + " has changes that were not saved before the workspace changed. Retry to save them.");
     }
+    if (this.inherited.size) trackAdopter(this);
     setParked(this.identity, rest);
   }
   async load() {
@@ -337,6 +368,8 @@ export class NotebookShelf {
         this.rebase(key, base, server.version);
         if (row.raw === mine) {
           this.unacked.delete(key);
+          this.inherited.delete(key);
+          if (!this.inherited.size) untrackAdopter(this);
           this.settled(key, mine, server.version);
         }
         this.conflicts.delete(key);
@@ -368,6 +401,8 @@ export class NotebookShelf {
         this.rebase(key, base, row.version);
       } while (row.raw !== sent);
       this.unacked.delete(key);
+      this.inherited.delete(key);
+      if (!this.inherited.size) untrackAdopter(this);
       this.settled(key, sent, row.version);
     } catch (err) {
       if (err instanceof Closed) return;

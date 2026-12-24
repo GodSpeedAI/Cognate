@@ -1,13 +1,23 @@
 // Linux child-process containment behind the native execution-world ports. The host application
 // remains trusted. This provider is opt-in and never falls back to local execution.
-import { createHash,randomUUID } from "node:crypto";
-import { realpathSync,statSync } from "node:fs";
-import { readFile,readlink,realpath } from "node:fs/promises";
-import { basename,dirname,isAbsolute,relative,resolve,sep } from "node:path";
+import { randomUUID } from "node:crypto";
+import { realpathSync, statSync } from "node:fs";
+import { readFile, readlink, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { askBeforeSend } from "./ask.ts";
 import { commandFileSystem } from "./command.ts";
-import { assembleShowing,launchProfileId,noProcessShowing,observeContainment,type KernelReader,type ShowingBinding } from "./containment.ts";
-import { PathEscapeError,WorldUnavailableError,type ContainmentFact,type ContainmentShowing,type ExecOptions,type ExecResult,type ExecSpec,type ExecutionStatus,type ExecutionWorldProvider,type FileSystemPort } from "./types.ts";
+import { assembleShowing, launchProfileId, noProcessShowing, observeContainment, type KernelReader, type ShowingBinding } from "./containment.ts";
+import { openCheckedProgram, type CheckedProgram } from "./openProgram.ts";
+import { PathEscapeError, WorldUnavailableError, type ContainmentFact, type ContainmentShowing, type ExecOptions, type ExecResult, type ExecSpec, type ExecutionStatus, type ExecutionWorldProvider, type FileSystemPort } from "./types.ts";
+
+export interface BubblewrapReadOnlyMount {
+  readonly hostPath: string;
+  /** Target path inside the sandbox; must live under /opt/ and never overlap /opt/cognate/bin, /home, or /workspace. */
+  readonly sandboxPath: string;
+  /** When true, adds `sandboxPath` to the sandbox PATH. */
+  readonly addToPath?: boolean;
+}
 
 export interface BubblewrapExecutionWorldOptions {
   readonly worldId?:string;
@@ -19,6 +29,8 @@ export interface BubblewrapExecutionWorldOptions {
   readonly runtimeRoots:readonly string[];
   /** Optional regular Bun executable, exposed at /opt/cognate/bin/bun. No containing home is mounted. */
   readonly bunExecutable?:string;
+  /** Optional operator-configured read-only tool directories mounted under /opt/... (never /home or /workspace). */
+  readonly readOnlyToolMounts?:readonly BubblewrapReadOnlyMount[];
   readonly timeoutMs?:number;
   readonly maxOutputBytes?:number;
   /**
@@ -29,6 +41,7 @@ export interface BubblewrapExecutionWorldOptions {
   readonly onShowing?:(showing:ContainmentShowing)=>void;
 }
 const PUBLIC_ROOTS=new Set(["/usr/bin","/usr/lib","/usr/lib64","/bin","/lib","/lib64"]);
+const FORBIDDEN_TOOL_HOST_ROOTS=new Set(["/","/etc","/home","/root","/proc","/sys","/dev","/var","/run","/tmp"]);
 const ENVIRONMENT=new Set(["LANG","LC_ALL","TZ","TERM"]);
 /**
  * Holds a measured command inside the finished sandbox until the host has read the kernel's record of it. Without this the
@@ -46,10 +59,8 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
   const proof=options.provenance;
   if(!proof?.operatorVerified || proof.patchedCve202687766!==true || !/^[a-f0-9]{64}$/.test(proof.binarySha256))unavailable("bubblewrap requires operator-verified patched binary provenance and SHA-256");
   if(!Array.isArray(options.runtimeRoots) || options.runtimeRoots.length===0 || options.runtimeRoots.some(path=>!PUBLIC_ROOTS.has(path)))unavailable("Invalid runtime root: only explicit public executable/library directories are supported");
-  const executable=await realpath(options.executablePath);
   const workspace=await realpath(options.workspaceRoot);
   if(workspace==="/" || !statSync(workspace).isDirectory())unavailable("A dedicated workspace directory is required");
-  if(inside(workspace,executable))unavailable("bubblewrap launcher must be outside the writable workspace");
   const mounts: string[]=[];
   for(const root of [...new Set(options.runtimeRoots)]){
     let source:string;
@@ -61,15 +72,55 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
   const bunExecutable=options.bunExecutable ? await realpath(options.bunExecutable):undefined;
   if(bunExecutable && inside(workspace,bunExecutable))unavailable("Bun executable must be outside the writable workspace");
   if(bunExecutable && !statSync(bunExecutable).isFile())unavailable("Bun executable must be a regular file");
+  // Validate optional read-only tool directories: never whole home/system roots, never overlapping workspace,
+  // and always mounted strictly under /opt/... outside /opt/cognate/bin so /home and /workspace remain untouched.
+  const hostHome=await realpath(homedir()).catch(()=>homedir());
+  const normalizedToolMounts: {readonly hostPath:string;readonly sandboxPath:string;readonly addToPath:boolean}[]=[];
+  const seenSandboxPaths=new Set<string>();
+  for(const entry of options.readOnlyToolMounts ?? []){
+    if(!entry || typeof entry.hostPath!=="string" || !isAbsolute(entry.hostPath) || entry.hostPath.includes("\0"))
+      unavailable("Invalid read-only tool mount hostPath");
+    if(typeof entry.sandboxPath!=="string" || !entry.sandboxPath.startsWith("/") || entry.sandboxPath.includes("\0"))
+      unavailable("Invalid read-only tool mount sandboxPath");
+    const normSandbox=posix.normalize(entry.sandboxPath);
+    if(normSandbox!==entry.sandboxPath || normSandbox.endsWith("/") || !normSandbox.startsWith("/opt/") ||
+        normSandbox==="/opt/cognate/bin" || normSandbox.startsWith("/opt/cognate/bin/"))
+      unavailable("Read-only tool mounts must target a normalized path under /opt/ outside /opt/cognate/bin");
+    for(const prev of seenSandboxPaths){
+      if(inside(prev,normSandbox) || inside(normSandbox,prev))
+        unavailable("Read-only tool mount targets must not overlap");
+    }
+    const realHost=await realpath(entry.hostPath).catch(()=>unavailable(`Read-only tool mount hostPath does not exist: ${entry.hostPath}`));
+    if(FORBIDDEN_TOOL_HOST_ROOTS.has(realHost) || realHost===hostHome || !statSync(realHost).isDirectory())
+      unavailable("Read-only tool mount must be a specific directory outside broad system or home roots");
+    if(inside(realHost,workspace) || inside(workspace,realHost))
+      unavailable("Read-only tool mount and writable workspace must not overlap");
+    seenSandboxPaths.add(normSandbox);
+    const addToPath=Boolean(entry.addToPath);
+    normalizedToolMounts.push({hostPath:realHost,sandboxPath:normSandbox,addToPath});
+    mounts.push("--ro-bind",realHost,normSandbox);
+  }
   const timeoutMs=options.timeoutMs ?? 30_000;
   const outputLimit=options.maxOutputBytes ?? 1_048_576;
   if(!Number.isSafeInteger(timeoutMs) || timeoutMs<1 || timeoutMs>300_000 || !Number.isSafeInteger(outputLimit) || outputLimit<1024 || outputLimit>16_777_216)unavailable("Invalid process resource limits");
-  let disposed=false;
-  const live=new Set<ReturnType<typeof Bun.spawn>>();
-  const verifyBinary=async()=>{
-    const digest=createHash("sha256").update(await readFile(executable)).digest("hex");
-    if(digest!==proof.binarySha256)unavailable("bubblewrap executable changed since operator verification");
-  };
+  // Open the launcher executable once, check metadata and digest from that descriptor, and execute that same
+  // descriptor on every launch so path swaps between check and exec cannot substitute another binary.
+  let program:CheckedProgram;
+  try{
+    const preliminaryPath=await realpath(options.executablePath).catch(()=>undefined);
+    if(preliminaryPath && inside(workspace,preliminaryPath))unavailable("bubblewrap launcher must be outside the writable workspace");
+    program=await openCheckedProgram(options.executablePath,proof.binarySha256,worldId);
+  }catch(error){
+    throw error;
+  }
+  let handedOff=false;
+  try{
+    if(inside(workspace,program.canonicalPath))unavailable("bubblewrap launcher must be outside the writable workspace");
+    const executable=program.canonicalPath;
+    const sandboxPathEnv=["/opt/cognate/bin",...normalizedToolMounts.filter(m=>m.addToPath).map(m=>m.sandboxPath),"/usr/bin","/bin"].join(":");
+    let disposed=false;
+    const live=new Set<ReturnType<typeof Bun.spawn>>();
+    const verifyBinary=async()=>{await program.verify();};
   const toVirtual=(path:string):string=>{
     const absolute=resolve(path);
     if(inside(workspace,absolute))return "/workspace"+absolute.slice(workspace.length);
@@ -111,7 +162,7 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
     }
     return undefined;
   };
-  const profileId=launchProfileId({executable,binarySha256:proof.binarySha256,workspace,runtimeRoots:[...new Set(options.runtimeRoots)],bunExecutable,timeoutMs,maxOutputBytes:outputLimit});
+  const profileId=launchProfileId({executable,binarySha256:proof.binarySha256,workspace,runtimeRoots:[...new Set(options.runtimeRoots)],bunExecutable,...(normalizedToolMounts.length ? {readOnlyToolMounts:normalizedToolMounts} : {}),timeoutMs,maxOutputBytes:outputLimit});
   const deliver=(showing:ContainmentShowing)=>{try{options.onShowing?.(showing);}catch{}};
   // `measure` marks an execution the caller is measuring (process.exec), which carries a showing.
   // The preflight and the filesystem helper launches are provider plumbing, not measured executions.
@@ -124,10 +175,10 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
     for(const key of Object.keys(spec.env ?? {}))if(!ENVIRONMENT.has(key))unavailable(`Environment variable is not allowed: ${key}`);
     await verifyBinary();
     const cwd=assertHostPath(spec.cwd);
-    const args=[executable,"--unshare-all","--unshare-user","--disable-userns","--assert-userns-disabled","--new-session","--die-with-parent","--cap-drop","ALL","--clearenv",...mounts,
+    const args=[program.runPath,"--unshare-all","--unshare-user","--disable-userns","--assert-userns-disabled","--new-session","--die-with-parent","--cap-drop","ALL","--clearenv",...mounts,
       "--tmpfs","/tmp","--proc","/proc","--dev","/dev","--dir","/opt/cognate/bin",
       ...(bunExecutable ? ["--ro-bind",bunExecutable,"/opt/cognate/bin/bun"]:[]),
-      ...(spec.readOnlyWorkspace ? ["--ro-bind",workspace,"/workspace"] : ["--bind",workspace,"/workspace"]),"--chdir",cwd,"--setenv","PATH","/opt/cognate/bin:/usr/bin:/bin","--setenv","HOME","/nonexistent",
+      ...(spec.readOnlyWorkspace ? ["--ro-bind",workspace,"/workspace"] : ["--bind",workspace,"/workspace"]),"--chdir",cwd,"--setenv","PATH",measure ? sandboxPathEnv : "/opt/cognate/bin:/usr/bin:/bin","--setenv","HOME","/nonexistent",
       ...Object.entries(spec.env ?? {}).flatMap(([key,value])=>["--setenv",key,value]),"--",...(measure ? HELD_COMMAND : []),...spec.argv];
     const binding:ShowingBinding={executionId:randomUUID(),invocation:spec.invocation,world:{id:worldId,kind:"linux-bubblewrap"},providerName:"linux-bubblewrap",binarySha256:proof.binarySha256,profileId};
     const answer=await askBeforeSend(sendOptions,spec.timeoutMs===undefined ? timeoutMs:Math.min(timeoutMs,spec.timeoutMs));
@@ -191,6 +242,10 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
   // File access and held commands both need bash in the sandbox, so a world without it is refused here.
   const probe=await launch({argv:["/usr/bin/bash","-c",":"],cwd:workspace,timeoutMs:5000});
   if(probe.exitCode!==0 || probe.timedOut)unavailable("bubblewrap namespace preflight failed: "+probe.stderr.slice(0,500));
+  handedOff=true;
   return {worldId,kind:"linux-bubblewrap",metadata:{containment:"linux-child-process-namespaces",network:"denied",workspace:basename(workspace),binarySha256:proof.binarySha256,resourceLimits:"wall-time-and-output-only"},fileSystem,
-    process:{exec:(spec,execOptions)=>launch(spec,execOptions,true)},async dispose(){if(disposed)return;disposed=true;for(const proc of live){try{proc.kill("SIGKILL");}catch{}}await Promise.all([...live].map(proc=>proc.exited));}};
+    process:{exec:(spec,execOptions)=>launch(spec,execOptions,true)},async dispose(){if(disposed)return;disposed=true;for(const proc of live){try{proc.kill("SIGKILL");}catch{}}await Promise.all([...live].map(proc=>proc.exited));await program.close();}};
+  }finally{
+    if(!handedOff)await program.close();
+  }
 }

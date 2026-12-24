@@ -123,6 +123,7 @@ export type WorkspaceEvent =
   | (Addr & Tok & { t: "MoveCommitted"; environmentId: string; rootId: string; from: string; to: string })
   | (Addr & Tok & { t: "MoveAborted" })
   | (Addr & { t: "Deleted"; environmentId: string; rootId: string; path: string; insts: ReadonlySet<string> })
+  | (Addr & { t: "ExternalChanged"; environmentId?: string | undefined; rootId: string; path: string })
   | (Addr & { t: "Close"; ids: readonly ResourceId[] })
   | (Addr & { t: "Activate"; id: ResourceId | null })
   | (Addr & { t: "Select"; id: ResourceId | null })
@@ -462,6 +463,27 @@ export function reduce(m: WorkspaceModel, ev: WorkspaceEvent): WorkspaceModel {
           tabs: s.tabs.map((t) =>
             ev.insts.has(instKey(key, t)) ? { ...t, deleted: true, stale: true, read: undefined, loading: false } : unsure(t) ? { ...t, stale: true, read: undefined } : t,
           ),
+        });
+      }
+      return changed ? { ...m, scopes } : m;
+    }
+
+    case "ExternalChanged": {
+      // An external save changed one file on one root. Mark every open tab for that file across all
+      // scopes as stale (dropping any superseded in-flight read) without touching unsaved drafts or
+      // unrelated workspaces.
+      const p = normalizeRelPath(ev.path);
+      const scopes = new Map(m.scopes);
+      let changed = false;
+      for (const [key, s] of m.scopes) {
+        const hit = (t: TabModel) =>
+          t.rootId === ev.rootId && (!ev.environmentId || t.environmentId === ev.environmentId) && t.path === p;
+        const unsure = (t: TabModel) => hit(t) && (!t.stale || t.read !== undefined);
+        if (!s.tabs.some(unsure)) continue;
+        changed = true;
+        scopes.set(key, {
+          ...s,
+          tabs: s.tabs.map((t) => (unsure(t) ? { ...t, stale: true, read: undefined } : t)),
         });
       }
       return changed ? { ...m, scopes } : m;

@@ -57,7 +57,7 @@ export type {
 export { localExecutionWorld, resolveLocal } from "./local.ts";
 export type { LocalExecutionWorldOptions } from "./local.ts";
 export { bubblewrapExecutionWorld } from "./bubblewrap.ts";
-export type { BubblewrapExecutionWorldOptions } from "./bubblewrap.ts";
+export type { BubblewrapExecutionWorldOptions, BubblewrapReadOnlyMount } from "./bubblewrap.ts";
 
 export { assembleShowing, isEvidenceEligible, launchProfileId, noProcessShowing, observeContainment, showingScope } from "./containment.ts";
 export type { KernelReader, LaunchProfile, ShowingBinding } from "./containment.ts";
