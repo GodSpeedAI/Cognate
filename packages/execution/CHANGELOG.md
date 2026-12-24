@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.10](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-v0.28.9...cognate-execution-v0.28.10) (2026-12-24)
+
+
+### Bug Fixes
+
+* **ui-astryx,execution:** resolve [#149](https://github.com/GodSpeedAI/Cognate/issues/149), [#152](https://github.com/GodSpeedAI/Cognate/issues/152), [#155](https://github.com/GodSpeedAI/Cognate/issues/155), and [#169](https://github.com/GodSpeedAI/Cognate/issues/169) ([#177](https://github.com/GodSpeedAI/Cognate/issues/177)) ([b1701c0](https://github.com/GodSpeedAI/Cognate/commit/b1701c007f7a0928651961e9f18631fbb758c0dc))
+
 ## [0.28.9](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-v0.28.8...cognate-execution-v0.28.9) (2026-12-23)
 
 
