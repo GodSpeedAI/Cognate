@@ -511,9 +511,13 @@ export function composeExplorerFs(resolvePort: (root: ExplorerRoot) => ExplorerF
   return {
     list: (root, relPath) => portFor(root).list(root, relPath),
     read: (root, relPath) => portFor(root).read(root, relPath),
-    revision: (root, relPath) => {
+    revision: async (root, relPath) => {
       const p = portFor(root);
-      return p.revision ? p.revision(root, relPath) : p.read(root, relPath).then((c) => c.version);
+      if (p.revision) {
+        const rev = await p.revision(root, relPath);
+        if (rev !== undefined) return rev;
+      }
+      return (await p.read(root, relPath)).version;
     },
     createFile: (root, relPath, content) => {
       const p = portFor(root);

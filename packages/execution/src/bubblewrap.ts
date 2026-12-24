@@ -178,7 +178,7 @@ export async function bubblewrapExecutionWorld(options:BubblewrapExecutionWorldO
     const args=[program.runPath,"--unshare-all","--unshare-user","--disable-userns","--assert-userns-disabled","--new-session","--die-with-parent","--cap-drop","ALL","--clearenv",...mounts,
       "--tmpfs","/tmp","--proc","/proc","--dev","/dev","--dir","/opt/cognate/bin",
       ...(bunExecutable ? ["--ro-bind",bunExecutable,"/opt/cognate/bin/bun"]:[]),
-      ...(spec.readOnlyWorkspace ? ["--ro-bind",workspace,"/workspace"] : ["--bind",workspace,"/workspace"]),"--chdir",cwd,"--setenv","PATH",sandboxPathEnv,"--setenv","HOME","/nonexistent",
+      ...(spec.readOnlyWorkspace ? ["--ro-bind",workspace,"/workspace"] : ["--bind",workspace,"/workspace"]),"--chdir",cwd,"--setenv","PATH",measure ? sandboxPathEnv : "/opt/cognate/bin:/usr/bin:/bin","--setenv","HOME","/nonexistent",
       ...Object.entries(spec.env ?? {}).flatMap(([key,value])=>["--setenv",key,value]),"--",...(measure ? HELD_COMMAND : []),...spec.argv];
     const binding:ShowingBinding={executionId:randomUUID(),invocation:spec.invocation,world:{id:worldId,kind:"linux-bubblewrap"},providerName:"linux-bubblewrap",binarySha256:proof.binarySha256,profileId};
     const answer=await askBeforeSend(sendOptions,spec.timeoutMs===undefined ? timeoutMs:Math.min(timeoutMs,spec.timeoutMs));

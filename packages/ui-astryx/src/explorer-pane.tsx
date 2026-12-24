@@ -1304,7 +1304,9 @@ export function ExplorerPane({
       if (kind !== "file" || pathOnly) return;
       const settle = (revision: DeleteConfirmState["revision"]) =>
         setDeleteConfirm((cur) => (cur === ask ? { ...ask, revision } : cur));
-      const probe = fs.revision ? fs.revision(root, path) : fs.read(root, path).then((c) => c.version);
+      const probe = fs.revision
+        ? fs.revision(root, path).then((v) => (v !== undefined ? v : fs.read(root, path).then((c) => c.version)))
+        : fs.read(root, path).then((c) => c.version);
       probe.then(
         (version) => settle({ version }),
         () => settle("failed"),

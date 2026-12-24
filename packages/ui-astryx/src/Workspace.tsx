@@ -45,13 +45,32 @@ const initial = { x: 0, y: 0, z: 1 };
 // Recovery lasts for this page only. Never overwrite a newer revision on remount.
 type Pending = { book: Book; baseline: string | null; error: string; message: string };
 const pending = new Map<string, Pending>();
+// Cookie-only shelves (no principal/token) carry no cross-shelf owner evidence: scope their paused drafts to the
+// live shelf instance only so switching notebooks within one shelf keeps them, while closing/replacing the shelf
+// discards them and never leaks drafts across users.
+const shelfPending = new WeakMap<NotebookShelf, Map<string, Pending>>();
 // A book key means a different notebook on a different shelf. Recovery state is scoped to the shelf's authority
 // (scope, endpoint, principal fingerprint), so it survives a shelf being rebuilt but never crosses authorities.
-// A cookie-authenticated shelf without principal or token carries no owner evidence, so it never caches drafts here.
 const pendingKeyOf = (key: string, shelf?: NotebookShelf) => (shelf ? shelf.identity : "") + "\u0001" + key;
-const canKeepPending = (shelf?: NotebookShelf) => !shelf || shelf.canPark;
+const getPending = (key: string, shelf?: NotebookShelf): Pending | undefined =>
+  shelf && !shelf.canPark ? shelfPending.get(shelf)?.get(key) : pending.get(pendingKeyOf(key, shelf));
+const hasPending = (key: string, shelf?: NotebookShelf): boolean =>
+  shelf && !shelf.canPark ? Boolean(shelfPending.get(shelf)?.has(key)) : pending.has(pendingKeyOf(key, shelf));
+const setPending = (key: string, shelf: NotebookShelf | undefined, value: Pending): void => {
+  if (shelf && !shelf.canPark) {
+    let map = shelfPending.get(shelf);
+    if (!map) shelfPending.set(shelf, (map = new Map()));
+    map.set(key, value);
+    return;
+  }
+  pending.set(pendingKeyOf(key, shelf), value);
+};
+const deletePending = (key: string, shelf?: NotebookShelf): void => {
+  if (shelf && !shelf.canPark) shelfPending.get(shelf)?.delete(key);
+  else pending.delete(pendingKeyOf(key, shelf));
+};
 function read(key: string, shelf?:NotebookShelf): Pending {
-  const draft = canKeepPending(shelf) ? pending.get(pendingKeyOf(key, shelf)) : undefined;
+  const draft = getPending(key, shelf);
   if (draft) return draft;
   try {
     const baseline = (shelf ?? localStorage).getItem(key);
@@ -287,7 +306,7 @@ function useBook(key: string, shelf?: NotebookShelf) {
     current = useRef(book);
   const [message, status] = useState(start.message || start.error);
   const previous = useRef(start.baseline);
-  const [unsaved, setUnsaved] = useState(() => canKeepPending(shelf) && pending.has(pendingKey));
+  const [unsaved, setUnsaved] = useState(() => hasPending(key, shelf));
   useEffect(() => {
     if (!unsaved) return;
     function warn(event: BeforeUnloadEvent) {
@@ -459,7 +478,7 @@ function Workspace({
   const source = (i: Item) => sources.find((s) => s.id === i.text);
   function save(b: Book) {
     function pause(message: string) {
-      if (canKeepPending(shelf)) pending.set(pendingKey, { book: b, baseline: previous.current, error: start.error, message });
+      setPending(key, shelf, { book: b, baseline: previous.current, error: start.error, message });
       shared.setUnsaved(true);
       status(message);
     }
@@ -476,7 +495,7 @@ function Workspace({
       }
       (shelf ?? localStorage).setItem(key, serialized);
       previous.current = serialized;
-      pending.delete(pendingKey);
+      deletePending(key, shelf);
       shared.setUnsaved(false);
       status(shelf ? "" : "Saved locally");
     } catch {

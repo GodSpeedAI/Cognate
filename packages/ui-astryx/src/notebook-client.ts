@@ -223,10 +223,9 @@ export class NotebookShelf {
     for (const s of [...(liveAdopters.get(this.identity) ?? [])]) {
       if (s === this || s.closed || !s.inherited.get(key)?.includes(this.id)) continue;
       const row = s.rows.get(key);
-      if (row && row.raw === raw && row.version === version && !s.depth.has(key)) {
+      if (row && row.raw === raw && row.version === version && !s.depth.has(key) && !s.conflicts.has(key)) {
         s.unacked.delete(key);
         s.errors.delete(key);
-        s.conflicts.delete(key);
         s.inherited.delete(key);
         if (!s.inherited.size) untrackAdopter(s);
         s.notify();
