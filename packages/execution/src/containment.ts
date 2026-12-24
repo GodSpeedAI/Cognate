@@ -30,6 +30,7 @@ export interface LaunchProfile {
   readonly workspace: string;
   readonly runtimeRoots: readonly string[];
   readonly bunExecutable?: string;
+  readonly readOnlyToolMounts?: readonly { readonly hostPath: string; readonly sandboxPath: string; readonly addToPath?: boolean }[];
   readonly timeoutMs: number;
   readonly maxOutputBytes: number;
 }
@@ -46,12 +47,16 @@ export interface ShowingBinding {
 
 /** A stable identity for the effective launch profile, so a showing cannot be moved to another profile. */
 export function launchProfileId(profile: LaunchProfile): string {
+  const toolMounts = (profile.readOnlyToolMounts ?? [])
+    .map((m) => ({ hostPath: m.hostPath, sandboxPath: m.sandboxPath, addToPath: Boolean(m.addToPath) }))
+    .sort((a, b) => a.sandboxPath.localeCompare(b.sandboxPath) || a.hostPath.localeCompare(b.hostPath));
   const canonical = JSON.stringify({
     executable: profile.executable,
     binarySha256: profile.binarySha256,
     workspace: profile.workspace,
     runtimeRoots: [...profile.runtimeRoots].sort(),
     bunExecutable: profile.bunExecutable ?? null,
+    ...(toolMounts.length > 0 ? { readOnlyToolMounts: toolMounts } : {}),
     timeoutMs: profile.timeoutMs,
     maxOutputBytes: profile.maxOutputBytes,
   });

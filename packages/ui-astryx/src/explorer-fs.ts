@@ -24,6 +24,8 @@ export interface ExplorerListResult {
 export interface ExplorerFsPort {
   list(root: ExplorerRoot, relPath: string): Promise<ExplorerListResult>;
   read(root: ExplorerRoot, relPath: string): Promise<ExplorerFileContent>;
+  /** Optional revision probe for a file without reading its content, used before conditional delete. */
+  revision?(root: ExplorerRoot, relPath: string): Promise<string | undefined>;
   createFile?(root: ExplorerRoot, relPath: string, content?: string): Promise<void>;
   createDirectory?(root: ExplorerRoot, relPath: string): Promise<void>;
   rename?(root: ExplorerRoot, oldRelPath: string, newRelPath: string): Promise<void>;
@@ -509,6 +511,10 @@ export function composeExplorerFs(resolvePort: (root: ExplorerRoot) => ExplorerF
   return {
     list: (root, relPath) => portFor(root).list(root, relPath),
     read: (root, relPath) => portFor(root).read(root, relPath),
+    revision: (root, relPath) => {
+      const p = portFor(root);
+      return p.revision ? p.revision(root, relPath) : p.read(root, relPath).then((c) => c.version);
+    },
     createFile: (root, relPath, content) => {
       const p = portFor(root);
       if (!p.createFile) throw new Error("Creating files is not authorized in this workspace.");

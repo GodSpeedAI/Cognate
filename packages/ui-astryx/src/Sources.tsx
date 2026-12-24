@@ -230,6 +230,7 @@ type Doc = {
   attached?: boolean;
   raw?: string;
   revision?: string;
+  target?: { readonly rootId: string; readonly environmentId?: string | undefined; readonly path: string } | undefined;
 };
 async function read(file: File) {
   if (file.size > 2_000_000) throw Error("Choose a UTF-8 text file up to 2 MB.");
@@ -286,6 +287,9 @@ export function useDeviceFiles(
   const [saving, busy] = useState(false);
   const [wrap, toggle] = useState(true);
   const [changes, record] = useState<string[]>([]);
+  const [lastSaved, setLastSaved] = useState<
+    { readonly rootId: string; readonly environmentId?: string | undefined; readonly path: string } | undefined
+  >(undefined);
   const doc = docs.find((d) => d.id === current);
   const input = useRef<HTMLInputElement>(null);
   const picker =
@@ -334,7 +338,12 @@ export function useDeviceFiles(
     } else
       add({ id: h.sourceId ?? crypto.randomUUID(), name: h.name, text: p.source.body, passage: p, attached: true });
   }, [request]);
-  async function load(file: File, handle?: Handle, editing = false) {
+  async function load(
+    file: File,
+    handle?: Handle,
+    editing = false,
+    target?: { readonly rootId: string; readonly environmentId?: string | undefined; readonly path: string },
+  ) {
     try {
       const data = await read(file);
       add({
@@ -342,12 +351,23 @@ export function useDeviceFiles(
         ...data,
         ...(handle ? { handle } : {}),
         ...(editing ? { draft: data.text, editing: true } : {}),
+        ...(target ? { target } : {}),
       });
     } catch (e) {
       report((e as Error).message);
     }
   }
-  async function editFile(expected?: { name: string; text: string; id?: string }, editing = true) {
+  async function editFile(
+    expected?: {
+      name: string;
+      text: string;
+      id?: string;
+      rootId?: string | undefined;
+      environmentId?: string | undefined;
+      path?: string | undefined;
+    },
+    editing = true,
+  ) {
     if (!picker) return;
     try {
       const [h] = await picker.call(window);
@@ -357,11 +377,15 @@ export function useDeviceFiles(
           report("Different file or revision. Select the matching device file or open it separately.");
           return false;
         }
+        const target =
+          expected?.rootId && expected.path
+            ? { rootId: expected.rootId, ...(expected.environmentId ? { environmentId: expected.environmentId } : {}), path: expected.path }
+            : undefined;
         if (expected?.id) {
           const data = await read(f);
-          update(expected.id, { ...data, handle: h, editing: true, draft: data.text, attached: false });
+          update(expected.id, { ...data, handle: h, editing: true, draft: data.text, attached: false, ...(target ? { target } : {}) });
           report("");
-        } else await load(f, h, editing);
+        } else await load(f, h, editing, target);
         return true;
       }
     } catch (e) {
@@ -369,13 +393,17 @@ export function useDeviceFiles(
     }
   }
   async function save() {
-    if (!doc?.handle || doc.draft === undefined || doc.draft === doc.text || saving) return;
+    const savedDoc = doc;
+    if (!savedDoc?.handle || savedDoc.draft === undefined || savedDoc.draft === savedDoc.text || saving) return;
+    const handle = savedDoc.handle;
+    const draft = savedDoc.draft;
     busy(true);
     report("");
     try {
-      const after = await saveDeviceRevision(doc.handle, doc.raw, doc.draft);
-      update(doc.id, { ...after, draft: undefined, editing: false });
-      record((prev) => ["Saved " + doc.name + " · " + new Date().toLocaleTimeString(), ...prev]);
+      const after = await saveDeviceRevision(handle, savedDoc.raw, draft);
+      update(savedDoc.id, { ...after, draft: undefined, editing: false });
+      record((prev) => ["Saved " + savedDoc.name + " · " + new Date().toLocaleTimeString(), ...prev]);
+      if (savedDoc.target) setLastSaved({ ...savedDoc.target });
     } catch (e) {
       report(
         ["AbortError", "NotAllowedError"].includes((e as Error).name)
@@ -506,5 +534,5 @@ export function useDeviceFiles(
       )}
     </div>
   );
-  return { pane, changes, dirty, editFile, canEdit: !!picker, error };
+  return { pane, changes, lastSaved, dirty, editFile, canEdit: !!picker, error };
 }

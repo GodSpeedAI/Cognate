@@ -47,9 +47,11 @@ type Pending = { book: Book; baseline: string | null; error: string; message: st
 const pending = new Map<string, Pending>();
 // A book key means a different notebook on a different shelf. Recovery state is scoped to the shelf's authority
 // (scope, endpoint, principal fingerprint), so it survives a shelf being rebuilt but never crosses authorities.
+// A cookie-authenticated shelf without principal or token carries no owner evidence, so it never caches drafts here.
 const pendingKeyOf = (key: string, shelf?: NotebookShelf) => (shelf ? shelf.identity : "") + "\u0001" + key;
+const canKeepPending = (shelf?: NotebookShelf) => !shelf || shelf.canPark;
 function read(key: string, shelf?:NotebookShelf): Pending {
-  const draft = pending.get(pendingKeyOf(key, shelf));
+  const draft = canKeepPending(shelf) ? pending.get(pendingKeyOf(key, shelf)) : undefined;
   if (draft) return draft;
   try {
     const baseline = (shelf ?? localStorage).getItem(key);
@@ -285,7 +287,7 @@ function useBook(key: string, shelf?: NotebookShelf) {
     current = useRef(book);
   const [message, status] = useState(start.message || start.error);
   const previous = useRef(start.baseline);
-  const [unsaved, setUnsaved] = useState(() => pending.has(pendingKey));
+  const [unsaved, setUnsaved] = useState(() => canKeepPending(shelf) && pending.has(pendingKey));
   useEffect(() => {
     if (!unsaved) return;
     function warn(event: BeforeUnloadEvent) {
@@ -457,7 +459,7 @@ function Workspace({
   const source = (i: Item) => sources.find((s) => s.id === i.text);
   function save(b: Book) {
     function pause(message: string) {
-      pending.set(pendingKey, { book: b, baseline: previous.current, error: start.error, message });
+      if (canKeepPending(shelf)) pending.set(pendingKey, { book: b, baseline: previous.current, error: start.error, message });
       shared.setUnsaved(true);
       status(message);
     }

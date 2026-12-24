@@ -22,6 +22,8 @@ export interface ExplorerCapabilities {
   readonly createDirectory?: boolean;
   readonly rename?: boolean;
   readonly delete?: boolean;
+  /** True when the provider deletes files by path without needing a prior content read / revision check. */
+  readonly deleteByPath?: boolean;
   readonly move?: boolean;
   readonly copy?: boolean;
   readonly revealInOs?: boolean;
