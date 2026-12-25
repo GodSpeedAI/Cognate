@@ -24,6 +24,8 @@
     "./notebooks": "./src/notebooks.ts",
     "./composition": "./src/Workspace.tsx",
     "./artifacts": "./src/artifacts.ts",
+    "./surfaces": "./src/personal-surface.ts",
+    "./personal-surfaces": "./src/PersonalSurfaces.tsx",
     "./explorer": "./src/explorer.ts",
     "./styles": "./src/styles.ts"
   },

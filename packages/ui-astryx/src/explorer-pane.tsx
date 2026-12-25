@@ -10,6 +10,7 @@
 //   - Closing all document tabs automatically returns to Explorer.
 
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -22,8 +23,11 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { CodeView } from "./CodeView.tsx";
-import { SourceReader, type FileSelection, type Passage } from "./Sources.tsx";
+import { DocumentEditor, isMarkdown } from "./DocumentEditor.tsx";
+import { fromMarkdown } from "./markdown.ts";
+import { Reading } from "./prose.tsx";
+import { describe, revision, SourceReader, type FileSelection, type Passage } from "./Sources.tsx";
+import { rangeInSource } from "./rendered-range.ts";
 import {
   composeExplorerFs,
   createBrowserDirectoryFs,
@@ -1588,6 +1592,9 @@ export function ExplorerPane({
       : undefined;
 
   const activeDraft = activeTab ? drafts[activeTab.id] : undefined;
+  const [sourceView, setSourceView] = useState<Record<string, boolean>>({});
+  // A Markdown file opens as it reads. A saved passage needs its exact characters, so that opens the source.
+  const asPage = Boolean(activeTab?.data && isMarkdown(activeTab.data.language, activeTab.name) && !(sourceView[activeTab.id] ?? Boolean(activeDocPassage)));
   const isEditingActive = Boolean(activeTab && editingTabId === activeTab.id && activeDraft !== undefined);
 
   return (
@@ -2218,7 +2225,7 @@ export function ExplorerPane({
                     {activeTab.saving ? "Saving…" : "Save"}
                   </button>
                   <button type="button" className="gxp-btn" onClick={() => setEditingTabId(null)}>
-                    Reader
+                    Stop editing
                   </button>
                   <button
                     type="button"
@@ -2330,17 +2337,28 @@ export function ExplorerPane({
               <p className="gxp-empty-hint">{activeTab.data.size.toLocaleString()} bytes, not shown.</p>
             </div>
           ) : isEditingActive ? (
-            <CodeView
+            <DocumentEditor
+              key={activeTab.id}
               text={activeDraft!.text}
-              label={`Edit ${activeTab.name}`}
+              saved={activeTab.data.text ?? ""}
+              name={activeTab.name}
               language={activeTab.data.language}
+              wrap={wrap}
               onChange={(next) => store.dispatch({ t: "Edit", scope: store.active, id: activeTab.id, text: next })}
               onSave={() => void saveDocument(activeTab)}
+              onAsk={onDiscuss && (({ text, line }) => onDiscuss(`About ${activeTab.path}, line ${line}:\n\n${text}\n\n`))}
             />
           ) : (
             <>
               {activeTab.data.truncated && <p className="gxp-row-hint gxp-err">Truncated at 512 KiB</p>}
-              <SourceReader
+              {isMarkdown(activeTab.data.language, activeTab.name) && (
+                <div className="de-modes gxp-reading-modes" role="group" aria-label="View">
+                  {(["Read", "Source"] as const).map((m) => <button type="button" key={m} aria-pressed={(m === "Read") === asPage} onClick={() => setSourceView((was) => ({ ...was, [activeTab.id]: m === "Source" }))}>{m}</button>)}
+                </div>
+              )}
+              {asPage ? <PageReader key={activeTab.id} name={activeTab.name} text={activeTab.data.text ?? ""}
+                source={{ rootId: activeTab.rootId, environmentId: activeTab.environmentId, path: activeTab.path, name: activeTab.name, start: 0, end: 0 }}
+                insert={activeTab.data.truncated ? undefined : onHighlight} discuss={activeTab.data.truncated ? undefined : onDiscuss} /> : <SourceReader
                 key={activeTab.id}
                 source={{
                   rootId: activeTab.rootId,
@@ -2356,7 +2374,7 @@ export function ExplorerPane({
                 passage={activeDocPassage}
                 insert={activeTab.data.truncated ? undefined : onHighlight}
                 discuss={activeTab.data.truncated ? undefined : onDiscuss}
-              />
+              />}
             </>
           )}
         </div>
@@ -2679,3 +2697,46 @@ export function ExplorerPane({
     </div>
   );
 }
+
+/** A Markdown file as it reads. Words selected here become an excerpt of the file itself, with its place and revision. */
+function PageReader({ name, text, source, insert, discuss }: { name: string; text: string; source: FileSelection["source"]; insert: ((s: FileSelection) => void) | undefined; discuss: ((q: string) => void) | undefined }) {
+  const page = useRef<HTMLDivElement>(null), [at, setAt] = useState<{ x: number; y: number; range: [number, number] }>(), [hash, setHash] = useState(""), [told, tell] = useState("");
+  useEffect(() => { let live = true; setHash(""); setAt(undefined); void revision(text).then((h) => { if (live) setHash(h); }, () => {}); return () => { live = false; }; }, [text]);
+  useEffect(() => {
+    if (!insert && !discuss) return;
+    const update = () => {
+      const box = page.current, sel = window.getSelection();
+      if (!box || !sel?.rangeCount || sel.isCollapsed || !box.contains(sel.getRangeAt(0).startContainer) || !box.contains(sel.getRangeAt(0).endContainer)) return setAt(undefined);
+      const r = sel.getRangeAt(0), above = document.createRange();
+      above.selectNodeContents(box); above.setEnd(r.startContainer, r.startOffset);
+      const range = rangeInSource(text, r.toString(), above.toString());
+      if (!range) return setAt(undefined);
+      const line = r.getClientRects()[0] ?? r.getBoundingClientRect(), frame = box.getBoundingClientRect();
+      const top = line.top - frame.top + box.scrollTop;
+      setAt({ range, x: Math.max(8, Math.min(line.left - frame.left, box.clientWidth - 210)), y: top - 42 >= box.scrollTop ? top - 42 : r.getBoundingClientRect().bottom - frame.top + box.scrollTop + 8 });
+      tell("");
+    };
+    document.addEventListener("selectionchange", update);
+    return () => document.removeEventListener("selectionchange", update);
+  }, [text, insert, discuss]);
+  const take = (use: (s: FileSelection) => void, said: string) => {
+    if (!at || !hash) return;
+    use({ source: { ...source, start: at.range[0], end: at.range[1], revision: hash }, text });
+    window.getSelection()?.removeAllRanges(); setAt(undefined); tell(said);
+  };
+  return (
+    <div ref={page} className="de-page gxp-page" tabIndex={0} role="region" aria-label={`${name}, as it reads`}>
+      <MarkdownPage text={text} />
+      {at && hash && (
+        <div className="gxp-pick" role="toolbar" aria-label="Selected words" style={{ left: at.x, top: at.y }} onMouseDown={(e) => e.preventDefault()}>
+          {insert && <button type="button" onClick={() => take(insert, "Excerpt added")}>Add to canvas</button>}
+          {discuss && <button type="button" onClick={() => take((s) => discuss("Explain this source selection (read only)\n" + describe(s.source, text.slice(s.source.start, s.source.end))), "Added to your message")}>Ask</button>}
+        </div>
+      )}
+      <span className="gxp-told" role="status">{told}</span>
+    </div>
+  );
+}
+const MarkdownPage = memo(function MarkdownPage({ text }: { text: string }) {
+  return <Reading blocks={useMemo(() => fromMarkdown(text, () => "").blocks, [text])} />;
+});

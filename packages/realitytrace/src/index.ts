@@ -144,3 +144,4 @@ export class ObservationDelivery {
 }
 
 export { createSxrCliPort, type SxrCliOptions, type SxrWorkflow } from "./sxr-cli.ts";
+export { claimChecks, claimTools, serveClaims, type ClaimCheck, type ClaimDirection, type ClaimFinding, type ClaimPorts, type ClaimSubject } from "./claims.ts";

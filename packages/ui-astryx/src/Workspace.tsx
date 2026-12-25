@@ -30,6 +30,7 @@ import { gaps, standing } from "./argument.ts";
 import { arrange, draftModel, sketchOf, type Semantics } from "./model.ts";
 import { Artifacts, ArtifactCard, useArtifacts } from "./Artifacts.tsx";
 import { artifactOf, artifactRef, draftsOf } from "./artifacts.ts";
+import { CheckClaim, FindingCard, findingOf, findingRef, lapsed, outcome, useFindings, type Finding } from "./Findings.tsx";
 import { question, readReply, type Intent } from "./ask.ts";
 
 type Source = { id: string; label: string; view: ReactNode };
@@ -51,6 +52,8 @@ type Props = {
   semantics?: Semantics | undefined;
   /** Where the host serves SEA-Forge's artifact ledger. Without it, work here cannot be registered. */
   artifacts?: NotebookEndpoint | undefined;
+  /** Where the host puts a claim to RealityTrace. Without it, claims here are only argued. */
+  checks?: NotebookEndpoint | undefined;
   /** Write Markdown to a file the person owns. Resolves to where it was written. */
   saveMarkdown?: ((name: string, text: string) => Promise<string>) | undefined;
   reveal?: (passage?:Passage)=>void;
@@ -71,7 +74,7 @@ export async function saveUnderFreeName(name: string, create: (path: string) => 
 type Mode = "Freeform" | "Flow";
 const uid = () => crypto.randomUUID();
 const clamp = (z: number) => Math.min(4, Math.max(0.05, z));
-const label = (i: Item) => (i.kind === "File" ? i.text.split(/[/\\]/).at(-1)! : i.text.split("\n").find((l) => l.trim()) ?? "").slice(0, 60) || i.kind;
+const label = (i: Item) => (findingOf(i.text) ? "Evidence" : artifactOf(i.text) ? "Registered artifact" : i.kind === "File" ? i.text.split(/[/\\]/).at(-1)! : i.text.split("\n").find((l) => l.trim()) ?? "").slice(0, 60) || i.kind;
 const byId = (b: Book, id: string) => b.items.find((i) => i.id === id)!;
 const initial = { x: 0, y: 0, z: 1 };
 // Recovery lasts for this page only. Never overwrite a newer revision on remount.
@@ -329,7 +332,7 @@ const bounds = (items: readonly Item[]) => {
 };
 
 function Workspace({
-  scope, sources = [], proposals = [], onDiscuss, openFile, fileSelection, clip, openWeb, semantics, artifacts, saveMarkdown, reveal,
+  scope, sources = [], proposals = [], onDiscuss, openFile, fileSelection, clip, openWeb, semantics, artifacts, checks, saveMarkdown, reveal,
   destination, setDestination, shelf, shared, side, title, names, visit, others, lead, tail,
 }: Props & Page & { shared: ReturnType<typeof useBook>; side: "main"|"right" }) {
   const { start, book, setBook, current, message, status, previous, undo, redo, editing, touched, key, revision } = shared;
@@ -361,7 +364,7 @@ function Workspace({
   const [focusOn, focus] = useState<Focus>();
   const [slash, setSlash] = useState<null | { id: string; mark: "/" | "[["; query: string; from: number; x: number }>(null);
   const [option, setOption] = useState(0);
-  const [panel, setPanel] = useState<"" | "find" | "gaps" | "keys" | "artifacts">("");
+  const [panel, setPanel] = useState<"" | "find" | "gaps" | "keys" | "artifacts" | "check">("");
   const [review, setReview] = useState<Proposal | null>(null);
   const [connecting, setConnecting] = useState<{item: Item; side: Side} | null>(null);
   const [notice, say] = useState("");
@@ -381,6 +384,8 @@ function Workspace({
   const missing = useMemo(() => gaps(book), [book]);
   const placed = useMemo(() => book.items.flatMap((i) => (i.kind === "File" && artifactOf(i.text)) || artifactOf(i.origin) || []), [book.items]);
   const ledger = useArtifacts(artifacts, panel === "artifacts" || placed.length > 0);
+  const cited = useMemo(() => book.items.some((i) => findingOf(i.text)), [book.items]);
+  const findings = useFindings(checks, panel === "check" || cited);
   const [record, showRecord] = useState("");
 
   // ---- saving and history -----------------------------------------------------------------------------
@@ -832,6 +837,30 @@ function Workspace({
     add("Model", made.source, { quiet: true, basis: made.basis, at: { x: b0.x + b0.w + 60, y: b0.y } });
     say(made.left.length ? `Drafted. Left out: ${made.left.slice(0, 2).join("; ")}${made.left.length > 2 ? `, and ${made.left.length - 2} more` : ""}` : "Drafted from your sketch. The sketch is unchanged.");
   }
+  // ---- evidence -------------------------------------------------------------------------------------------
+  /** Point the record at the claim the way RealityTrace says it points. No direction means no relation. */
+  const points = (b: Book, card: string, claim: string, f: Finding) => {
+    if ([card, claim].some((id) => !b.items.some((i) => i.id === id && !i.flowOnly))) return;
+    if (!b.links.some((l) => l.from === card && l.to === claim)) connect(b, card, claim);
+    const l = b.links.find((x) => x.from === card && x.to === claim)!;
+    if (f.direction === "unknown") delete l.relation; else l.relation = f.direction;
+  };
+  function cite(f: Finding, claim: Item) {
+    if (!claim.role) mark((i) => { i.role = "claim"; }, [claim.id]);
+    const below = book.links.filter((l) => l.to === claim.id && findingOf(byId(book, l.from)?.text)).length;
+    const card = add("File", findingRef(f.id), { quiet: true, w: 300, h: 150, role: "observation", basis: [claim.id], ...(flow ? { after: claim.id } : { at: { x: claim.x + below * 324, y: claim.y + claim.h + 64 } }) });
+    edit((b) => points(b, card, claim.id, f));
+    choose([claim.id]); say(outcome(f));
+  }
+  /** Look again and let the same card carry the new record. The earlier one stays in RealityTrace. */
+  const recheck = (card: Item) => async (f: Finding) => {
+    const claim = card.basis?.[0] ? byId(current.current, card.basis[0]) : undefined;
+    const reply = await findings.look(claim?.text.trim() || f.claim, f.check);
+    if (!reply.ok || !reply.finding) return reply.message ?? "The check could not be recorded.";
+    const made = reply.finding;
+    edit((b) => { const i = byId(b, card.id); if (!i) return; i.text = findingRef(made.id); if (claim) points(b, card.id, claim.id, made); });
+    return "";
+  };
   /** Put a model's concepts on the canvas as ordinary notes and named connections. */
   async function sketch(model: Item) {
     const r = await semantics?.read(model.text).catch(() => undefined);
@@ -1261,7 +1290,12 @@ function Workspace({
           {(live || i.text) && <figcaption>{prose()}{i.web && <a href={i.web.url} target="_blank" rel="noopener noreferrer">{i.web.title || i.web.url}</a>}</figcaption>}
         </figure>
       );
-      case "File": { const held = artifactOf(i.text); if (held) return <ArtifactCard id={held} state={ledger} open={() => { showRecord(held); setPanel("artifacts"); }} />; }
+      case "File": { const held = artifactOf(i.text); if (held) return <ArtifactCard id={held} state={ledger} open={() => { showRecord(held); setPanel("artifacts"); }} />;
+        const seenAs = findingOf(i.text); if (seenAs) {
+          const f = findings.all.find((x) => x.id === seenAs), at = f?.check.kind === "passage" ? f.check.subject : undefined;
+          return <FindingCard id={seenAs} state={findings} claim={i.basis?.[0] ? byId(book, i.basis[0])?.text : undefined} again={live ? recheck(i) : undefined}
+            open={at && openFile ? () => openFile(at.path, at.rootId && at.environmentId ? { rootId: at.rootId, environmentId: at.environmentId } : undefined) : undefined} />;
+        } }
         return s ? <div className="cw-record"><header><Glyph name="file" /><span>{s.label}</span></header><div className="cw-scroll" tabIndex={0} aria-label={s.label}>{s.view}</div></div>
         : <button type="button" className="cw-file" disabled={!openFile || i.text.startsWith("record:") || i.text.startsWith("surface:")} onClick={() => openFile?.(i.text, i.resource)}><Glyph name="file" /><span>{label(i)}<small>{/^(record|surface):/.test(i.text) ? "Not available here" : i.text}</small></span></button>;
       case "Model": return <ModelCard item={i} semantics={semantics} live={live} change={setText(i)} pick={pick(i)} actions={modelActions(i)} />;
@@ -1279,7 +1313,9 @@ function Workspace({
     if (!i.role) return null;
     const s = standing(book, i.id), judged = i.role === "claim" || i.role === "decision" || i.role === "assumption";
     const how = s.against.length ? `${s.for.length} for, ${s.against.length} against` : s.backing === "none" ? "no support yet" : s.backing === "reasoned" ? "reasoned" : s.backing === "cited" ? "source cited" : "record linked";
-    return <div className="cw-role" data-role={i.role} data-against={!!s.against.length || undefined}><b>{i.role}</b>{judged && <span>{how}</span>}</div>;
+    const looked = [...s.for, ...s.against].flatMap((x) => { const f = findings.all.find((y) => y.id === findingOf(x.text)); return f ? [f] : []; });
+    const stale = looked.some((f) => lapsed(f, i.text));
+    return <div className="cw-role" data-role={i.role} data-against={!!s.against.length || undefined}><b>{i.role}</b>{judged && <span>{stale ? "check is out of date" : looked.length && !s.against.length ? "checked" : how}</span>}</div>;
   };
 
   // ---- the canvas -----------------------------------------------------------------------------------------------
@@ -1336,7 +1372,7 @@ function Workspace({
         )}
       </article>
     );
-  }), [flow, book, board, selected, inside, seen, far, hand, connecting, focusOn, draft?.target, sources, ledger, semantics, reveal, openFile, openWeb, visit]);
+  }), [flow, book, board, selected, inside, seen, far, hand, connecting, focusOn, draft?.target, sources, ledger, findings, semantics, reveal, openFile, openWeb, visit]);
 
   // ---- the document -----------------------------------------------------------------------------------------------
   const [dropAt, setDropAt] = useState<{ id: string; after: boolean } | null>(null);
@@ -1440,6 +1476,7 @@ function Workspace({
       <Menu label="Colour" text={<i className="cw-swatch" data-tone={first!.tone} />} up={flow} choices={[...tones.map((t) => ({ label: t[0]!.toUpperCase() + t.slice(1), swatch: t, checked: active.every((i) => i.tone === t), run: () => mark((i) => { i.tone = t; }) })), "-", { label: "No colour", checked: active.every((i) => !i.tone), run: () => mark((i) => { delete i.tone; }) }]} />
       {!flow && active.length > 1 && <button type="button" className="cw-tool" title="Put a frame around these" aria-label="Frame selection" onClick={() => frame(active)}><Glyph name="frame" /></button>}
       {active.some((i) => (flow ? i.flowOnly : !book.order.includes(i.id) && i.kind !== "Frame")) && <button type="button" className="cw-tool" title={flow ? "Place on the canvas" : "Add to the document"} aria-label={flow ? "Place on canvas" : "Add to Flow"} onClick={project}><Glyph name={flow ? "board" : "flow"} /></button>}
+      {checks && active.length === 1 && first!.text.trim() && ["Note", "Text", "Heading", "Highlight", "Quote", "Model", "Callout", "Task", "List"].includes(first!.kind) && <button type="button" className="cw-tool" title="Check this against a file or model" aria-pressed={panel === "check"} onClick={() => setPanel(panel === "check" ? "" : "check")}><Glyph name="check" />Check</button>}
       {onDiscuss && <Menu label="Ask about this" icon="ask" text="Ask" choices={askMenu} up={flow} />}
       <Menu label="More actions" icon="more" choices={moreMenu} end up={flow} />
     </div>
@@ -1506,7 +1543,7 @@ function Workspace({
     ? [["/", "Insert anything"], ["[[", "Link to a notebook or concept"], ["Enter", "New block"], ["Shift Enter", "New line"], ["Tab", "Nest"], ["Alt ↑ ↓", "Move a block"], ["Shift click", "Select a range"], ["Ctrl B, I, E", "Bold, italic, code"], ["Esc", "Select the block"], ["Ctrl F", "Find"], ["Ctrl Z", "Undo"]]
     : [["Double-click", "Write a note"], ["N, T, F", "Note, text, frame"], ["Scroll", "Move around"], ["Ctrl scroll", "Zoom"], ["Drag empty space", "Move around"], ["Shift drag", "Select a region"], ["Enter", "Work inside an item"], ["Esc", "Step back out"], ["Alt drag", "Ignore alignment"], ["Shift 1, Shift 2", "Fit all, fit selection"], ["Ctrl D", "Duplicate"], ["Ctrl F", "Find"], ["Ctrl Z", "Undo"]];
 
-  const sideTitle = review ? "Agent text" : { "": "", find: "Find", gaps: "What this still needs", keys: "Shortcuts", artifacts: "Artifacts" }[panel];
+  const sideTitle = review ? "Agent text" : { "": "", find: "Find", gaps: "What this still needs", keys: "Shortcuts", artifacts: "Artifacts", check: "Check a claim" }[panel];
   const paused = shared.unsaved, stops = book.route.length;
   const full = byId(book, shown);
   return (
@@ -1518,8 +1555,7 @@ function Workspace({
           <button type="button" aria-pressed={flow} onClick={() => flow || switchMode("Flow")}>Flow</button>
         </div>
         <span className="cw-gap" />
-        {message && <span className="cw-status" role="status" data-paused={paused || undefined}>{message}</span>}
-        {paused && <button type="button" className="cw-tool" onClick={saveCopy}>Download local copy</button>}
+        {message && !paused && <span className="cw-status" role="status">{message}</span>}
         {proposals.length > 0 && <button type="button" className="cw-tool" aria-pressed={!!review} onClick={() => setReview(review ? null : proposals[0]!)}><Glyph name="ask" />Review agent text</button>}
         {missing.length > 0 && <button type="button" className="cw-tool" aria-pressed={panel === "gaps"} title="What this work still needs" onClick={() => setPanel(panel === "gaps" ? "" : "gaps")}><Glyph name="gaps" />{missing.length} open</button>}
         {!flow && book.links.length > 0 && (
@@ -1536,6 +1572,7 @@ function Workspace({
         <Menu label="Notebook actions" icon="more" choices={bookMenu} end />
         {tail}
       </header>
+      {paused && <div className="cw-paused"><p role="alert">{message}</p><button type="button" className="cw-tool" onClick={saveCopy}>Download local copy</button></div>}
       <div className="cw-main">
         <div className="cw-stage">
           <div ref={area} className="cw-area" data-hand={hand} data-panning={panning || undefined} data-moving={moving || undefined} data-connecting={!!connecting || !!draft || undefined} tabIndex={0} aria-label={flow ? "Document" : "Canvas"}
@@ -1647,6 +1684,8 @@ function Workspace({
                 {!missing.length && <p className="cw-quiet">Every claim, question and expectation is connected to something.</p>}
                 {onDiscuss && missing.length > 0 && <footer><button type="button" className="cw-tool" onClick={() => ask("gaps", missing.map((g) => g.about))}><Glyph name="ask" />Ask what would settle these</button></footer>}
               </>
+            ) : panel === "check" ? (
+              active.length === 1 && first!.text.trim() && first!.kind !== "File" ? <CheckClaim key={first!.id} item={first!} book={book} state={findings} done={(f) => cite(f, first!)} /> : <p className="cw-quiet">Select one statement to check.</p>
             ) : panel === "artifacts" ? (
               <Artifacts state={ledger} drafts={draftsOf(book, active, title)} placed={placed} shown={record} show={showRecord}
                 place={(id, madeFrom) => {

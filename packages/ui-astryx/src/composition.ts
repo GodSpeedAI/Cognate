@@ -53,7 +53,7 @@ export type Item = {
   ordered?: boolean;
   /** Language of a code block. */
   lang?: string;
-  /** The items a formal model was drafted from. */
+  /** What this was made about: the notes a model was drafted from, or the claim a check looked into. */
   basis?: string[];
   resource?: {rootId:string;environmentId:string};
   id: string;
@@ -172,7 +172,7 @@ export function decode(raw: string): Book {
     check(i.level === undefined || (i.kind === "Heading" && [1, 2, 3].includes(i.level)));
     check(i.ordered === undefined || (i.kind === "List" && typeof i.ordered === "boolean"));
     check(i.lang === undefined || (i.kind === "Code" && typeof i.lang === "string" && /^[\w+#.-]{0,32}$/.test(i.lang)));
-    check(i.basis === undefined || (i.kind === "Model" && Array.isArray(i.basis) && i.basis.length <= MAX_ITEMS && i.basis.every((id) => typeof id === "string")));
+    check(i.basis === undefined || ((i.kind === "Model" || (i.kind === "File" && i.text.startsWith("record:evidence:"))) && Array.isArray(i.basis) && i.basis.length <= MAX_ITEMS && i.basis.every((id) => typeof id === "string")));
     ids.add(i.id);
     if (!i.flowOnly) board.add(i.id);
   }
