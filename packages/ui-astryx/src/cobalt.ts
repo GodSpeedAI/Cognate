@@ -10,7 +10,7 @@ export const cobaltCss = `:root {
   --cg-border-strong: oklch(80% 0.01 255);
   --cg-text: oklch(24% 0.02 258);
   --cg-text-muted: oklch(52% 0.014 257);
-  --cg-text-faint: oklch(64% 0.012 256);
+  --cg-text-faint: oklch(53.5% 0.012 256);
   /* One signal accent (Hallmark color.md: "one accent, ≤3-5% of viewport") — replaces the prior
    * two-accent (near-black CTA / separate blue interactive) scheme; hallmark-audit.md finding 1.
    * Lightness tuned to 52% (darker than Cobalt's reference 58%) so white button text clears

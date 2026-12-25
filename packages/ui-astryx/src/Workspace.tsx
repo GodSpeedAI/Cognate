@@ -42,6 +42,8 @@ type Props = {
   endpoint?: NotebookEndpoint;
   shelf?: NotebookShelf;
   proposals?: Proposal[];
+  /** Said on the canvas while an agent works on a question from here. The answer opens for review. */
+  asking?: string | undefined;
   sources?: Source[];
   onDiscuss?: (question: string, focus: Pick<AttentionState, "surfaceId" | "refId">[]) => void;
   fileSelection?: (FileSelection & {consume:()=>void}) | undefined;
@@ -302,6 +304,27 @@ function Pages(props: Props & Page & { storageKey: string; split?: boolean; seco
     </>
   );
 }
+/** What a card holds. When there is more than fits, the keyboard can reach it and scroll it. */
+function Content({ children }: { children: ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = box.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const see = new ResizeObserver(() => {
+      const more = el.scrollHeight > el.clientHeight + 1 && getComputedStyle(el).overflowY !== "hidden";
+      if (more) el.tabIndex = 0; else el.removeAttribute("tabindex");
+    });
+    see.observe(el);
+    for (const child of el.children) see.observe(child);
+    return () => see.disconnect();
+  }, [children]);
+  return (
+    <div ref={box} className="cw-content" onKeyDown={(e) => {
+      // Arrows scroll here. On the card itself they move the card.
+      if (e.target === e.currentTarget && !e.ctrlKey && !e.metaKey && /^(Arrow|Page|Home|End| )/.test(e.key)) e.stopPropagation();
+    }}>{children}</div>
+  );
+}
 const reduced = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 const CLIP = "application/x-cognate-items";
 const writes = "input,textarea,select,[contenteditable=plaintext-only],[contenteditable=true]";
@@ -343,7 +366,7 @@ const bounds = (items: readonly Item[]) => {
 };
 
 function Workspace({
-  scope, sources = [], proposals = [], onDiscuss, openFile, fileSelection, clip, openWeb, semantics, artifacts, checks, saveMarkdown, reveal,
+  scope, sources = [], proposals = [], asking, onDiscuss, openFile, fileSelection, clip, openWeb, semantics, artifacts, checks, saveMarkdown, reveal,
   destination, setDestination, shelf, shared, side, title, names, visit, others, lead, tail,
 }: Props & Page & { shared: ReturnType<typeof useBook>; side: "main"|"right" }) {
   const { start, book, setBook, current, message, status, previous, undo, redo, editing, touched, key, revision } = shared;
@@ -382,6 +405,13 @@ function Workspace({
   const anchorRow = useRef("");
   useEffect(() => { if (selected.some((id) => !byId(book, id))) select((s) => s.filter((id) => byId(book, id))); if (inside && !byId(book, inside)) setInside(""); }, [book]);
   useEffect(() => { if (linkId && edge < 0) setLinkId(""); }, [linkId, edge]);
+  // The answer to a question asked here opens by itself. Nothing in it is taken until the person says so.
+  const asked = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (asking) { asked.current ??= proposals[0]?.source ?? ""; return; }
+    if (asked.current !== undefined && proposals[0] && proposals[0].source !== asked.current) setReview(proposals[0]);
+    asked.current = undefined;
+  }, [asking]);
   useEffect(() => { if (review && !proposals.some((p) => p.source === review.source)) setReview(null); }, [proposals, review]);
   useEffect(() => { if (!notice) return; const t = setTimeout(() => say(""), 5000); return () => clearTimeout(t); }, [notice]);
   function choose(ids: string[]) {
@@ -1397,7 +1427,7 @@ function Workspace({
         {i.kind === "Frame" ? (
           <><header className="cw-frame-name">{work ? body(i) : <span>{i.text || "Frame"}</span>}</header>{far && <FrameMap frame={i} book={book} />}</>
         ) : (
-          <>{statement(i)}<div className="cw-content">{body(i)}</div>{i.origin && <small className="cw-origin">Adapted from {adapted(i.origin)}</small>}</>
+          <>{statement(i)}<Content>{body(i)}</Content>{i.origin && <small className="cw-origin">Adapted from {adapted(i.origin)}</small>}</>
         )}
         {stop >= 0 && <i className="cw-stop" title={`Stop ${stop + 1} on the route`}>{stop + 1}</i>}
         {on && selected.length === 1 && !hand && (
@@ -1551,9 +1581,11 @@ function Workspace({
     const start = box.x * view.z + view.x, end = (box.x + box.w) * view.z + view.x, keep = (x: number) => Math.min(Math.max(x, half + 10), Math.max(half + 10, wide - half - 10));
     const places = [(start + end) / 2, start + half, end - half].map(keep).flatMap((left, n) => [
       // Near the upper edge it may sit closer than usual, as long as the card itself stays clear.
-      { left, top: Math.min(Math.max(top - gap, tall + 4), high - 76), below: false, y: Math.min(Math.max(top - gap, tall + 4), high - 76) - tall, bad: tall + 8 > top },
-      { left, top: Math.max(12, Math.min(bottom + gap, high - 120)), below: true, y: Math.max(12, Math.min(bottom + gap, high - 120)), bad: bottom + gap > high - 120 },
-    ].map((p, k) => ({ ...p, cost: n * 2 + k + (p.bad ? 1e6 : 0) + others.reduce((sum, [l, t, r, b]) => sum + Math.max(0, Math.min(r, left + half) - Math.max(l, left - half)) * Math.max(0, Math.min(b, p.y + tall) - Math.max(t, p.y)), 0) })));
+      { left, top: Math.min(Math.max(top - gap, tall + 4), high - 76), below: false, y: Math.min(Math.max(top - gap, tall + 4), high - 76) - tall, bad: tall + 8 > top, far: 0 },
+      { left, top: Math.max(12, Math.min(bottom + gap, high - 120)), below: true, y: Math.max(12, Math.min(bottom + gap, high - 120)), bad: bottom + gap > high - 120, far: 0 },
+      // With cards on every side it waits at the foot of the canvas instead of lying over one of them.
+      { left, top: high - 120, below: true, y: high - 120, bad: bottom > high - 128, far: 4000 },
+    ].map((p, k) => ({ ...p, cost: n * 2 + k + p.far + (p.bad ? 1e6 : 0) + others.reduce((sum, [l, t, r, b]) => sum + Math.max(0, Math.min(r, left + half) - Math.max(l, left - half)) * Math.max(0, Math.min(b, p.y + tall) - Math.max(t, p.y)), 0) })));
     const best = places.reduce((a, b) => (b.cost < a.cost ? b : a));
     return best.bad ? { left: places[0]!.left, top: top < 84 ? Math.max(12, Math.min(bottom + gap, high - 120)) : Math.min(top - gap, high - 76), below: top < 84 } : { left: best.left, top: best.top, below: best.below };
   };
@@ -1682,7 +1714,7 @@ function Workspace({
           {!flow && spot && !connecting && !draft && (actions || linkTools) && <div className="cw-float" data-below={spot.below || undefined} style={{ left: spot.left, top: spot.top }}>{relation ? linkTools : actions}</div>}
           {flow && actions && <div className="cw-float cw-low">{actions}</div>}
           {connecting && <div className="cw-hint" role="status">Choose what “{label(connecting.item).slice(0, 30)}” connects to. Esc cancels.</div>}
-          {notice && <div className="cw-hint" role="status">{notice}</div>}
+          {(notice || asking) && <div className="cw-hint" role="status">{notice || asking}</div>}
           {!flow && present < 0 && (
             <div className="cw-dock" role="toolbar" aria-label="Create">
               <button type="button" className="cw-tool" title="Move around (H)" aria-label="Pan" aria-pressed={panMode} onClick={() => setPanMode(!panMode)}><Glyph name="hand" /></button>

@@ -59,5 +59,7 @@ test("a person reads names where an agent wrote tags", () => {
   const items = [{ id: "7fff20aa-0", kind: "Note", text: "Attestation\nMore" }, { id: "139335bb-0", kind: "Note", text: "Ledger entry" }] as never;
   expect(named('- **#7fff20 note: "Attestation"** refers to `#139335`, and #abcdef stays', items)).toBe("- **“Attestation”** refers to “Ledger entry”, and #abcdef stays");
   expect(named('`#139335 note: "Ledger entry"` is a record', items)).toBe("“Ledger entry” is a record");
+  expect(readReply("So:\n\n```\n#7fff20 -> supports -> #139335\n```", items)).toMatchObject({ blocks: [{ text: "So:" }], links: [{ relation: "supports" }] });
+  expect(readReply("```\na -> b -> c\n```", items).blocks[0]!.kind).toBe("Code");
   expect(readReply("#7fff20 supports #139335", items).blocks[0]!.text).toBe("“Attestation” supports “Ledger entry”");
 });

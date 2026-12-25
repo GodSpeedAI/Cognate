@@ -307,6 +307,7 @@ body.is-col-resizing .resize-handle:active::after {
 .cw-tools input{height:32px;width:168px;border:0;border-radius:7px;padding:0 9px;background:var(--cg-surface-sunken)}
 .cw-tools .cw-tool{text-transform:none}.cw-tools .cw-menu>.cw-tool{text-transform:capitalize}
 .cw-count{padding:0 9px;font-size:13px;color:var(--cg-text-muted);white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis}
+/* What the canvas says stands above the dock, clear of the bar that belongs to a selection. */.cw-area:has(.cw-world)>.cw-hint,.cw-area:has(.cw-world)~.cw-hint{inset-block:auto 76px}
 .cw-dock{position:absolute;z-index:15;inset:auto auto 16px 50%;translate:-50% 0}
 .cw-dock .cw-tool{height:38px;min-width:38px}.cw-dock .cw-glyph{width:19px;height:19px}
 .cw-dock>i{width:1px;height:20px;background:var(--cg-border);margin:0 3px}
@@ -421,7 +422,7 @@ body.is-col-resizing .resize-handle:active::after {
 .ps-row{display:flex;align-items:flex-start;gap:12px}
 .ps-row>div{flex:1;min-width:0;display:grid;overflow-wrap:anywhere}
 .ps-row small{font-size:12px;color:var(--cg-text-muted)}
-.ps-mine>li[data-off] .ps-row>div{opacity:.72}
+.ps-mine>li[data-off] .ps-row>div{color:var(--cg-text-muted)}
 .ps .ps-switch{flex:none;width:38px;height:24px;padding:0;border:0;border-radius:12px;background:var(--cg-text-muted);transition:background .2s;position:relative}
 .ps .ps-switch::after{content:"";position:absolute;inset:-6px}
 .ps .ps-switch i{position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:9px;background:var(--cg-surface);transition:transform .2s var(--cg-ease-out)}

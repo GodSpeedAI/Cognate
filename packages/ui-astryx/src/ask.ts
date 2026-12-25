@@ -50,7 +50,9 @@ export function readReply(text: string, existing: readonly Item[], id?: () => st
   const blocks: Block[] = [], links: ProposedLink[] = [], ignored: string[] = [];
   const make = id ?? (() => crypto.randomUUID());
   for (const b of fromMarkdown(text, id).blocks) {
-    const lang = b.kind === "Code" ? b.lang?.toLowerCase() : undefined;
+    // An agent may forget to mark the block. Lines that all connect tags from here can mean nothing else.
+    const said = b.kind === "Code" ? b.lang?.toLowerCase() : undefined, rows = b.text.split("\n").filter((r) => r.trim());
+    const lang = b.kind === "Code" && (!said || said === "text") && rows.length && rows.every((r) => /^\s*`?#[0-9a-f]{6}\b.*->.+->/.test(r)) ? "graph" : said;
     const { lang: _, ...rest } = b;
     if (lang === "sea" || lang === "domainforge") blocks.push({ ...rest, kind: "Model" });
     else if (lang === "csv") blocks.push({ ...rest, kind: "Table" });
