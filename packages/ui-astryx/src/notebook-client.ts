@@ -263,7 +263,9 @@ export class NotebookShelf {
     }
     // Keep legacy keys as backups. Mark each successful migration independently.
     for (const key of Object.keys(localStorage)) {
-      if (key !== this.root && (!key.startsWith(this.root + ":book/") || key.endsWith(":view"))) continue;
+      // A name is encoded, so a colon after it marks how the notebook was last looked at, not a notebook.
+      const book = this.root + ":book/";
+      if (key !== this.root && (!key.startsWith(book) || key.slice(book.length).includes(":"))) continue;
       const marker = "migrated:" + key;
       const raw = localStorage.getItem(key);
       if (!raw) continue;

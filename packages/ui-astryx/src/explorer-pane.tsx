@@ -10,6 +10,7 @@
 //   - Closing all document tabs automatically returns to Explorer.
 
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -22,8 +23,11 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { CodeView } from "./CodeView.tsx";
-import { SourceReader, type FileSelection, type Passage } from "./Sources.tsx";
+import { DocumentEditor, isMarkdown } from "./DocumentEditor.tsx";
+import { fromMarkdown } from "./markdown.ts";
+import { Reading } from "./prose.tsx";
+import { describe, revision, SourceReader, type FileSelection, type Passage } from "./Sources.tsx";
+import { rangeInSource } from "./rendered-range.ts";
 import {
   composeExplorerFs,
   createBrowserDirectoryFs,
@@ -238,6 +242,10 @@ function RevealSvg() {
     </svg>
   );
 }
+
+const line = { width: 14, height: 14, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true } as const;
+const WrapSvg = () => <svg {...line}><path d="M2 4h12M2 8h9.5a2.25 2.25 0 0 1 0 4.5H8M9.5 11 8 12.5 9.5 14M2 12.5h3" /></svg>;
+const DeviceSvg = () => <svg {...line}><rect x="2.5" y="3" width="11" height="7.5" rx="1.2" /><path d="M1.5 13h13" /></svg>;
 
 function CopySvg() {
   return (
@@ -798,7 +806,7 @@ export function ExplorerPane({
     } else {
       const el = viewerRef.current;
       if (el) {
-        (el.querySelector(".cv-textarea,.cv") ?? el).scrollTop = docScrollMapRef.current.get(activeTabId) ?? 0;
+        (el.querySelector(".de-write textarea,.de-page,.cv-textarea,.cv") ?? el).scrollTop = docScrollMapRef.current.get(activeTabId) ?? 0;
       }
       const strip = docTabsRef.current;
       const current = strip?.querySelector<HTMLElement>(".gxp-tab-active");
@@ -1588,6 +1596,16 @@ export function ExplorerPane({
       : undefined;
 
   const activeDraft = activeTab ? drafts[activeTab.id] : undefined;
+  const [sourceView, setSourceView] = useState<Record<string, boolean>>({});
+  // Each new request for a passage turns the file to its source; the person may turn it back afterwards.
+  const passageShown = useRef<typeof openRequest>(undefined);
+  useLayoutEffect(() => {
+    if (!activeDocPassage || !activeTab || passageShown.current === openRequest) return;
+    passageShown.current = openRequest;
+    setSourceView((was) => ({ ...was, [activeTab.id]: true }));
+  }, [activeDocPassage, activeTab, openRequest]);
+  // A Markdown file opens as it reads. A saved passage needs its exact characters, so that opens the source.
+  const asPage = Boolean(activeTab?.data && isMarkdown(activeTab.data.language, activeTab.name) && !(sourceView[activeTab.id] ?? Boolean(activeDocPassage)));
   const isEditingActive = Boolean(activeTab && editingTabId === activeTab.id && activeDraft !== undefined);
 
   return (
@@ -1627,7 +1645,7 @@ export function ExplorerPane({
           }}
         >
           <ExplorerTabSvg />
-          <span>Explorer</span>
+          <span className="gxp-tab-words">Explorer</span>
         </button>
         <div ref={docTabsRef} className="gxp-doc-tabs">
           {openTabs.map((tab) => {
@@ -1714,11 +1732,13 @@ export function ExplorerPane({
             type="button"
             role="tab"
             title="Open individual files from this device"
+            aria-label={"Device files" + (deviceDirty ? ", unsaved changes" : "")}
             aria-selected={device}
             className={"gxp-tab gxp-device" + (device ? " gxp-tab-active" : "")}
             onClick={() => showDevice(true)}
           >
-            Device files{deviceDirty ? " •" : ""}
+            <DeviceSvg />
+            <span className="gxp-tab-words">Device files</span>{deviceDirty ? " •" : ""}
           </button>
         )}
       </div>
@@ -2175,7 +2195,8 @@ export function ExplorerPane({
                 <RefreshSvg />
               </button>
             )}
-            <label className="gxp-wrap">
+            <label className="gxp-wrap" title={wrap ? "Lines wrap to the pane" : "Lines keep their length"}>
+              <WrapSvg />
               <input
                 type="checkbox"
                 checked={wrap}
@@ -2187,8 +2208,8 @@ export function ExplorerPane({
                     return next;
                   })
                 }
-              />{" "}
-              Wrap
+              />
+              <span className="gxp-sr">Wrap</span>
             </label>
             <button
               type="button"
@@ -2218,7 +2239,7 @@ export function ExplorerPane({
                     {activeTab.saving ? "Saving…" : "Save"}
                   </button>
                   <button type="button" className="gxp-btn" onClick={() => setEditingTabId(null)}>
-                    Reader
+                    Stop editing
                   </button>
                   <button
                     type="button"
@@ -2330,17 +2351,28 @@ export function ExplorerPane({
               <p className="gxp-empty-hint">{activeTab.data.size.toLocaleString()} bytes, not shown.</p>
             </div>
           ) : isEditingActive ? (
-            <CodeView
+            <DocumentEditor
+              key={activeTab.id}
               text={activeDraft!.text}
-              label={`Edit ${activeTab.name}`}
+              saved={activeTab.data.text ?? ""}
+              name={activeTab.name}
               language={activeTab.data.language}
+              wrap={wrap}
               onChange={(next) => store.dispatch({ t: "Edit", scope: store.active, id: activeTab.id, text: next })}
               onSave={() => void saveDocument(activeTab)}
+              onAsk={onDiscuss && (({ text, line }) => onDiscuss(`About ${activeTab.path}, line ${line}:\n\n${text}\n\n`))}
             />
           ) : (
             <>
               {activeTab.data.truncated && <p className="gxp-row-hint gxp-err">Truncated at 512 KiB</p>}
-              <SourceReader
+              {isMarkdown(activeTab.data.language, activeTab.name) && (
+                <div className="de-modes gxp-reading-modes" role="group" aria-label="View">
+                  {(["Read", "Source"] as const).map((m) => <button type="button" key={m} aria-pressed={(m === "Read") === asPage} onClick={() => setSourceView((was) => ({ ...was, [activeTab.id]: m === "Source" }))}>{m}</button>)}
+                </div>
+              )}
+              {asPage ? <PageReader key={activeTab.id} name={activeTab.name} text={activeTab.data.text ?? ""}
+                source={{ rootId: activeTab.rootId, environmentId: activeTab.environmentId, path: activeTab.path, name: activeTab.name, start: 0, end: 0 }}
+                insert={activeTab.data.truncated ? undefined : onHighlight} discuss={activeTab.data.truncated ? undefined : onDiscuss} /> : <SourceReader
                 key={activeTab.id}
                 source={{
                   rootId: activeTab.rootId,
@@ -2356,7 +2388,7 @@ export function ExplorerPane({
                 passage={activeDocPassage}
                 insert={activeTab.data.truncated ? undefined : onHighlight}
                 discuss={activeTab.data.truncated ? undefined : onDiscuss}
-              />
+              />}
             </>
           )}
         </div>
@@ -2679,3 +2711,44 @@ export function ExplorerPane({
     </div>
   );
 }
+
+/** A Markdown file as it reads. Words selected here become an excerpt of the file itself, with its place and revision. */
+function PageReader({ name, text, source, insert, discuss }: { name: string; text: string; source: FileSelection["source"]; insert: ((s: FileSelection) => void) | undefined; discuss: ((q: string) => void) | undefined }) {
+  const page = useRef<HTMLDivElement>(null), [at, setAt] = useState<{ x: number; y: number; range: [number, number] }>(), [hash, setHash] = useState(""), [told, tell] = useState("");
+  useEffect(() => { let live = true; setHash(""); setAt(undefined); void revision(text).then((h) => { if (live) setHash(h); }, () => {}); return () => { live = false; }; }, [text]);
+  useEffect(() => {
+    if (!insert && !discuss) return;
+    const update = () => {
+      const box = page.current, sel = window.getSelection();
+      if (!box || !sel?.rangeCount || sel.isCollapsed || !box.contains(sel.getRangeAt(0).startContainer) || !box.contains(sel.getRangeAt(0).endContainer)) return setAt(undefined);
+      const r = sel.getRangeAt(0), range = rangeInSource(text, box, r);
+      if (!range) return setAt(undefined);
+      const line = r.getClientRects()[0] ?? r.getBoundingClientRect(), frame = box.getBoundingClientRect();
+      const top = line.top - frame.top + box.scrollTop;
+      setAt({ range, x: Math.max(8, Math.min(line.left - frame.left, box.clientWidth - 210)), y: top - 42 >= box.scrollTop ? top - 42 : r.getBoundingClientRect().bottom - frame.top + box.scrollTop + 8 });
+      tell("");
+    };
+    document.addEventListener("selectionchange", update);
+    return () => document.removeEventListener("selectionchange", update);
+  }, [text, insert, discuss]);
+  const take = (use: (s: FileSelection) => void, said: string) => {
+    if (!at || !hash) return;
+    use({ source: { ...source, start: at.range[0], end: at.range[1], revision: hash }, text });
+    window.getSelection()?.removeAllRanges(); setAt(undefined); tell(said);
+  };
+  return (
+    <div ref={page} className="de-page gxp-page" tabIndex={0} role="region" aria-label={`${name}, as it reads`}>
+      <MarkdownPage text={text} />
+      {at && hash && (
+        <div className="gxp-pick" role="toolbar" aria-label="Selected words" style={{ left: at.x, top: at.y }} onMouseDown={(e) => e.preventDefault()}>
+          {insert && <button type="button" onClick={() => take(insert, "Excerpt added")}>Add to canvas</button>}
+          {discuss && <button type="button" onClick={() => take((s) => discuss("Explain this source selection (read only)\n" + describe(s.source, text.slice(s.source.start, s.source.end))), "Added to your message")}>Ask</button>}
+        </div>
+      )}
+      <span className="gxp-told" role="status">{told}</span>
+    </div>
+  );
+}
+const MarkdownPage = memo(function MarkdownPage({ text }: { text: string }) {
+  return <Reading blocks={useMemo(() => fromMarkdown(text, () => "").blocks, [text])} />;
+});

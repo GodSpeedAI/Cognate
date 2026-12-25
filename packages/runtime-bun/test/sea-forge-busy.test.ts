@@ -114,3 +114,26 @@ describe("SEA-Forge server_busy backpressure", () => {
     expect(elapsed).toBeLessThan(400 + 150);
   });
 });
+
+test("a request larger than the socket's buffer arrives whole, and an answer split inside a character is read whole", async () => {
+  const { exchange } = await import("../src/index.ts");
+  const path = `${process.env.TMPDIR ?? "/tmp"}/cg-large-${process.pid}.sock`;
+  const server = Bun.listen<{ size: number }>({
+    unix: path,
+    socket: {
+      open(socket) { socket.data = { size: 0 }; },
+      async data(socket, chunk) {
+        socket.data.size += chunk.length;
+        if (chunk.at(-1) !== 10) return;
+        const answer = Buffer.from(`${JSON.stringify({ size: socket.data.size, word: "é" })}\n`), middle = answer.indexOf(0xc3) + 1;
+        socket.write(answer.subarray(0, middle));
+        await Bun.sleep(20);
+        socket.write(answer.subarray(middle));
+      },
+    },
+  });
+  try {
+    const request = { content: "é".repeat(500_000) };
+    expect(await exchange(path, request, 5_000, 10_000)).toEqual({ size: Buffer.byteLength(JSON.stringify(request)) + 1, word: "é" });
+  } finally { server.stop(true); }
+});

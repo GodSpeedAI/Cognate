@@ -151,7 +151,7 @@ export function SourceReader({
               }
             }}
           >
-            Insert excerpt
+            Add to canvas
           </button>
         )}
         {discuss && selected && (

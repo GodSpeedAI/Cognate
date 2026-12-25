@@ -528,14 +528,20 @@ export function exchangeOnce(socketPath: string, request: unknown, timeoutMs: nu
       }, timeoutMs / 10);
     let timer = wait();
     let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
+    const decoder = new TextDecoder();
+    // A socket takes what fits in its buffer. The rest of a large request goes when it asks for more.
+    let unsent: Uint8Array = new TextEncoder().encode(`${JSON.stringify(request)}\n`);
+    const send = (s: { write(data: Uint8Array): number }) => {
+      if (unsent.length) unsent = unsent.subarray(Math.max(0, s.write(unsent)));
+    };
     Bun.connect({
       unix: socketPath,
       socket: {
-        open(s) {
-          s.write(`${JSON.stringify(request)}\n`);
-        },
+        open: send,
+        drain: send,
         data(_s, chunk) {
-          buffered += chunk.toString("utf8");
+          // Stream mode: a character split across two chunks is read whole.
+          buffered += decoder.decode(chunk, { stream: true });
           if (buffered.length > maxBytes) return finish(new ResponseTooLargeError());
           const newline = buffered.indexOf("\n");
           if (newline < 0) return;

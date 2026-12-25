@@ -117,13 +117,16 @@ export const explorerCss = `
 .gxp-tab-close:hover { background: var(--cg-hover); opacity: 1; color: var(--cg-text); }
 .gxp :focus-visible { outline: 2px solid var(--cg-focus, var(--cg-accent)); outline-offset: -2px; }
 
-@container (max-width: 345px) {
-  .gxp .gxp-device {max-width:76px;line-height:1.1}
-  .gxp .gxp-tab-explorer {padding-inline:6px}
-  .gxp .gxp-tab-explorer svg {display:none}
+.gxp .gxp-device { gap: 6px; padding-inline: 10px; white-space: nowrap; }
+.gxp-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* Narrow: the two fixed tabs keep their icon and name themselves in a tooltip, so files keep the room. */
+@container (max-width: 480px) {
+  .gxp .gxp-tab-explorer, .gxp .gxp-device { padding-inline: 10px; }
+  .gxp .gxp-tabs:has(.gxp-tab-doc) .gxp-tab-words { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .gxp .gxp-lang { display: none; }
 }
 .gxp-tab-sub::before {content:"· "}
-.gxp .gxp-vbar {row-gap:4px}
+.gxp .gxp-vbar {row-gap:4px;min-height:32px}
 .gxp .gxp-menu {max-height:min(50vh,250px);overflow:auto}
 /* Banners & Delete confirmation */
 .gxp-banner, .gxp-confirm {
@@ -315,7 +318,9 @@ export const explorerCss = `
   color: var(--cg-text-muted);
   font-size: 11.5px;
 }
-.gxp-wrap { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--cg-text-muted); }
+.gxp-wrap { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 24px; border-radius: var(--cg-radius-sm, 5px); color: var(--cg-text-muted); cursor: pointer; }
+.gxp-wrap input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; } .gxp-wrap:hover { background: var(--cg-hover); color: var(--cg-text); }
+.gxp-wrap:has(:checked) { color: var(--cg-accent); } .gxp-wrap:has(:focus-visible) { outline: 2px solid var(--cg-focus, var(--cg-accent)); outline-offset: -2px; }
 
 /* Empty state */
 .gxp-empty {

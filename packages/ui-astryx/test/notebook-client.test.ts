@@ -43,6 +43,18 @@ function server(initial: { name: string; raw: string; version: number }[], delay
   return { rows, stats, restore: () => (globalThis.fetch = real) };
 }
 
+test("how a notebook was last looked at is never taken for a notebook", async () => {
+  const s = server([{ name: "Plan", raw, version: 1 }]);
+  try {
+    const root = localRoot("looks"), at = root + ":book/" + encodeURIComponent("My plan: two");
+    for (const end of [":view", ":view:mode", ":right:view"]) localStorage.setItem(at + end, "Flow");
+    localStorage.setItem(at, raw);
+    const shelf = await new NotebookShelf({ url: "http://x" }, root).load();
+    expect(shelf.keys().length).toBe(2);
+    expect(shelf.keys().every((k) => !/:view/.test(k))).toBe(true);
+  } finally { s.restore(); }
+});
+
 describe("mechanism C: one writer per notebook key", () => {
   test("1x: retry, overwrite and edits for one key never run at the same time, and busy is derived from the queue", async () => {
     const s = server([{ name: "Notebook", raw, version: 1 }]);
@@ -424,7 +436,9 @@ test("an edit typed while reconciliation asks the server is saved, not reported 
     shelf.setItem(key, note("same"));
     await wait(45); // refused; reconciliation's request is in flight
     shelf.setItem(key, note("same, then more"));
-    await wait(150);
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline && s.rows.get("Notebook")!.raw !== note("same, then more")) await wait(10);
+    await wait(20);
     expect(shelf.conflicted()).toBe(false);
     expect(shelf.failed()).toBe(false);
     expect(s.rows.get("Notebook")!.raw).toBe(note("same, then more"));

@@ -15,6 +15,8 @@ export interface FileStat {
 export interface DirEntry {
   readonly name: string;
   readonly kind: "file" | "directory" | "other";
+  /** Bytes in a file, when the listing already knows. Without it a caller asks `stat`, once per entry. */
+  readonly size?: number;
 }
 
 /**
