@@ -67,12 +67,6 @@ export function readModel(source: string): ModelReading {
   return { ok: true, problems: [], concepts, links: links.filter((l) => l.from && l.to), other };
 }
 
-export const modelProjections = [
-  { id: "rdf", label: "Knowledge graph (RDF)", file: "model.ttl" },
-  { id: "calm", label: "Architecture (CALM)", file: "model.calm.json" },
-  { id: "archimate", label: "ArchiMate", file: "model.archimate.xml" },
-  { id: "bpmn", label: "Process (BPMN)", file: "model.bpmn" },
-] as const;
 /** DomainForge's own projection of a valid model. The file it returns is DomainForge's, unedited. */
 export function projectModel(source: string, format: string): string {
   if (source.length > MAX_MODEL) throw new Error("This model is too long to export here");
@@ -91,4 +85,17 @@ export function projectModel(source: string, format: string): string {
     case "bpmn": return file(graph.exportBpmn(), "model.bpmn");
     default: throw new Error("Unknown export format");
   }
+}
+
+/** Server only: read or project one model for a page. It parses text and stores nothing; the host checks who asks. */
+export async function serveModel(request: Request): Promise<Response> {
+  const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
+  if (request.method !== "POST" || request.headers.get("content-type") !== "application/json") return new Response(null, { status: 415, headers });
+  // A model travels as JSON, where one character can take six bytes. Anything longer cannot be a model we would read.
+  if (Number(request.headers.get("content-length") ?? 0) > MAX_MODEL * 6 + 1_000) return new Response(null, { status: 413, headers });
+  const body = (await request.json().catch(() => null)) as { source?: unknown; format?: unknown } | null;
+  if (typeof body?.source !== "string" || (body.format !== undefined && typeof body.format !== "string")) return new Response(null, { status: 400, headers });
+  if (body.format === undefined) return Response.json(readModel(body.source), { headers });
+  try { return Response.json({ text: projectModel(body.source, body.format) }, { headers }); }
+  catch (error) { return Response.json({ message: error instanceof Error ? error.message : "This model could not be exported" }, { status: 422, headers }); }
 }

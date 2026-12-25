@@ -17,6 +17,27 @@ export type Semantics = {
   known?: readonly (Concept & { path: string })[];
 };
 
+const formats: readonly ModelExport[] = [
+  { id: "rdf", label: "Knowledge graph (RDF)", file: "model.ttl" },
+  { id: "calm", label: "Architecture (CALM)", file: "model.calm.json" },
+  { id: "archimate", label: "ArchiMate", file: "model.archimate.xml" },
+  { id: "bpmn", label: "Process (BPMN)", file: "model.bpmn" },
+];
+/** DomainForge behind a host's own route. */
+export function semanticsAt(url: string, token?: string): Semantics {
+  const post = async (body: object) => {
+    const reply = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) }, body: JSON.stringify(body) });
+    const answer: unknown = await reply.json().catch(() => null);
+    if (!reply.ok || !answer) throw new Error((answer as { message?: string } | null)?.message ?? "The model could not be checked");
+    return answer;
+  };
+  return {
+    read: async (source) => (await post({ source })) as ModelReading,
+    exports: formats,
+    project: async (source, format) => ((await post({ source, format })) as { text: string }).text,
+  };
+}
+
 /** A concept's name is the first line of the item, without Markdown marks. */
 export const nameOf = (i: Item) =>
   (i.text.split("\n").find((l) => l.trim()) ?? "").replace(/[*_`#\[\]"\\]/g, "").replace(/\s+/g, " ").trim().slice(0, 80);

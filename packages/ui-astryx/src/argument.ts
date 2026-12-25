@@ -8,7 +8,8 @@ export type Backing = "none" | "reasoned" | "cited" | "recorded";
 export type Standing = { for: Item[]; against: Item[]; backing: Backing };
 export type Gap = { id: string; kind: "unsupported" | "disputed" | "untested" | "open" | "unobserved" | "loose"; about: Item; says: string };
 
-const isRecord = (i: Item) => i.kind === "File" && i.text.startsWith("record:");
+// Registering an artifact records who owns it, so citing one is a citation and not a verdict.
+const isRecord = (i: Item) => i.kind === "File" && i.text.startsWith("record:") && !i.text.startsWith("record:artifact:");
 const isSource = (i: Item) => !!i.highlight || !!i.web || i.kind === "File";
 
 export function standing(book: Book, id: string): Standing {

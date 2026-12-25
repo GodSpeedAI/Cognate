@@ -18,7 +18,7 @@ function line(i: Item): string {
   const h = i.highlight, what = i.role ?? (h || i.web ? "excerpt" : i.kind.toLowerCase());
   const where = i.web ? `web page ${i.web.url}, captured ${i.web.captured.slice(0, 10)}`
     : h ? `file ${h.path ?? h.name}, characters ${h.start}-${h.end}${h.revision ? ", revision " + h.revision.slice(0, 19) : ""}`
-    : i.kind === "File" ? "reference" : i.origin ? "earlier agent text" : "";
+    : i.kind === "File" ? "reference" : i.origin?.startsWith("record:") ? "copy of a registered artifact" : i.origin ? "earlier agent text" : "";
   return `${tag(i.id)} ${what}${where ? ` (${where})` : ""}: ${JSON.stringify(clip(i.text))}`;
 }
 export function question(intent: Intent, items: readonly Item[], links: readonly Edge[]): string {

@@ -28,6 +28,8 @@ import { Bars, caretOf, atEdge, placeCaret, Excerpt, FrameMap, ModelCard, Prose,
 import { flowMarkdown, fromMarkdown, toMarkdown, type Block } from "./markdown.ts";
 import { gaps, standing } from "./argument.ts";
 import { arrange, draftModel, sketchOf, type Semantics } from "./model.ts";
+import { Artifacts, ArtifactCard, useArtifacts } from "./Artifacts.tsx";
+import { artifactOf, artifactRef, draftsOf } from "./artifacts.ts";
 import { question, readReply, type Intent } from "./ask.ts";
 
 type Source = { id: string; label: string; view: ReactNode };
@@ -47,6 +49,8 @@ type Props = {
   openWeb?: ((web: WebSource, words: string) => void) | undefined;
   /** DomainForge, as the host runs it. Without it a model is kept but not checked. */
   semantics?: Semantics | undefined;
+  /** Where the host serves SEA-Forge's artifact ledger. Without it, work here cannot be registered. */
+  artifacts?: NotebookEndpoint | undefined;
   /** Write Markdown to a file the person owns. Resolves to where it was written. */
   saveMarkdown?: ((name: string, text: string) => Promise<string>) | undefined;
   reveal?: (passage?:Passage)=>void;
@@ -54,6 +58,16 @@ type Props = {
   setDestination?:(side:"main"|"right")=>void;
   openFile?: (path: string,resource?: Item["resource"]) => void;
 };
+/** Save under the first free name. A file that is already there may be somebody's work, so it is never replaced. */
+export async function saveUnderFreeName(name: string, create: (path: string) => Promise<unknown>): Promise<string> {
+  const [, stem, end] = /^(.*?)(\.[^.]*)?$/.exec(name)!;
+  for (let n = 1; n <= 30; n++) {
+    const path = n === 1 ? name : `${stem} ${n}${end ?? ""}`;
+    try { await create(path); return path; }
+    catch (error) { if (!/exist/i.test(error instanceof Error ? error.message : "")) throw error; }
+  }
+  throw new Error("Files with this name already exist. Rename the notebook first.");
+}
 type Mode = "Freeform" | "Flow";
 const uid = () => crypto.randomUUID();
 const clamp = (z: number) => Math.min(4, Math.max(0.05, z));
@@ -315,7 +329,7 @@ const bounds = (items: readonly Item[]) => {
 };
 
 function Workspace({
-  scope, sources = [], proposals = [], onDiscuss, openFile, fileSelection, clip, openWeb, semantics, saveMarkdown, reveal,
+  scope, sources = [], proposals = [], onDiscuss, openFile, fileSelection, clip, openWeb, semantics, artifacts, saveMarkdown, reveal,
   destination, setDestination, shelf, shared, side, title, names, visit, others, lead, tail,
 }: Props & Page & { shared: ReturnType<typeof useBook>; side: "main"|"right" }) {
   const { start, book, setBook, current, message, status, previous, undo, redo, editing, touched, key, revision } = shared;
@@ -347,7 +361,7 @@ function Workspace({
   const [focusOn, focus] = useState<Focus>();
   const [slash, setSlash] = useState<null | { id: string; mark: "/" | "[["; query: string; from: number; x: number }>(null);
   const [option, setOption] = useState(0);
-  const [panel, setPanel] = useState<"" | "find" | "gaps" | "keys">("");
+  const [panel, setPanel] = useState<"" | "find" | "gaps" | "keys" | "artifacts">("");
   const [review, setReview] = useState<Proposal | null>(null);
   const [connecting, setConnecting] = useState<{item: Item; side: Side} | null>(null);
   const [notice, say] = useState("");
@@ -365,6 +379,9 @@ function Workspace({
   const first = active[0];
   const board = useMemo(() => book.items.filter((i) => !i.flowOnly), [book.items]);
   const missing = useMemo(() => gaps(book), [book]);
+  const placed = useMemo(() => book.items.flatMap((i) => (i.kind === "File" && artifactOf(i.text)) || artifactOf(i.origin) || []), [book.items]);
+  const ledger = useArtifacts(artifacts, panel === "artifacts" || placed.length > 0);
+  const [record, showRecord] = useState("");
 
   // ---- saving and history -----------------------------------------------------------------------------
   function save(b: Book) {
@@ -1228,6 +1245,7 @@ function Workspace({
     ];
     return entries.length ? <Menu label="Model actions" icon="more" end choices={entries} /> : null;
   }
+  const adapted = (origin: string) => { const id = artifactOf(origin); return id ? ledger.held?.artifacts.find((a) => a.id === id)?.name ?? "a registered artifact" : origin; };
   const body = (i: Item): ReactNode => {
     const live = flow || inside === i.id, s = source(i);
     const prose = (hint = hints[i.kind] ?? "Write") => (
@@ -1243,7 +1261,8 @@ function Workspace({
           {(live || i.text) && <figcaption>{prose()}{i.web && <a href={i.web.url} target="_blank" rel="noopener noreferrer">{i.web.title || i.web.url}</a>}</figcaption>}
         </figure>
       );
-      case "File": return s ? <div className="cw-record"><header><Glyph name="file" /><span>{s.label}</span></header><div className="cw-scroll" tabIndex={0} aria-label={s.label}>{s.view}</div></div>
+      case "File": { const held = artifactOf(i.text); if (held) return <ArtifactCard id={held} state={ledger} open={() => { showRecord(held); setPanel("artifacts"); }} />; }
+        return s ? <div className="cw-record"><header><Glyph name="file" /><span>{s.label}</span></header><div className="cw-scroll" tabIndex={0} aria-label={s.label}>{s.view}</div></div>
         : <button type="button" className="cw-file" disabled={!openFile || i.text.startsWith("record:") || i.text.startsWith("surface:")} onClick={() => openFile?.(i.text, i.resource)}><Glyph name="file" /><span>{label(i)}<small>{/^(record|surface):/.test(i.text) ? "Not available here" : i.text}</small></span></button>;
       case "Model": return <ModelCard item={i} semantics={semantics} live={live} change={setText(i)} pick={pick(i)} actions={modelActions(i)} />;
       case "Table": return <>{!(live && (inside === i.id || focusOn?.id === i.id)) && <Grid text={i.text || "Name,Value"} open={visit} />}{live && <details className="cw-data" open={!flow && inside === i.id}><summary>Edit values</summary>{prose()}</details>}</>;
@@ -1302,7 +1321,7 @@ function Workspace({
         {i.kind === "Frame" ? (
           <><header className="cw-frame-name">{work ? body(i) : <span>{i.text || "Frame"}</span>}</header>{far && <FrameMap frame={i} book={book} />}</>
         ) : (
-          <>{statement(i)}<div className="cw-content">{body(i)}</div>{i.origin && <small className="cw-origin">Adapted from {i.origin}</small>}</>
+          <>{statement(i)}<div className="cw-content">{body(i)}</div>{i.origin && <small className="cw-origin">Adapted from {adapted(i.origin)}</small>}</>
         )}
         {stop >= 0 && <i className="cw-stop" title={`Stop ${stop + 1} on the route`}>{stop + 1}</i>}
         {on && selected.length === 1 && !hand && (
@@ -1317,7 +1336,7 @@ function Workspace({
         )}
       </article>
     );
-  }), [flow, book, board, selected, inside, seen, far, hand, connecting, focusOn, draft?.target, sources, semantics, reveal, openFile, openWeb, visit]);
+  }), [flow, book, board, selected, inside, seen, far, hand, connecting, focusOn, draft?.target, sources, ledger, semantics, reveal, openFile, openWeb, visit]);
 
   // ---- the document -----------------------------------------------------------------------------------------------
   const [dropAt, setDropAt] = useState<{ id: string; after: boolean } | null>(null);
@@ -1367,7 +1386,7 @@ function Workspace({
           </div>
           {(i.kind === "Heading" || i.kind === "Section") && <button type="button" className="cw-fold" aria-expanded={!i.collapsed} aria-label={i.collapsed ? "Expand" : "Collapse"} onClick={() => mark((o) => { if (o.collapsed) delete o.collapsed; else o.collapsed = true; }, [i.id])}><Glyph name={i.collapsed ? "next" : "down"} /></button>}
           {i.kind === "List" && <span className="cw-mark" aria-hidden="true">{i.ordered ? number + "." : "•"}</span>}
-          <div className="cw-block">{statement(i)}{body(i)}{i.origin && <small className="cw-origin">Adapted from {i.origin}</small>}</div>
+          <div className="cw-block">{statement(i)}{body(i)}{i.origin && <small className="cw-origin">Adapted from {adapted(i.origin)}</small>}</div>
           {slash?.id === i.id && offered.length > 0 && (
             <div className="cw-pop cw-slash" role="listbox" aria-label={slash.mark === "/" ? "Insert" : "Link to"} style={{ insetInlineStart: Math.max(0, slash.x) }}>
               {offered.map((o, n) => (
@@ -1487,6 +1506,7 @@ function Workspace({
     ? [["/", "Insert anything"], ["[[", "Link to a notebook or concept"], ["Enter", "New block"], ["Shift Enter", "New line"], ["Tab", "Nest"], ["Alt ↑ ↓", "Move a block"], ["Shift click", "Select a range"], ["Ctrl B, I, E", "Bold, italic, code"], ["Esc", "Select the block"], ["Ctrl F", "Find"], ["Ctrl Z", "Undo"]]
     : [["Double-click", "Write a note"], ["N, T, F", "Note, text, frame"], ["Scroll", "Move around"], ["Ctrl scroll", "Zoom"], ["Drag empty space", "Move around"], ["Shift drag", "Select a region"], ["Enter", "Work inside an item"], ["Esc", "Step back out"], ["Alt drag", "Ignore alignment"], ["Shift 1, Shift 2", "Fit all, fit selection"], ["Ctrl D", "Duplicate"], ["Ctrl F", "Find"], ["Ctrl Z", "Undo"]];
 
+  const sideTitle = review ? "Agent text" : { "": "", find: "Find", gaps: "What this still needs", keys: "Shortcuts", artifacts: "Artifacts" }[panel];
   const paused = shared.unsaved, stops = book.route.length;
   const full = byId(book, shown);
   return (
@@ -1510,6 +1530,7 @@ function Workspace({
         )}
         <button type="button" className="cw-tool" title="Undo (Ctrl Z)" aria-label="Undo" disabled={!undo.current.length} onClick={() => history()}><Glyph name="undo" /></button>
         <button type="button" className="cw-tool" title="Redo (Ctrl Shift Z)" aria-label="Redo" disabled={!redo.current.length} onClick={() => history(false)}><Glyph name="redo" /></button>
+        {artifacts && <button type="button" className="cw-tool" title="Register this work and see what is registered" aria-pressed={panel === "artifacts"} onClick={() => setPanel(panel === "artifacts" ? "" : "artifacts")}><Glyph name="seal" />Artifacts</button>}
         <button type="button" className="cw-tool" title="Find (Ctrl F)" aria-label="Find" aria-pressed={panel === "find"} onClick={() => setPanel(panel === "find" ? "" : "find")}><Glyph name="find" /></button>
         {!flow && stops > 0 && <button type="button" className="cw-tool" title="Walk through the route" onClick={() => go(0)}><Glyph name="play" />Present</button>}
         <Menu label="Notebook actions" icon="more" choices={bookMenu} end />
@@ -1596,9 +1617,9 @@ function Workspace({
           )}
         </div>
         {(review || panel) && (
-          <aside className="cw-side" aria-label={review ? "Agent text" : panel === "find" ? "Find" : panel === "gaps" ? "What this still needs" : "Shortcuts"}>
+          <aside className="cw-side" aria-label={sideTitle}>
             <header>
-              <h2>{review ? "Agent text" : panel === "find" ? "Find" : panel === "gaps" ? "What this still needs" : "Shortcuts"}</h2>
+              <h2>{sideTitle}</h2>
               <button type="button" className="cw-tool" aria-label="Close panel" onClick={() => { if (review) setReview(null); else setPanel(""); area.current?.focus({ preventScroll: true }); }}><Glyph name="close" /></button>
             </header>
             {review && reply ? (
@@ -1626,6 +1647,20 @@ function Workspace({
                 {!missing.length && <p className="cw-quiet">Every claim, question and expectation is connected to something.</p>}
                 {onDiscuss && missing.length > 0 && <footer><button type="button" className="cw-tool" onClick={() => ask("gaps", missing.map((g) => g.about))}><Glyph name="ask" />Ask what would settle these</button></footer>}
               </>
+            ) : panel === "artifacts" ? (
+              <Artifacts state={ledger} drafts={draftsOf(book, active, title)} placed={placed} shown={record} show={showRecord}
+                place={(id, madeFrom) => {
+                  if (book.items.some((i) => i.kind === "File" && i.text === artifactRef(id))) return say("It is already here");
+                  const card = add("File", artifactRef(id), { quiet: true, w: 300, h: 178 });
+                  if (madeFrom && !flow && byId(book, madeFrom)) edit((b) => { b.links.push({ id: uid(), from: card, to: madeFrom, relation: "derived from", label: "", dashed: false, directed: true }); });
+                }}
+                copy={(a, content) => {
+                  const origin = artifactRef(a.id);
+                  if (a.type === "sea_model") add("Model", content, { quiet: true, origin });
+                  else if (flow) insertBlocks(fromMarkdown(content).blocks.map((b) => ({ ...b, origin })));
+                  else add("Note", content.slice(0, 20_000), { quiet: true, w: 340, h: 320, origin });
+                  say("Added a copy you can change. The registered artifact stays as it is.");
+                }} />
             ) : <dl className="cw-keys">{shortcuts.map(([k, v]) => <div key={k}><dt><kbd>{k}</kbd></dt><dd>{v}</dd></div>)}</dl>}
           </aside>
         )}
