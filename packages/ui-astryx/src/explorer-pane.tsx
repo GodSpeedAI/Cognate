@@ -243,6 +243,10 @@ function RevealSvg() {
   );
 }
 
+const line = { width: 14, height: 14, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true } as const;
+const WrapSvg = () => <svg {...line}><path d="M2 4h12M2 8h9.5a2.25 2.25 0 0 1 0 4.5H8M9.5 11 8 12.5 9.5 14M2 12.5h3" /></svg>;
+const DeviceSvg = () => <svg {...line}><rect x="2.5" y="3" width="11" height="7.5" rx="1.2" /><path d="M1.5 13h13" /></svg>;
+
 function CopySvg() {
   return (
     <svg
@@ -1634,7 +1638,7 @@ export function ExplorerPane({
           }}
         >
           <ExplorerTabSvg />
-          <span>Explorer</span>
+          <span className="gxp-tab-words">Explorer</span>
         </button>
         <div ref={docTabsRef} className="gxp-doc-tabs">
           {openTabs.map((tab) => {
@@ -1721,11 +1725,13 @@ export function ExplorerPane({
             type="button"
             role="tab"
             title="Open individual files from this device"
+            aria-label={"Device files" + (deviceDirty ? ", unsaved changes" : "")}
             aria-selected={device}
             className={"gxp-tab gxp-device" + (device ? " gxp-tab-active" : "")}
             onClick={() => showDevice(true)}
           >
-            Device files{deviceDirty ? " •" : ""}
+            <DeviceSvg />
+            <span className="gxp-tab-words">Device files</span>{deviceDirty ? " •" : ""}
           </button>
         )}
       </div>
@@ -2182,7 +2188,8 @@ export function ExplorerPane({
                 <RefreshSvg />
               </button>
             )}
-            <label className="gxp-wrap">
+            <label className="gxp-wrap" title={wrap ? "Lines wrap to the pane" : "Lines keep their length"}>
+              <WrapSvg />
               <input
                 type="checkbox"
                 checked={wrap}
@@ -2194,8 +2201,8 @@ export function ExplorerPane({
                     return next;
                   })
                 }
-              />{" "}
-              Wrap
+              />
+              <span className="gxp-sr">Wrap</span>
             </label>
             <button
               type="button"

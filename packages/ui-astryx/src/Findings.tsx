@@ -66,7 +66,7 @@ export function lapsed(f: Finding, claim?: string): string {
 
 export function FindingCard({ id, state, claim, again, open }: { id: string; state: FindingState; claim: string | undefined; again: ((f: Finding) => Promise<string>) | undefined; open: (() => void) | undefined }) {
   const f = state.all.find((x) => x.id === id), [busy, setBusy] = useState(false), [told, setTold] = useState("");
-  if (!f) return <div className="cw-record cw-finding"><header><Glyph name="find" /><span>Evidence</span></header><p>{state.problem || "RealityTrace has no such record here."}</p></div>;
+  if (!f) return <div className="cw-record cw-finding"><header><Glyph name="find" /><span>Evidence</span></header><p>{state.problem || (state.can ? "RealityTrace has no such record here." : "Reading RealityTrace’s record…")}</p></div>;
   const old = lapsed(f, claim);
   return (
     <div className="cw-record cw-finding" data-points={f.direction} data-old={!!old || undefined}>

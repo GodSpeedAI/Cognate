@@ -109,13 +109,16 @@ export function claimChecks(ports: ClaimPorts) {
     if (!rows.length || !ports.bin) return [];
     const ledger = await inTurn(ports.home, async () => (await rt(["ledger", "export", "--repo", await enrolled()])) as Entry[]);
     const recorded = new Map(ledger.filter((e) => e.record_kind === "evidence.created").flatMap((e) => (e.payload.evidence ?? []).map((v) => [v.evidence_id, { v, position: `${e.ledger_id}:${e.append_ordinal}` }] as const)));
+    // Many findings look at one file: it is read once.
+    const texts = new Map<string, Promise<string | null | undefined>>();
+    const textOf = (s: ClaimSubject) => { const k = JSON.stringify([s.environmentId, s.rootId, s.path]); if (!texts.has(k)) texts.set(k, Promise.resolve(ports.read(s)).catch(() => undefined)); return texts.get(k)!; };
     return Promise.all(rows.flatMap((r) => {
       const found = recorded.get(r.id);
       // A row without its record, or beside a record of another question, is not evidence.
       if (!found || found.v.question_ref !== r.question) return [];
       const { question: _, ...rest } = r, d = found.v.direction;
       return [(async (): Promise<ClaimFinding> => {
-        const text = r.check.kind === "model" ? r.check.source : await ports.read(r.check.subject).catch(() => undefined);
+        const text = r.check.kind === "model" ? r.check.source : await textOf(r.check.subject);
         return { ...rest, direction: d === "supports" || d === "contradicts" ? d : "unknown", reliability: found.v.reliability ?? "unknown", position: found.position, now: text === undefined ? "unread" : text === null ? "gone" : sha(text) === r.digest ? "same" : "changed" };
       })()];
     }));

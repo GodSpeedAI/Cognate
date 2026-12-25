@@ -46,7 +46,7 @@ export function useArtifacts(endpoint: NotebookEndpoint | undefined, wanted: boo
     const reply = await call().catch(() => ({ ok: false, message: "SEA-Forge could not be reached." }) as Answer & Partial<Holdings>);
     if (turn !== live.current) return;
     if (reply.ok && reply.artifacts && reply.works) { setHeld(reply as Holdings); setProblem(""); }
-    else setProblem(reply.message ?? "SEA-Forge could not be reached.");
+    else setProblem(/no response within/.test(reply.message ?? "") ? "SEA-Forge is still checking its records and has not answered yet." : reply.message ?? "SEA-Forge could not be reached.");
   }, [call]);
   useEffect(() => {
     if (!url || !wanted) return;
@@ -171,7 +171,7 @@ function Record({ a, state, place, copy }: { a: Holding; state: ArtifactState; p
       <footer>
         <button type="button" className="cw-tool" onClick={() => place(a.id)}>Place here</button>
         <button type="button" className="cw-tool" onClick={() => void open()}>Work from a copy</button>
-        {next.map((s) => <button key={s.gate.hash} type="button" className="cw-tool" title={`Gate ${s.gate.ref}`} disabled={!!busy} onClick={() => void act(s.gate.hash, { op: "advance", gate: s.gate.hash })}>{busy === s.gate.hash ? "Checking the evidence…" : stepWords[s.kind] ?? cap(s.kind)}{s.kind === "demote" ? ` to ${s.to}` : ""}</button>)}
+        {next.map((s) => <button key={s.gate.hash} type="button" className={s.kind === "demote" ? "cw-tool" : "cw-tool cw-primary"} title={`Gate ${s.gate.ref}`} disabled={!!busy} onClick={() => void act(s.gate.hash, { op: "advance", gate: s.gate.hash })}>{busy === s.gate.hash ? "Checking the evidence…" : stepWords[s.kind] ?? cap(s.kind)}{s.kind === "demote" ? ` to ${s.to}` : ""}</button>)}
         {a.identity !== "attested" && <button type="button" className="cw-tool" disabled={!!busy} onClick={() => void act("attest", { op: "attest" })}>{busy === "attest" ? "Attesting…" : "Attest identity"}</button>}
       </footer>
       {!next.some((s) => s.kind !== "demote") && a.stage !== "capital" && <p className="cw-quiet">This cell has no gate for the next stage of this kind of work, so it stays here until one is defined.</p>}
@@ -193,7 +193,7 @@ export function Artifacts({ state, drafts, placed, shown, show, place, copy }: {
 }) {
   const [pick, setPick] = useState<Pick>();
   const { held, problem } = state;
-  if (!held) return <p className="cw-quiet" role="status">{problem || "Reading the ledger…"} {problem && <button type="button" className="cw-tool" onClick={() => void state.refresh()}>Try again</button>}</p>;
+  if (!held) return <div className="cw-wait" role="status"><p>{problem || "Reading the ledger…"}</p>{problem && <button type="button" className="cw-tool" onClick={() => void state.refresh()}>Try again</button>}</div>;
   const waiting = held.works.filter((w) => !w.artifact_id), here = held.artifacts.filter((a) => placed.includes(a.id));
   if (pick) return <Register pick={pick} state={state} placed={here} cancel={() => setPick(undefined)} done={(id) => { setPick(undefined); show(id); place(id, pick.draft?.id); }} />;
   return (
