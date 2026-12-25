@@ -6,7 +6,9 @@ import { webUrl } from "./composition.ts";
 import { cells, type Block } from "./markdown.ts";
 
 const INLINE = /(`+)(.+?)\1(?!`)|\[\[([^\][\n]{1,200})\]\]|!?\[([^\][\n]*)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)?)\)|(\*\*|__)(?=\S)(.+?)(?<=\S)\6|~~(?=\S)(.+?)(?<=\S)~~|(\*|_)(?=\S)(.+?)(?<=\S)\9(?![\w*])|(https?:\/\/[^\s<>()"']+[^\s<>()"'.,;:!?])/;
-export const hasMarkup = (text: string) => INLINE.test(text);
+/** A list entry or a heading inside a note: its indent, its mark, and the words after it. */
+const LINE = /^( *)(?:([-*+]|\d+[.)])|(#{1,6})) +(?=\S)/;
+export const hasMarkup = (text: string) => INLINE.test(text) || text.split("\n").some((l) => LINE.test(l));
 type Open = ((title: string) => void) | undefined;
 
 /** `at` is where this text starts in the source, so a click in the reading view lands on the same letter. */
@@ -42,6 +44,21 @@ export const Inline = memo(function Inline({ text, at = 0, open }: { text: strin
   }
   return <>{out}</>;
 });
+
+/** A note as it reads: list entries and headings by line, everything else as it was typed. */
+export function Lines({ text, open }: { text: string; open?: Open }): ReactNode {
+  const lines = text.split("\n");
+  if (!lines.some((l) => LINE.test(l))) return <Inline text={text} open={open} />;
+  let at = 0;
+  return lines.map((line) => {
+    const from = at, m = LINE.exec(line), last = from + line.length === text.length;
+    at += line.length + 1;
+    if (!m) return <Fragment key={from}><Inline text={line} at={from} open={open} />{last ? null : "\n"}</Fragment>;
+    const words = <Inline text={line.slice(m[0].length)} at={from + m[0].length} open={open} />;
+    return m[3] ? <strong key={from} className="cw-row-text">{words}</strong>
+      : <span key={from} className="cw-row-text cw-row-entry" style={{ marginInlineStart: `${m[1]!.length * 0.55}em` }}><span aria-hidden="true" data-at={from + m[1]!.length}>{/\d/.test(m[2]!) ? m[2] : "•"}</span><span>{words}</span></span>;
+  });
+}
 
 /** The source offset under a point in the reading view. */
 export function offsetAt(root: Element, x: number, y: number): number | undefined {

@@ -240,6 +240,7 @@ body.is-col-resizing .resize-handle:active::after {
 .cw-role+.cw-content{padding-block-start:3px}
 .cw-origin{display:block;padding:0 13px 8px;color:var(--cg-text-muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
+.cw-prose .cw-row-text{display:block}.cw-prose .cw-row-entry{display:grid;grid-template-columns:1.25em minmax(0,1fr)}
 .cw-prose{min-height:1.5em;white-space:pre-wrap;overflow-wrap:anywhere;outline:0!important;font-size:inherit}
 .cw-prose[data-empty]::before,.cw-prose[contenteditable]:empty::before{content:attr(data-hint);color:var(--cg-text-muted);pointer-events:none}
 .cw article:not([data-inside]) .cw-prose[data-empty]::before{opacity:.7}

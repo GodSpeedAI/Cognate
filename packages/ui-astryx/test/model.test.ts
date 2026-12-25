@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { arrange, draftModel, nameOf } from "../src/model.ts";
-import { question, readReply, tag } from "../src/ask.ts";
+import { named, question, readReply, tag } from "../src/ask.ts";
 import type { Edge, Item } from "../src/composition.ts";
 
 const note = (id: string, text: string, rest: Partial<Item> = {}): Item => ({ id, kind: "Note", text, x: 0, y: 0, w: 1, h: 1, ...rest });
@@ -53,4 +53,11 @@ test("a reply becomes objects tied to what was asked about; forged sources and u
   expect(r.blocks.map((x) => x.kind)).toEqual(["Paragraph", "Model", "Note", "Paragraph"]);
   expect(r.links).toEqual([{ from: b.id, to: a.id, relation: "contradicts", label: "" }, { from: r.blocks[2]!.id, to: a.id, relation: "explains", label: "" }]);
   expect(r.ignored).toEqual(["#zzzzzz -> supports -> #aaaaaa"]);
+});
+
+test("a person reads names where an agent wrote tags", () => {
+  const items = [{ id: "7fff20aa-0", kind: "Note", text: "Attestation\nMore" }, { id: "139335bb-0", kind: "Note", text: "Ledger entry" }] as never;
+  expect(named('- **#7fff20 note: "Attestation"** refers to `#139335`, and #abcdef stays', items)).toBe("- **“Attestation”** refers to “Ledger entry”, and #abcdef stays");
+  expect(named('`#139335 note: "Ledger entry"` is a record', items)).toBe("“Ledger entry” is a record");
+  expect(readReply("#7fff20 supports #139335", items).blocks[0]!.text).toBe("“Attestation” supports “Ledger entry”");
 });

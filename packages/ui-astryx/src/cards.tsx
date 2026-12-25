@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { Book, Highlight, Item, WebSource } from "./composition.ts";
 import { Glyph } from "./glyphs.tsx";
-import { hasMarkup, Inline, offsetAt } from "./prose.tsx";
+import { hasMarkup, Lines, offsetAt } from "./prose.tsx";
 import { arrange, type ModelReading, type Semantics } from "./model.ts";
 
 /** Selection offsets inside an editable element, counted in its own text. */
@@ -99,7 +99,7 @@ export function Prose({ item, live, change, keys, hint, focus, open, leave }: {
           set(true);
         }}
         onFocus={(e) => { if (live && e.target === e.currentTarget) { caret.current ??= item.text.length; set(true); } }}>
-        <Inline text={item.text} open={open} />
+        <Lines text={item.text} open={open} />
       </div>
     );
   return (

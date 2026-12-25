@@ -1304,7 +1304,7 @@ function Workspace({
     ];
     return entries.length ? <Menu label="Model actions" icon="more" end choices={entries} /> : null;
   }
-  const adapted = (origin: string) => { const id = artifactOf(origin); return id ? ledger.held?.artifacts.find((a) => a.id === id)?.name ?? "a registered artifact" : origin; };
+  const adapted = (origin: string) => { const id = artifactOf(origin); return id ? ledger.held?.artifacts.find((a) => a.id === id)?.name ?? "a registered artifact" : /^(evt_)?[0-9a-f-]{20,}$/i.test(origin) ? "an agent's answer" : origin; };
   const body = (i: Item): ReactNode => {
     const live = flow || inside === i.id, s = source(i);
     const prose = (hint = hints[i.kind] ?? "Write") => (

@@ -6,10 +6,10 @@ import { fromMarkdown, type Block } from "./markdown.ts";
 
 export const tag = (id: string) => "#" + id.replaceAll("-", "").slice(0, 6);
 export const intents = {
-  explain: "Explain what this material says and what it depends on.",
-  relate: "Work out how these items relate. Say where they agree, conflict or leave something out.",
-  gaps: "Find what is missing: unsupported claims, untested assumptions, and the observation that would settle each one.",
-  model: "Propose the concepts and relationships in this material as a formal model.",
+  explain: "Explain what this material says and what it depends on. Start from the items given here.",
+  relate: "Work out how these items relate. Say where they agree, conflict or leave something out. The items given here are enough: answer straight away, without searching files.",
+  gaps: "Find what is missing: unsupported claims, untested assumptions, and the observation that would settle each one. Work from the items given here.",
+  model: "Propose the concepts and relationships in this material as a formal model. The items given here are enough: answer straight away, without searching files.",
 } as const;
 export type Intent = keyof typeof intents;
 const clip = (s: string, n = 1200) => (s.length > n ? s.slice(0, n) + "…" : s);
@@ -34,6 +34,16 @@ export function question(intent: Intent, items: readonly Item[], links: readonly
 
 export type ProposedLink = { from: string; to: string; relation?: Relation; label: string };
 export type Proposed = { blocks: Block[]; links: ProposedLink[]; ignored: string[] };
+/** A tag is for the agent. A person reads the words of the thing it stands for. */
+export function named(text: string, existing: readonly Item[]): string {
+  const byTag = new Map(existing.map((i) => [tag(i.id), i.text.trim().split("\n")[0]!]));
+  return text.replace(/`(#[0-9a-f]{6}\b[^`\n]*)`/g, "$1").replace(/(#[0-9a-f]{6})\b(?:\s+[a-z]+)?(?::?\s*["“]([^"”\n]*)["”])?/g, (all, found: string, quoted: string | undefined) => {
+    const words = byTag.get(found);
+    if (words === undefined) return all;
+    const said = `“${words.length > 60 ? words.slice(0, 59).trimEnd() + "…" : words}”`;
+    return quoted === undefined ? all.replace(found, said) : said;
+  });
+}
 /** Read a reply as material. `existing` is what the person has; a tag that matches none is reported. */
 export function readReply(text: string, existing: readonly Item[], id?: () => string): Proposed {
   const byTag = new Map(existing.map((i) => [tag(i.id), i.id])), fresh = new Map<string, string>();
@@ -71,7 +81,7 @@ export function readReply(text: string, existing: readonly Item[], id?: () => st
     } else if (b.kind === "Image" || b.kind === "File" || b.highlight || b.web || b.origin) {
       // A reply cannot claim a source, an attribution or a host reference it was not given.
       blocks.push({ id: b.id, kind: "Paragraph", text: b.text });
-    } else blocks.push(b);
+    } else blocks.push(b.kind === "Code" ? b : { ...b, text: named(b.text, existing) });
   }
   return { blocks, links, ignored };
 }
