@@ -27,7 +27,9 @@
     "./surfaces": "./src/personal-surface.ts",
     "./personal-surfaces": "./src/PersonalSurfaces.tsx",
     "./explorer": "./src/explorer.ts",
-    "./styles": "./src/styles.ts"
+    "./styles": "./src/styles.ts",
+    "./trajectory": "./src/trajectory.ts",
+    "./trajectory-view": "./src/Trajectory.tsx"
   },
   "dependencies": {
     "@astryxdesign/core": "0.7.28",
