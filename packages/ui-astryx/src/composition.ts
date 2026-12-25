@@ -14,11 +14,47 @@ export const kinds = [
   "Highlight",
   "Frame",
   "File",
+  "Quote",
+  "Divider",
+  "Model",
 ] as const;
 export type Kind = (typeof kinds)[number];
 export type Highlight = {name:string; start:number; end:number; modified?:number; revision?:string; sourceId?:string; body?:string; rootId?:string; environmentId?:string; path?:string};
+/** Where captured web material came from. A record of what the page showed, never proof that it is true. */
+export type WebSource = {
+  url: string;
+  title: string;
+  captured: string;
+  /** How to find the passage or element again on the live page. */
+  selector?: string;
+  before?: string;
+  after?: string;
+};
+/** What an item is to the argument being built. Optional, and never more than the author's own reading. */
+export const roles = ["question", "assumption", "claim", "expectation", "observation", "decision"] as const;
+export type Role = (typeof roles)[number];
+/**
+ * What a connection means. `supports` and `contradicts` are CEP's evidence directions. All of them are the
+ * author's exploratory reading: none is a verification result or a formal DomainForge relation.
+ */
+export const relations = ["supports", "contradicts", "explains", "depends on", "leads to", "part of", "derived from"] as const;
+export type Relation = (typeof relations)[number];
+/** The author's own grouping by colour. Carries no meaning to any system. */
+export const tones = ["blue", "green", "amber", "rose", "violet"] as const;
+export type Tone = (typeof tones)[number];
 export type Item = {
+  tone?: Tone;
   highlight?: Highlight;
+  web?: WebSource;
+  role?: Role;
+  /** Heading level, 1 to 3. */
+  level?: number;
+  /** A numbered rather than bulleted list entry. */
+  ordered?: boolean;
+  /** Language of a code block. */
+  lang?: string;
+  /** The items a formal model was drafted from. */
+  basis?: string[];
   resource?: {rootId:string;environmentId:string};
   id: string;
   origin?: string;
@@ -37,7 +73,7 @@ export type Item = {
 };
 export const sides = ["top", "right", "bottom", "left"] as const;
 export type Side = (typeof sides)[number];
-export type Edge = { id?: string; side?: Side; from: string; to: string; label: string; dashed: boolean; directed: boolean };
+export type Edge = { id?: string; relation?: Relation; side?: Side; from: string; to: string; label: string; dashed: boolean; directed: boolean };
 export type Book = { version: 1; items: Item[]; order: string[]; links: Edge[]; route: string[] };
 export const emptyBook = (): Book => ({ version: 1, items: [], order: [], links: [], route: [] });
 export function connect(b: Book, from: string, to: string, side?: Side) {
@@ -45,6 +81,15 @@ export function connect(b: Book, from: string, to: string, side?: Side) {
     throw Error("Choose two different objects");
   if (b.links.some(e => e.from === from && e.to === to)) return;
   b.links.push({ id: crypto.randomUUID(), from, to, side, label: "", directed: true, dashed: false });
+}
+/** Only http and https addresses may be stored or opened. */
+export function webUrl(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 8000) return false;
+  try {
+    return ["http:", "https:"].includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
 }
 export function remove(b: Book, ids: string[]) {
   b.items = b.items.filter((i) => !ids.includes(i.id));
@@ -116,6 +161,18 @@ export function decode(raw: string): Book {
     check(i.kind !== "Image" || typeof i.image === "string");
     check(i.origin === undefined || typeof i.origin === "string");
     check(i.depth === undefined || (Number.isInteger(i.depth) && i.depth >= 0 && i.depth <= 6));
+    if (i.web !== undefined) {
+      const w = i.web;
+      check(typeof w === "object" && w !== null && webUrl(w.url) && typeof w.title === "string" && w.title.length <= 1000);
+      check(typeof w.captured === "string" && Number.isFinite(Date.parse(w.captured)));
+      check([w.selector, w.before, w.after].every((v) => v === undefined || (typeof v === "string" && v.length <= 4000)));
+    }
+    check(i.role === undefined || roles.includes(i.role));
+    check(i.tone === undefined || tones.includes(i.tone));
+    check(i.level === undefined || (i.kind === "Heading" && [1, 2, 3].includes(i.level)));
+    check(i.ordered === undefined || (i.kind === "List" && typeof i.ordered === "boolean"));
+    check(i.lang === undefined || (i.kind === "Code" && typeof i.lang === "string" && /^[\w+#.-]{0,32}$/.test(i.lang)));
+    check(i.basis === undefined || (i.kind === "Model" && Array.isArray(i.basis) && i.basis.length <= MAX_ITEMS && i.basis.every((id) => typeof id === "string")));
     ids.add(i.id);
     if (!i.flowOnly) board.add(i.id);
   }
@@ -145,6 +202,7 @@ export function decode(raw: string): Book {
         board.has(e.to) &&
         e.from !== e.to &&
         (e.side === undefined || sides.includes(e.side)) &&
+        (e.relation === undefined || relations.includes(e.relation)) &&
         typeof e.label === "string" &&
         typeof e.directed === "boolean" &&
         typeof e.dashed === "boolean",

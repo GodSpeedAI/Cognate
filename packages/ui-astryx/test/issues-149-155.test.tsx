@@ -258,7 +258,7 @@ describe("#149 part 3: Workspace pending map refuses cookie-only shelves without
     });
     // Force a paused save by pushing a huge text that encode() rejects (> max notebook size),
     // which routes through save() -> pause() without relying on shelf internals.
-    const noteEl = v1.container.querySelectorAll<HTMLElement>("[data-edit]")[1];
+    const noteEl = [...v1.container.querySelectorAll<HTMLElement>("[data-edit]")].at(-1);
     expect(noteEl).toBeTruthy();
     noteEl!.innerText = "X".repeat(8_100_000);
     fireEvent.input(noteEl!);

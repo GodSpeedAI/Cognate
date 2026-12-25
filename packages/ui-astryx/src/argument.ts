@@ -1,0 +1,44 @@
+// What a composition says about its own reasoning. Everything here is read from the connections the
+// author drew. It reports structure ("nothing supports this yet"), never truth: a cited passage is not
+// verification, and only a governed record can carry a verdict.
+import type { Book, Item, Relation } from "./composition.ts";
+
+/** How strongly an item is backed inside this composition. */
+export type Backing = "none" | "reasoned" | "cited" | "recorded";
+export type Standing = { for: Item[]; against: Item[]; backing: Backing };
+export type Gap = { id: string; kind: "unsupported" | "disputed" | "untested" | "open" | "unobserved" | "loose"; about: Item; says: string };
+
+const isRecord = (i: Item) => i.kind === "File" && i.text.startsWith("record:");
+const isSource = (i: Item) => !!i.highlight || !!i.web || i.kind === "File";
+
+export function standing(book: Book, id: string): Standing {
+  const items = new Map(book.items.map((i) => [i.id, i]));
+  const toward = (relation: Relation) =>
+    book.links.filter((l) => l.to === id && l.relation === relation).map((l) => items.get(l.from)!).filter(Boolean);
+  const supporting = toward("supports");
+  const backing = supporting.some(isRecord) ? "recorded" : supporting.some(isSource) ? "cited" : supporting.length ? "reasoned" : "none";
+  return { for: supporting, against: toward("contradicts"), backing };
+}
+
+export function gaps(book: Book): Gap[] {
+  const out: Gap[] = [];
+  const add = (kind: Gap["kind"], about: Item, says: string) => out.push({ id: kind + about.id, kind, about, says });
+  const linked = new Set(book.links.flatMap((l) => [l.from, l.to]));
+  for (const i of book.items) {
+    if (i.role === "claim" || i.role === "decision") {
+      const s = standing(book, i.id);
+      if (s.against.length) add("disputed", i, s.for.length ? `${s.for.length} for, ${s.against.length} against` : `${s.against.length} against, none for`);
+      else if (s.backing === "none") add("unsupported", i, "Nothing supports this yet");
+      else if (s.backing === "reasoned") add("unsupported", i, "Supported only by other notes, no source");
+    } else if (i.role === "assumption") {
+      if (standing(book, i.id).backing === "none") add("untested", i, "Assumed, with nothing behind it");
+    } else if (i.role === "question") {
+      if (!book.links.some((l) => l.to === i.id && (l.relation === "explains" || l.relation === "supports"))) add("open", i, "No answer connected");
+    } else if (i.role === "expectation") {
+      const met = book.links.some((l) => (l.to === i.id || l.from === i.id) && book.items.some((o) => o.id === (l.to === i.id ? l.from : l.to) && (o.role === "observation" || isRecord(o))));
+      if (!met) add("unobserved", i, "Nothing observed for this yet");
+    } else if (isSource(i) && !i.flowOnly && !linked.has(i.id) && book.links.length) add("loose", i, "Collected but not connected");
+  }
+  const order: Gap["kind"][] = ["disputed", "unsupported", "unobserved", "untested", "open", "loose"];
+  return out.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+}
