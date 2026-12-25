@@ -494,8 +494,10 @@ function Workspace({
       const dx = (e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX) * unit, dy = (e.shiftKey && !e.deltaX ? 0 : e.deltaY) * unit;
       setView((v) => ({ ...v, x: v.x - dx, y: v.y - dy }));
     }
-    el.addEventListener("wheel", wheel, { passive: false });
-    return () => el.removeEventListener("wheel", wheel);
+    // The toolbars float over the canvas, so the wheel keeps working above them.
+    const stage = el.parentElement ?? el;
+    stage.addEventListener("wheel", wheel, { passive: false });
+    return () => stage.removeEventListener("wheel", wheel);
   }, [flow]);
 
   // ---- pointer gestures -------------------------------------------------------------------------------
@@ -677,9 +679,13 @@ function Workspace({
     const spot = spots[0] ?? (solid.length ? { x: Math.max(...solid.map((o) => o.x + o.w)) + 24, y: Math.min(...solid.map((o) => o.y)) } : mid);
     return { x: Math.round(spot.x), y: Math.round(spot.y) };
   }
+  /** The frame a new item lands in, so it belongs where it is seen. */
+  const homeOf = (i: Item, b = current.current) => (i.kind === "Frame" ? undefined : b.items.filter((f) => f.kind === "Frame" && !f.flowOnly && i.x >= f.x && i.x + i.w <= f.x + f.w && i.y >= f.y && i.y + i.h <= f.y + f.h).sort((p, q) => p.w * p.h - q.w * q.h)[0]?.id);
   function add(kind: Kind, text = "", { at, from, quiet, after, ...rest }: Extra = {}) {
     const id = rest.id ?? uid(), [w, h] = sizes[kind] ?? [224, 120], p = at ?? room(w, h);
     const i: Item = { id, kind, text, x: Math.round(p.x), y: Math.round(p.y), w, h, ...rest, ...(flow ? { flowOnly: true } : {}) };
+    const home = flow ? undefined : homeOf(i);
+    if (home) i.parent = home;
     edit((b) => {
       if (kind === "Frame") b.items.unshift(i); else b.items.push(i);
       if (flow) { const here = after ?? selected.at(-1); b.order.splice(here && b.order.includes(here) ? b.order.indexOf(here) + 1 : b.order.length, 0, id); }
@@ -851,10 +857,14 @@ function Workspace({
     const ids: string[] = [];
     edit((b) => {
       const at = first ? b.order.indexOf(first.id) + 1 : b.order.length;
-      cards.forEach((c, n) => {
-        const [w, h0] = sizes[c.kind] ?? [280, 140], h = c.kind === "Note" ? Math.min(420, Math.max(80, 50 + Math.ceil(c.text.length / 38) * 21)) : h0;
-        current.current = b;
-        b.items.push({ ...c, origin: review.source, w, h, ...(flow ? { x: 0, y: 0, flowOnly: true } : room(w, h)) });
+      // The reply arrives together, in clear space, so it can be read before it is mixed in.
+      const sized = cards.map((c) => { const [w, h] = sizes[c.kind] ?? [280, 140]; return { c, w: c.kind === "Note" ? 280 : w, h: c.kind === "Note" ? Math.min(420, Math.max(80, 50 + Math.ceil(c.text.length / 38) * 21)) : h }; });
+      const spot = flow || !sized.length ? { x: 0, y: 0 } : room(Math.max(...sized.map((s) => s.w)), sized.reduce((h, s) => h + s.h + 40, -40));
+      sized.forEach(({ c, w, h }, n) => {
+        const made: Item = { ...c, origin: review.source, w, h, x: spot.x, y: spot.y, ...(flow ? { flowOnly: true } : {}) };
+        spot.y += h + 40;
+        const home = flow ? undefined : homeOf(made, b);
+        b.items.push(home ? { ...made, parent: home } : made);
         ids.push(c.id);
         if (flow) b.order.splice(at + n, 0, c.id);
       });
@@ -868,6 +878,8 @@ function Workspace({
     });
     setReview(null);
     choose(ids);
+    // The panel that held the focus is gone; keep the keyboard, and so Undo, on the work.
+    area.current?.focus({ preventScroll: true });
     if (reply.links.length) say(`${reply.links.length} proposed connection${reply.links.length > 1 ? "s" : ""} added, dashed until you confirm`);
     if (!flow && ids.length) requestAnimationFrame(() => fit(ids.map((id) => byId(current.current, id)).filter(Boolean), 1));
   }
@@ -1427,11 +1439,13 @@ function Workspace({
     </div>
   );
   const spotFor = (): { left: number; top: number; below: boolean } | undefined => {
-    const box = relation ? (() => { const p = lines.find((x) => x.n === edge)?.points; return p && { ...caption(p), w: 0, h: 0 }; })() : active.length ? bounds(active) : undefined;
+    // The bar must not cover what it is about: a connection's bar sits clear of both of its ends.
+    const ends = relation ? [byId(book, relation.from), byId(book, relation.to)].filter(Boolean) : active;
+    const box = ends.length ? bounds(ends) : undefined;
     if (!box) return;
     const top = box.y * view.z + view.y, bottom = (box.y + box.h) * view.z + view.y, high = area.current?.clientHeight ?? 600, wide = area.current?.clientWidth ?? 900;
-    const below = top < 112;
-    return { left: Math.min(Math.max((box.x + box.w / 2) * view.z + view.x, 190), Math.max(190, wide - 190)), top: below ? Math.min(bottom + 14, high - 120) : Math.min(top - 14, high - 76), below };
+    const below = top < 84, gap = active.length === 1 && first!.kind !== "Frame" ? 28 : first?.kind === "Frame" ? 34 : 16;
+    return { left: Math.min(Math.max((box.x + box.w / 2) * view.z + view.x, 190), Math.max(190, wide - 190)), top: below ? Math.max(12, Math.min(bottom + gap, high - 120)) : Math.min(top - gap, high - 76), below };
   };
   const spot = flow ? undefined : spotFor();
   const makeMenu: Entry[] = [
@@ -1489,7 +1503,7 @@ function Workspace({
         {proposals.length > 0 && <button type="button" className="cw-tool" aria-pressed={!!review} onClick={() => setReview(review ? null : proposals[0]!)}><Glyph name="ask" />Review agent text</button>}
         {missing.length > 0 && <button type="button" className="cw-tool" aria-pressed={panel === "gaps"} title="What this work still needs" onClick={() => setPanel(panel === "gaps" ? "" : "gaps")}><Glyph name="gaps" />{missing.length} open</button>}
         {!flow && book.links.length > 0 && (
-          <select className="cw-links" aria-label="Links" value={edge} onChange={(e) => { const n = Number(e.target.value); if (n >= 0) inspectLink(n); }}>
+          <select className="cw-links" aria-label="Links" value={edge} onChange={(e) => { const n = Number(e.target.value); const l = book.links[n]; if (!l) return; inspectLink(n); bring([byId(book, l.from), byId(book, l.to)]); }}>
             <option value={-1}>Connections</option>
             {book.links.map((l, n) => <option key={l.id ?? n} value={n}>{label(byId(book, l.from))} → {l.label || l.relation || ""} {label(byId(book, l.to))}</option>)}
           </select>
@@ -1596,7 +1610,7 @@ function Workspace({
                 <footer>
                   <button type="button" className="cw-tool cw-primary" onClick={accept}>Add as draft</button>
                   {active.length === 1 && textual(first) && <button type="button" className="cw-tool" onClick={() => { edit((b) => Object.assign(byId(b, first!.id), { text: review.text, origin: review.source })); setReview(null); }}>Replace selected</button>}
-                  <button type="button" className="cw-tool" onClick={() => setReview(null)}>Reject</button>
+                  <button type="button" className="cw-tool" onClick={() => { setReview(null); area.current?.focus({ preventScroll: true }); }}>Reject</button>
                 </footer>
               </>
             ) : panel === "find" ? (

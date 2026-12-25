@@ -50,6 +50,9 @@ export function readReply(text: string, existing: readonly Item[], id?: () => st
         if (s.startsWith("#")) return byTag.get(s);
         const name = s.replace(/^["“]|["”]$/g, "").trim();
         if (!name) return;
+        // Quoting something that is already here means that thing, not a copy of it.
+        const here = existing.filter((i) => i.text.trim().toLowerCase() === name.toLowerCase());
+        if (here.length === 1) return here[0]!.id;
         const known = fresh.get(name.toLowerCase());
         if (known) return known;
         const made = make();

@@ -90,7 +90,7 @@ export function Prose({ item, live, change, keys, hint, focus, open, leave }: {
   }, [on]);
   if (!editable)
     return (
-      <div className="cw-prose" data-edit={live ? item.id : undefined} data-hint={hint} data-empty={!item.text || undefined}
+      <div key="read" className="cw-prose" data-edit={live ? item.id : undefined} data-hint={hint} data-empty={!item.text || undefined}
         {...(live ? { role: "textbox", "aria-label": hint, "aria-multiline": true, tabIndex: 0 } : {})}
         onPointerDown={(e) => {
           if (!live || e.button !== 0 || (e.target as Element).closest("a,button")) return;
@@ -103,7 +103,7 @@ export function Prose({ item, live, change, keys, hint, focus, open, leave }: {
       </div>
     );
   return (
-    <div ref={node} className="cw-prose" data-edit={item.id} role="textbox" aria-label={hint} aria-multiline="true" data-hint={hint}
+    <div key="write" ref={node} className="cw-prose" data-edit={item.id} role="textbox" aria-label={hint} aria-multiline="true" data-hint={hint}
       contentEditable="plaintext-only" suppressContentEditableWarning spellCheck={item.kind !== "Code"}
       onInput={(e) => change(e.currentTarget.innerText.replace(/\u200b/g, ""), caretOf(e.currentTarget)[0], e.currentTarget)}
       onFocus={() => set(true)}
@@ -173,6 +173,7 @@ export function FrameMap({ frame, book }: { frame: Item; book: Book }) {
   );
 }
 
+const count = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
 /** A DomainForge model: its diagram, its source, and what DomainForge says about it. */
 export function ModelCard({ item, semantics, change, live, pick, actions }: {
   item: Item; semantics?: Semantics | undefined; change: (source: string) => void; live: boolean; pick?: ((name: string) => void) | undefined; actions?: ReactNode;
@@ -190,10 +191,10 @@ export function ModelCard({ item, semantics, change, live, pick, actions }: {
   const good = useRef<ModelReading>(undefined);
   if (reading?.ok) good.current = reading;
   const shown = reading?.ok ? reading : good.current;
-  const placed = useMemo(() => (shown ? arrange(shown.concepts, shown.links) : []), [shown]);
+  const placed = useMemo(() => (shown ? arrange(shown.concepts, shown.links, { x: 190 + Math.min(150, Math.max(30, ...shown.links.map((l) => l.label.length * 6.6))), y: 78 }) : []), [shown]);
   const at = new Map(placed.map((p) => [p.name, p]));
   const w = Math.max(200, ...placed.map((p) => p.x + 170)), h = Math.max(60, ...placed.map((p) => p.y + 52));
-  const state = !semantics ? "Not checked here" : failed || (!reading ? "Checking…" : reading.ok ? `Valid · ${reading.concepts.length} concepts, ${reading.links.length} relationships` : `${reading.problems.length} to fix`);
+  const state = !semantics ? "Not checked here" : failed || (!reading ? "Checking…" : reading.ok ? `Valid · ${count(reading.concepts.length, "concept")}, ${count(reading.links.length, "relationship")}` : `${reading.problems.length} to fix`);
   return (
     <div className="cw-model" data-ok={reading?.ok}>
       <div className="cw-model-bar">
@@ -206,7 +207,7 @@ export function ModelCard({ item, semantics, change, live, pick, actions }: {
       {side === "source" ? (
         <textarea aria-label="Model source" value={item.text} readOnly={!live} spellCheck={false} onChange={(e) => change(e.target.value)} onKeyDown={(e) => { if (e.key !== "Escape") e.stopPropagation(); }} />
       ) : placed.length ? (
-        <svg className="cw-diagram" viewBox={`-10 -10 ${w + 20} ${h + 20}`} role="img" aria-label={"Diagram of " + placed.map((p) => p.name).join(", ")} data-stale={!reading?.ok}>
+        <svg className="cw-diagram" style={{ maxWidth: (w + 20) * 1.15, alignSelf: "center" }} viewBox={`-10 -10 ${w + 20} ${h + 20}`} role={pick ? "group" : "img"} aria-label={"Diagram of " + placed.map((p) => p.name).join(", ")} data-stale={!reading?.ok}>
           {shown!.links.map((l, n) => {
             const a = at.get(l.from), b = at.get(l.to);
             if (!a || !b) return null;

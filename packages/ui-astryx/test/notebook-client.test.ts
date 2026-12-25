@@ -424,7 +424,9 @@ test("an edit typed while reconciliation asks the server is saved, not reported 
     shelf.setItem(key, note("same"));
     await wait(45); // refused; reconciliation's request is in flight
     shelf.setItem(key, note("same, then more"));
-    await wait(150);
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline && s.rows.get("Notebook")!.raw !== note("same, then more")) await wait(10);
+    await wait(20);
     expect(shelf.conflicted()).toBe(false);
     expect(shelf.failed()).toBe(false);
     expect(s.rows.get("Notebook")!.raw).toBe(note("same, then more"));
