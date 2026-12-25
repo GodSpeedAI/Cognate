@@ -193,7 +193,7 @@ export function Artifacts({ state, drafts, placed, shown, show, place, copy }: {
 }) {
   const [pick, setPick] = useState<Pick>();
   const { held, problem } = state;
-  if (!held) return <div className="cw-wait" role="status"><p>{problem || "Reading the ledger…"}</p>{problem && <button type="button" className="cw-tool" onClick={() => void state.refresh()}>Try again</button>}</div>;
+  if (!held) return <div className="cw-wait" role="status" data-busy={!problem || undefined}><p>{problem || "Reading what SEA-Forge has recorded…"}</p>{problem && <button type="button" className="cw-tool" onClick={() => void state.refresh()}>Try again</button>}</div>;
   const waiting = held.works.filter((w) => !w.artifact_id), here = held.artifacts.filter((a) => placed.includes(a.id));
   if (pick) return <Register pick={pick} state={state} placed={here} cancel={() => setPick(undefined)} done={(id) => { setPick(undefined); show(id); place(id, pick.draft?.id); }} />;
   return (

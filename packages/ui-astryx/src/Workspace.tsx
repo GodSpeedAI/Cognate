@@ -1453,6 +1453,10 @@ function Workspace({
           )}
         </div>
       ))}
+      {!book.order.length && board.some((i) => i.kind !== "Frame") && <div className="cw-over" role="note">
+        <p>{board.length === 1 ? "One object is" : `${board.length} objects are`} on this notebook’s canvas. This page shows only what you add to it.</p>
+        <button type="button" className="cw-tool" onClick={() => edit((b) => { b.order.push(...board.filter((i) => i.kind !== "Frame").sort((a, z) => a.y - z.y || a.x - z.x).map((i) => i.id)); })}>Add them all</button>
+      </div>}
       <button type="button" className="cw-tail" onClick={() => {
         const last = byId(book, book.order.at(-1)!);
         if (last?.kind === "Paragraph" && !last.text) { choose([last.id]); focus({ id: last.id }); } else add("Paragraph", "", { after: book.order.at(-1)! });
@@ -1519,8 +1523,17 @@ function Workspace({
     const box = ends.length ? bounds(ends) : undefined;
     if (!box) return;
     const top = box.y * view.z + view.y, bottom = (box.y + box.h) * view.z + view.y, high = area.current?.clientHeight ?? 600, wide = area.current?.clientWidth ?? 900;
-    const below = top < 84, gap = active.length === 1 && first!.kind !== "Frame" ? 28 : first?.kind === "Frame" ? 34 : 16;
-    return { left: Math.min(Math.max((box.x + box.w / 2) * view.z + view.x, 190), Math.max(190, wide - 190)), top: below ? Math.max(12, Math.min(bottom + gap, high - 120)) : Math.min(top - gap, high - 76), below };
+    const gap = active.length === 1 && first!.kind !== "Frame" ? 28 : first?.kind === "Frame" ? 34 : 16, half = 180, tall = 44;
+    // Of the places beside it, the one that hides least of the other cards; above and centred when nothing is lost.
+    const others = board.filter((o) => o.kind !== "Frame" && !ends.includes(o)).map((o) => [o.x * view.z + view.x, o.y * view.z + view.y, (o.x + o.w) * view.z + view.x, (o.y + o.h) * view.z + view.y] as const);
+    const start = box.x * view.z + view.x, end = (box.x + box.w) * view.z + view.x, keep = (x: number) => Math.min(Math.max(x, half + 10), Math.max(half + 10, wide - half - 10));
+    const places = [(start + end) / 2, start + half, end - half].map(keep).flatMap((left, n) => [
+      // Near the upper edge it may sit closer than usual, as long as the card itself stays clear.
+      { left, top: Math.min(Math.max(top - gap, tall + 4), high - 76), below: false, y: Math.min(Math.max(top - gap, tall + 4), high - 76) - tall, bad: tall + 8 > top },
+      { left, top: Math.max(12, Math.min(bottom + gap, high - 120)), below: true, y: Math.max(12, Math.min(bottom + gap, high - 120)), bad: bottom + gap > high - 120 },
+    ].map((p, k) => ({ ...p, cost: n * 2 + k + (p.bad ? 1e6 : 0) + others.reduce((sum, [l, t, r, b]) => sum + Math.max(0, Math.min(r, left + half) - Math.max(l, left - half)) * Math.max(0, Math.min(b, p.y + tall) - Math.max(t, p.y)), 0) })));
+    const best = places.reduce((a, b) => (b.cost < a.cost ? b : a));
+    return best.bad ? { left: places[0]!.left, top: top < 84 ? Math.max(12, Math.min(bottom + gap, high - 120)) : Math.min(top - gap, high - 76), below: top < 84 } : { left: best.left, top: best.top, below: best.below };
   };
   const spot = flow ? undefined : spotFor();
   const makeMenu: Entry[] = [
