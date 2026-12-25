@@ -31,3 +31,10 @@ test("a view shows what failed, and offers only what its host can do", () => {
   expect(html).not.toContain("Reuse");
   expect(renderToStaticMarkup(<TrajectoryView trajectory={undefined} problem="There is no such work." retry={nothing} />)).toContain("There is no such work.");
 });
+
+test("a list is newest first whatever order it is given in", () => {
+  const row = (id: string, at?: number) => ({ id, title: id, state: "done", kind: "task", actors: [], ...(at === undefined ? {} : { start: at, end: at }) }) as unknown as TrajectorySummary;
+  const html = renderToStaticMarkup(<TrajectoryList all={[row("no-time"), row("work-one", start), row("work-two", start + 1000)]} problem="" onPick={nothing} retry={nothing} />);
+  expect(["work-two", "work-one", "no-time"].map((x) => html.indexOf(x))).toEqual([...["work-two", "work-one", "no-time"].map((x) => html.indexOf(x))].sort((a, b) => a - b));
+});
+test("a tab its host no longer offers gives way to the story", () => { expect(renderToStaticMarkup(<TrajectoryView trajectory={t} tab="compare" />)).toContain("What happened"); });

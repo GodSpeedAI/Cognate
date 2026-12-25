@@ -95,3 +95,29 @@ test("quicker is not better when neither run met anything, and is when both met 
   expect(time(true)).toBe("b");
   expect(compare(run(9000, false), run(1000, false)).says).toContain("neither is on record");
 });
+
+describe("what a review found", () => {
+  const end = (t: Trajectory, at: number) => asOf(t, at);
+  test("an earlier moment holds no result and no correction from later", () => {
+    const t = make([step("x", 0, 100, { note: "2 failed" }), step("y", 0, 10, { note: "fine" })], [link("x", "read", "y", { corrected: { by: "p", at: new Date(90).toISOString(), verdict: "rejected" } })]);
+    expect(end(t, 50).things.map((x) => x.note)).toEqual([undefined, "fine"]);
+    expect(end(t, 50).links[0]!.corrected).toBeUndefined();
+    expect(end(t, 95).links[0]!.corrected).toBeDefined();
+  });
+  test("the words shown for a state find it", () => { const t = make([step("x", 0, 1, { state: "blocked" })]); expect(search(t, "needs a person")).toHaveLength(1); expect(search(t, "blocked")).toHaveLength(1); });
+  test("use is counted once, and one number for both directions counts", () => {
+    const t = make([step("r", 0, 9, { kind: "run", tokens: 100, costUsd: 1 }), step("q", 0, 9, { kind: "request", inside: "r", tokens: 100, costUsd: 1 }), step("alone", 0, 9, { kind: "run", tokens: 7 })]);
+    expect(totals(t)).toMatchObject({ tokens: 107, costUsd: 1, unmeasured: 0 });
+  });
+  test("support nobody can vouch for is not a pass, and a verdict says what it rests on", () => {
+    const need = { id: "need", kind: "requirement", title: "It works" } as Thing;
+    expect(outcomes(make([need, step("e", 0, 1)], [link("e", "supports", "need", { basis: "unknown" })]))[0]!.verdict).toBe("unseen");
+    expect(outcomes(make([need, step("e", 0, 1)], [link("e", "supports", "need", { basis: "inferred" })]))[0]).toMatchObject({ verdict: "met", basis: "inferred" });
+  });
+  test("terms that only look alike when joined are not the same, and nothing is called better then", () => {
+    const need = { id: "need", kind: "requirement", title: "It works" } as Thing, by = [link("e", "supports", "need")];
+    const one = make([need, step("e", 0, 10)], by, { terms: { objective: "o", acceptance: ["a\nb", "c"], models: [] } }), two = make([need, step("e", 0, 90)], by, { terms: { objective: "o", acceptance: ["a", "b\nc"], models: [] } });
+    expect(compare(one, two).fair).toBe(false);
+    expect(compare(one, two).measures.some((m) => m.better)).toBe(false);
+  });
+});

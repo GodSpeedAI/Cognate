@@ -44,24 +44,23 @@ function Dot({ state }: { state: ThingState | undefined }) {
 }
 /** Rows in view only, so that ten thousand steps scroll like twenty. */
 function useWindow(total: number, height: number) {
-  const box = useRef<HTMLDivElement>(null), [at, setAt] = useState({ top: 0, tall: 600 });
+  const [el, box] = useState<HTMLDivElement | null>(null), [at, setAt] = useState({ top: 0, tall: 600 });
+  // Watched from the moment it is there: a story can begin empty and fill later.
   useLayoutEffect(() => {
-    const el = box.current;
     if (!el) return;
     const see = () => setAt((had) => (had.top === el.scrollTop && had.tall === el.clientHeight ? had : { top: el.scrollTop, tall: el.clientHeight }));
     see();
     const watch = new ResizeObserver(see);
     watch.observe(el);
     return () => watch.disconnect();
-  }, []);
+  }, [el]);
   const from = Math.max(0, Math.floor(at.top / height) - 8), to = Math.min(total, Math.ceil((at.top + at.tall) / height) + 8);
   const onScroll = useCallback((e: UIEvent<HTMLDivElement>) => { const el = e.currentTarget; setAt({ top: el.scrollTop, tall: el.clientHeight }); }, []);
   const reveal = useCallback((n: number) => {
-    const el = box.current;
     if (!el || n < 0) return;
     if (n * height < el.scrollTop) el.scrollTop = n * height;
     else if ((n + 1) * height > el.scrollTop + el.clientHeight) el.scrollTop = (n + 1) * height - el.clientHeight;
-  }, [height]);
+  }, [el, height]);
   return { box, from, to, onScroll, reveal };
 }
 
@@ -77,7 +76,21 @@ function Story({ t, line, chosen, choose, found }: { t: Trajectory; line: Scale;
   const { box, from, to, onScroll, reveal } = useWindow(all.length, ROW), [cursor, setCursor] = useState<string>(), at = cursor ?? chosen, base = useId();
   const here = Math.max(0, all.findIndex((r) => r.id === at));
   // Only when the choice came from somewhere else is the row brought into view.
-  useEffect(() => { if (chosen) { setCursor(undefined); reveal(all.findIndex((r) => r.id === chosen)); } }, [chosen]); // eslint-disable-line react-hooks/exhaustive-deps
+  const due = useRef<string>(undefined);
+  useEffect(() => { due.current = chosen; if (chosen) setCursor(undefined); }, [chosen]);
+  useEffect(() => {
+    const id = due.current;
+    if (!id) return;
+    const n = all.findIndex((r) => r.id === id);
+    if (n >= 0 || found) { due.current = undefined; reveal(n); return; }
+    // It is folded away. Open what holds it and nothing else, then look again.
+    const up = new Set<string>(), things = new Map(t.things.map((x) => [x.id, x]));
+    for (let x = things.get(id)?.inside; x && !up.has(x); x = things.get(x)?.inside) up.add(x);
+    const still = new Set([...closed].filter((x) => !up.has(x))), fold = rows(t, opened, still).find((r) => r.fold?.some((x) => x.id === id));
+    if (still.size === closed.size && !fold) { due.current = undefined; return; }
+    if (still.size !== closed.size) setClosed(still);
+    if (fold) setOpened(new Set([...opened, fold.id]));
+  }, [chosen, all, reveal]); // eslint-disable-line react-hooks/exhaustive-deps
   const flip = (id: string, fold: boolean, open: boolean) => {
     const change = (had: ReadonlySet<string>) => { const next = new Set(had); if (next.has(id)) next.delete(id); else next.add(id); return next; };
     if (fold) setOpened(change); else setClosed(change);
@@ -124,35 +137,32 @@ function Story({ t, line, chosen, choose, found }: { t: Trajectory; line: Scale;
 }
 
 const BAR = 16, HEAD = 12;
-function Time({ t, line, chosen, choose, found }: { t: Trajectory; line: Scale; chosen: string | undefined; choose: (id: string) => void; found: ReadonlySet<string> | undefined }) {
-  const all = useMemo(() => lanes(t), [t]), box = useRef<HTMLDivElement>(null), [zoom, setZoom] = useState(1), [view, setView] = useState({ left: 0, wide: 800 });
+function Time({ t, line, now, chosen, choose, found }: { t: Trajectory; line: Scale; /** The moment looked at. Work under way then is drawn up to it and no further. */ now: number; chosen: string | undefined; choose: (id: string) => void; found: ReadonlySet<string> | undefined }) {
+  const all = useMemo(() => lanes(t), [t]), [el, box] = useState<HTMLDivElement | null>(null), [zoom, setZoom] = useState(1), [view, setView] = useState({ left: 0, wide: 800 });
   useLayoutEffect(() => {
-    const el = box.current;
     if (!el) return;
     const see = () => setView({ left: el.scrollLeft, wide: Math.max(200, el.clientWidth - 140) });
     see();
     const watch = new ResizeObserver(see);
     watch.observe(el);
     return () => watch.disconnect();
-  }, []);
+  }, [el]);
   const wide = view.wide * zoom;
   const top = useMemo(() => { let y = 0; return new Map(all.map((l) => { const at = y; y += l.rows * BAR + HEAD * 2; return [l.actor.id, at] as const; })); }, [all]);
   const tall = all.reduce((n, l) => n + l.rows * BAR + HEAD * 2, 0);
   const near = useCallback((to: number) => {
-    const el = box.current;
     setZoom((had) => {
       const next = Math.max(1, Math.min(200, to));
       if (el) { const mid = (el.scrollLeft + view.wide / 2) / (view.wide * had); requestAnimationFrame(() => { el.scrollLeft = mid * view.wide * next - view.wide / 2; }); }
       return next;
     });
-  }, [view.wide]);
+  }, [el, view.wide]);
   useEffect(() => {
-    const el = box.current;
     if (!el) return;
     const wheel = (e: WheelEvent) => { if (!e.ctrlKey && !e.metaKey) return; e.preventDefault(); near(zoom * Math.exp(-e.deltaY / 240)); };
     el.addEventListener("wheel", wheel, { passive: false });
     return () => el.removeEventListener("wheel", wheel);
-  }, [near, zoom]);
+  }, [el, near, zoom]);
   const order = useMemo(() => all.flatMap((l) => l.bars).sort((a, b) => a.start! - b.start!), [all]);
   const onKeyDown = (e: KeyboardEvent) => {
     const at = order.findIndex((x) => x.id === chosen);
@@ -160,7 +170,7 @@ function Time({ t, line, chosen, choose, found }: { t: Trajectory; line: Scale; 
       const next = order[Math.max(0, Math.min(order.length - 1, n))];
       if (!next) return;
       choose(next.id);
-      const el = box.current, x = line.at(next.start!) * wide;
+      const x = line.at(next.start!) * wide;
       if (el && (x < el.scrollLeft || x > el.scrollLeft + view.wide - 40)) el.scrollLeft = Math.max(0, x - view.wide / 3);
     };
     if (e.key === "ArrowRight") go(at + 1);
@@ -189,7 +199,7 @@ function Time({ t, line, chosen, choose, found }: { t: Trajectory; line: Scale; 
           {all.map((l) => (
             <div key={l.actor.id} className="tj-lane" style={{ top: top.get(l.actor.id)! + 26, height: l.rows * BAR + HEAD * 2 }}>
               <div className="tj-lane-name"><b>{l.actor.name}</b>{l.actor.model && <span title={l.actor.model}>{l.actor.model.split("/").at(-1)}</span>}</div>
-              <div className="tj-lane-bars" style={{ width: wide }}>{bars(l.bars, line, wide, edge).map((b) => b.more
+              <div className="tj-lane-bars" style={{ width: wide }}>{bars(l.bars, line, wide, edge, now).map((b) => b.more
                 ? <span key={b.x.id} className={cx("tj-bar is-many", b.bad && "is-failed")} style={{ left: b.left, width: b.width, top: HEAD + b.x.row * BAR }} title={`${b.more} steps. Look closer to tell them apart.`} onClick={() => near(zoom * 3)} />
                 : <button key={b.x.id} type="button" tabIndex={-1} className={cx("tj-bar", `is-${b.x.state} k-${b.x.kind}`, b.x.id === chosen && "is-chosen", found && !found.has(b.x.id) && "is-dim")} style={{ left: b.left, width: b.width, top: HEAD + b.x.row * BAR }} title={`${b.x.title}${took(b.x) ? `, ${took(b.x)}` : ""}`} aria-label={`${KIND[b.x.kind]}: ${b.x.title}. ${b.x.state ? STATE[b.x.state] : ""} ${took(b.x)}`} aria-pressed={b.x.id === chosen} onClick={() => choose(b.x.id)}>{b.width > 60 && <span>{b.x.title}</span>}</button>)}</div>
             </div>
@@ -206,10 +216,10 @@ function Time({ t, line, chosen, choose, found }: { t: Trajectory; line: Scale; 
 }
 type Bar = ReturnType<typeof lanes>[number]["bars"][number];
 /** Bars that would be thinner than a hair are drawn as one, and only those in view are drawn at all. */
-function bars(all: readonly Bar[], line: Scale, wide: number, [from, to]: readonly [number, number]): { x: Bar; left: number; width: number; more?: number; bad?: boolean }[] {
+function bars(all: readonly Bar[], line: Scale, wide: number, [from, to]: readonly [number, number], now: number): { x: Bar; left: number; width: number; more?: number; bad?: boolean }[] {
   const out: { x: Bar; left: number; width: number; more?: number; bad?: boolean }[] = [], last = new Map<number, { x: Bar; left: number; width: number; more?: number; bad?: boolean }>();
   for (const x of all) {
-    const a = line.at(x.start!), b = line.at(x.end ?? line.to);
+    const a = line.at(x.start!), b = line.at(x.end ?? now);
     if (b < from || a > to) continue;
     const left = a * wide, width = Math.max(3, (b - a) * wide - 1), had = last.get(x.row);
     if (had && width <= 4 && left < had.left + had.width + 1 && had.width < 40) { had.more = (had.more ?? 1) + 1; had.width = Math.max(had.width, left + width - had.left); had.bad ||= x.state === "failed"; continue; }
@@ -319,7 +329,7 @@ function Compare({ t, all, read }: { t: Trajectory; all: readonly TrajectorySumm
       <label htmlFor={pick}>Compare with</label>
       <select id={pick} defaultValue="" onChange={(e) => void choose(e.target.value)}>
         <option value="">Choose another trajectory</option>
-        {choices.slice(0, 200).map((x) => <option key={x.id} value={x.id}>{`${x.title} (${[STATE[x.state].toLocaleLowerCase(), x.end && clock(x.end, true)].filter(Boolean).join(", ")})`}</option>)}
+        {choices.map((x) => <option key={x.id} value={x.id}>{`${x.title} (${[STATE[x.state].toLocaleLowerCase(), x.end && clock(x.end, true)].filter(Boolean).join(", ")})`}</option>)}
       </select>
       {busy && <p role="status" className="tj-quiet">Reading the other trajectory…</p>}
       {problem && <p role="alert" className="tj-problem">{problem}</p>}
@@ -340,9 +350,9 @@ function Nothing({ title, hint, children }: { title: string; hint: string; child
 }
 
 function Detail({ t, x, close, choose, props, toMap, onMap }: { t: Trajectory; x: Thing; close: () => void; choose: (id: string) => void; props: TrajectoryViewProps; toMap: () => void; onMap: boolean }) {
-  const who = t.actors.find((a) => a.id === x.actor), { open, step, fork, act } = props, [whole, setWhole] = useState<{ id: string; sent?: string; got?: string; problem?: string }>(), full = whole?.id === x.id ? whole : undefined;
+  const who = t.actors.find((a) => a.id === x.actor), { open, step, fork, act } = props, [whole, setWhole] = useState<{ id: string; sent?: string; got?: string; problem?: string }>(), key = `${t.id}/${x.id}`, full = whole?.id === key ? whole : undefined;
   const cut = [x.sent, x.got].some((y) => y?.endsWith(" more characters")) && x.record?.eventId && step, gaps = t.gaps.filter((g) => g.about === x.id), cameOf = useMemo(() => around(t, x.id).after.filter((g) => g.kind === "changed" || g.kind === "returned" || g.kind === "delegated").flatMap((g) => g.all).slice(0, 5), [t, x.id]);
-  const more = async () => { try { setWhole({ id: x.id, ...(await step!(x.record!)) }); } catch (e) { setWhole({ id: x.id, problem: e instanceof Error ? e.message : "It could not be read." }); } };
+  const more = async () => { try { setWhole({ id: key, ...(await step!(x.record!)) }); } catch (e) { setWhole({ id: key, problem: e instanceof Error ? e.message : "It could not be read." }); } };
   const text = (name: string, words: string | undefined) => (words ? <section><h4>{name}</h4><pre tabIndex={0} aria-label={name}>{words}</pre></section> : null);
   return (
     <aside className="tj-detail" aria-label="Selected step">
@@ -358,10 +368,11 @@ function Detail({ t, x, close, choose, props, toMap, onMap }: { t: Trajectory; x
           {x.kind === "message" && x.record?.runId && fork && <button type="button" onClick={() => fork(x)} title="A new conversation with everything up to this message. This one stays as it is.">Continue from here</button>}
         </div>
         {gaps.map((g) => <p key={g.id} className="tj-gap"><Glyph name="gaps" />{g.words}</p>)}
-        {text(x.kind === "request" ? "Last message sent" : x.kind === "tool" || x.kind === "check" ? "Given" : "In full", full?.sent ?? x.sent)}
-        {text(x.kind === "request" ? "Answer" : "Came back", full?.got ?? x.got)}
+        {text(x.kind === "request" ? "Last message sent" : x.kind === "tool" || x.kind === "check" ? "Given" : "In full", (x.sent && full?.sent) || x.sent)}
+        {/* At an earlier moment nothing had come back yet, so the whole text does not show it either. */}
+        {text(x.kind === "request" ? "Answer" : "Came back", (x.got && full?.got) || x.got)}
         {full?.problem && <p role="alert" className="tj-problem">{full.problem}</p>}
-        {cut && !full && <button type="button" className="tj-more" onClick={() => void more()}>Show the whole text</button>}
+        {cut && (!full || full.problem) && <button type="button" className="tj-more" onClick={() => void more()}>{full ? "Try again" : "Show the whole text"}</button>}
         {!onMap && cameOf.length > 0 && <section><h4>Led to</h4>{cameOf.map((n) => <button type="button" key={n.link.id} className="tj-go" onClick={() => choose(n.thing.id)}><Dot state={n.thing.state} />{n.thing.title}</button>)}</section>}
         <section><h4>Record</h4><dl>{x.start !== undefined && <><dt>Began</dt><dd>{clock(x.start, true)}</dd></>}{x.facts?.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}{x.record?.runId && <><dt>Run</dt><dd><code>{x.record.runId}</code></dd></>}{x.record?.eventId && <><dt>Event</dt><dd><code>{x.record.eventId}</code></dd></>}</dl></section>
       </div>
@@ -372,7 +383,7 @@ function Detail({ t, x, close, choose, props, toMap, onMap }: { t: Trajectory; x
 const TABS: readonly (readonly [TrajectoryTab, string])[] = [["story", "Story"], ["time", "Timeline"], ["map", "Map"], ["expected", "Expected"], ["compare", "Compare"], ["reuse", "Reuse"]];
 export function TrajectoryView(props: TrajectoryViewProps) {
   const { trajectory: full, loading, problem, retry, all = [], read, reuse } = props;
-  const [own, setOwn] = useState<TrajectoryTab>("story"), tab = props.tab ?? own, setTab = (next: TrajectoryTab) => { setOwn(next); props.onTab?.(next); };
+  const [own, setOwn] = useState<TrajectoryTab>("story"), asked = props.tab ?? own, tab = (asked === "compare" && !read) || (asked === "reuse" && !reuse) ? "story" : asked, setTab = (next: TrajectoryTab) => { setOwn(next); props.onTab?.(next); };
   const [chosen, setChosen] = useState<string | undefined>(props.selected), [words, setWords] = useState(""), [upTo, setUpTo] = useState<number>(), base = useId(), root = useRef<HTMLElement>(null);
   const id = full?.id;
   useEffect(() => { setChosen(props.selected); setWords(""); setUpTo(undefined); }, [id, props.selected]);
@@ -416,7 +427,7 @@ export function TrajectoryView(props: TrajectoryViewProps) {
       <div className="tj-main">
         <div className="tj-panel" role="tabpanel" id={`${base}-panel`} aria-labelledby={`${base}-${tab}`}>
           {tab === "story" && <Story t={t} line={line} chosen={chosen} choose={choose} found={found} />}
-          {tab === "time" && <Time t={t} line={line} chosen={chosen} choose={choose} found={found} />}
+          {tab === "time" && <Time t={t} line={line} now={upTo ?? line.to} chosen={chosen} choose={choose} found={found} />}
           {tab === "map" && <MapView t={t} chosen={chosen ?? "purpose"} choose={choose} correct={props.correct} />}
           {tab === "expected" && <Expected t={t} choose={choose} chosen={chosen} />}
           {tab === "compare" && read && <Compare key={full.id} t={full} all={all} read={read} />}
@@ -437,17 +448,19 @@ export function TrajectoryView(props: TrajectoryViewProps) {
 
 const when = (x: TrajectorySummary) => x.end ?? x.start;
 const day = (x: TrajectorySummary): string => {
-  const at = when(x), from = new Date(new Date().setHours(0, 0, 0, 0)).getTime();
-  return at === undefined ? "No time on record" : at >= from ? "Today" : at >= from - 86_400_000 ? "Yesterday" : new Date(at).toLocaleDateString(undefined, { dateStyle: "long" });
+  const at = when(x), now = new Date(), midnight = (back: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - back).getTime();
+  return at === undefined ? "No time on record" : at >= midnight(0) ? "Today" : at >= midnight(1) ? "Yesterday" : new Date(at).toLocaleDateString(undefined, { dateStyle: "long" });
 };
 
-/** Every piece of work on record, newest first. */
+/** How it stands, in the words its row shows. */
+const stands = (x: TrajectorySummary): string => (x.settled === "accepted" ? "Accepted" : x.settled === "revision" ? "Sent back" : STATE[x.state]);
+/** Every piece of work on record, newest first. What has no time comes last. */
 export function TrajectoryList({ title = "Trajectories", all, problem, onPick, retry }: { readonly title?: string; readonly all: readonly TrajectorySummary[] | undefined; readonly problem: string; readonly onPick: (id: string) => void; readonly retry: () => void }) {
   const [words, setWords] = useState(""), [only, setOnly] = useState<"all" | "now" | "person" | "failed">("all"), [shown, setShown] = useState(60);
   const match = useMemo(() => {
     const want = words.toLocaleLowerCase().split(/\s+/).filter(Boolean);
     return (all ?? []).filter((x) => (only === "all" || (only === "now" ? x.state === "running" || x.state === "waiting" : only === "person" ? x.state === "blocked" : x.state === "failed" || x.settled === "revision"))
-      && want.every((w) => `${x.title} ${x.actors.join(" ")} ${STATE[x.state]}`.toLocaleLowerCase().includes(w)));
+      && want.every((w) => `${x.title} ${x.actors.join(" ")} ${STATE[x.state]} ${stands(x)}`.toLocaleLowerCase().includes(w))).sort((a, b) => (when(b) ?? -Infinity) - (when(a) ?? -Infinity) || 0);
   }, [all, words, only]);
   if (problem) return <div className="tjl"><div className="tjl-empty" role="alert"><b>The records could not be read</b><p>{problem}</p><button type="button" onClick={retry}>Try again</button></div></div>;
   if (!all) return <div className="tjl"><div className="tjl-empty" role="status"><p>Reading the records…</p></div></div>;
@@ -465,7 +478,7 @@ export function TrajectoryList({ title = "Trajectories", all, problem, onPick, r
               <span className={`tj-dot is-${x.state}`} aria-hidden="true" />
               <span className="tjl-title">{x.title}</span>
               <span className="tjl-who">{x.kind === "gauntlet" ? "Gauntlet run" : x.actors.join(", ") || "Task"}</span>
-              <span className="tjl-state">{x.settled === "accepted" ? "Accepted" : x.settled === "revision" ? "Sent back" : STATE[x.state]}</span>
+              <span className="tjl-state">{stands(x)}</span>
               <time dateTime={when(x) ? new Date(when(x)!).toISOString() : undefined} title={when(x) ? new Date(when(x)!).toLocaleString() : undefined}>{when(x) ? new Date(when(x)!).toLocaleTimeString(undefined, { timeStyle: "short" }) : ""}</time>
             </button></li>
           ))}

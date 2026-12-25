@@ -121,12 +121,17 @@ export function asOf(t: Trajectory, at: number): Trajectory {
   const things = t.things.flatMap((x): Thing[] => {
     if (known(x.start) && x.start > at) return [];
     if (!known(x.end) || x.end <= at) return [x];
-    const { end: _end, got: _got, tokensOut: _out, tokensIn: _in, tokens: _all, costUsd: _cost, ...rest } = x;
+    // What it came to was not known yet, and neither was the line that sums it up.
+    const { end: _end, got: _got, note: _note, tokensOut: _out, tokensIn: _in, tokens: _all, costUsd: _cost, ...rest } = x;
     return [{ ...rest, state: "running" }];
   });
   const kept = new Set(things.map((x) => x.id));
   // A thing with no time of its own, such as a file or an expert, exists once something recorded has touched it.
-  const links = t.links.filter((l) => kept.has(l.from) && kept.has(l.to) && !(known(l.at) && l.at > at));
+  const links = t.links.filter((l) => kept.has(l.from) && kept.has(l.to) && !(known(l.at) && l.at > at)).map((l): Link => {
+    if (!l.corrected || !(Date.parse(l.corrected.at) > at)) return l;
+    const { corrected: _later, ...then } = l;
+    return then;
+  });
   const touched = new Set(links.flatMap((l) => [l.from, l.to]));
   const now = things.filter((x) => known(x.start) || touched.has(x.id) || x.kind === "purpose");
   const ids = new Set(now.map((x) => x.id));
@@ -176,18 +181,19 @@ const LOOKS_BACK: ReadonlySet<LinkKind> = new Set(["serves", "cites", "supports"
 export type NeighbourGroup = { readonly kind: LinkKind; readonly out: boolean; readonly all: readonly Neighbour[] };
 export type Neighbours = { readonly before: readonly NeighbourGroup[]; readonly after: readonly NeighbourGroup[] };
 
+type Mutable = { readonly kind: LinkKind; readonly out: boolean; readonly all: Neighbour[] };
 /** What led to a thing and what it led to, grouped by how. One step at a time, so it stays readable at any size. */
 export function around(t: Trajectory, id: string): Neighbours {
-  const things = new Map(t.things.map((x) => [x.id, x])), before = new Map<string, NeighbourGroup>(), after = new Map<string, NeighbourGroup>();
+  const things = new Map(t.things.map((x) => [x.id, x])), before = new Map<string, Mutable>(), after = new Map<string, Mutable>();
   for (const link of shownLinks(t)) {
     if (link.from !== id && link.to !== id) continue;
     const out = link.from === id, thing = things.get(out ? link.to : link.from);
     if (!thing) continue;
     // The words follow the direction of the link; the side follows what came first.
     const side = out === LOOKS_BACK.has(link.kind) ? before : after, key = `${link.kind}/${out}`, had = side.get(key);
-    side.set(key, { kind: link.kind, out, all: [...(had?.all ?? []), { link, thing }] });
+    if (had) had.all.push({ link, thing }); else side.set(key, { kind: link.kind, out, all: [{ link, thing }] });
   }
-  const list = (side: Map<string, NeighbourGroup>) => [...side.values()].map((g) => ({ ...g, all: [...g.all].sort((a, b) => (a.thing.start ?? 0) - (b.thing.start ?? 0)) }));
+  const list = (side: Map<string, Mutable>): readonly NeighbourGroup[] => [...side.values()].map((g) => ({ ...g, all: g.all.sort((a, b) => (a.thing.start ?? 0) - (b.thing.start ?? 0)) }));
   return { before: list(before), after: list(after) };
 }
 
@@ -214,7 +220,7 @@ export function search(t: Trajectory, words: string): readonly Thing[] {
   if (!want.length) return [];
   const who = new Map(t.actors.map((a) => [a.id, a.name]));
   return t.things.filter((x) => {
-    const hay = [x.kind, KIND[x.kind], x.state, x.title, x.note, x.sent, x.got, x.actor && who.get(x.actor)].filter(Boolean).join(" ").toLocaleLowerCase();
+    const hay = [x.kind, KIND[x.kind], x.state, x.state && STATE[x.state], x.title, x.note, x.sent, x.got, x.actor && who.get(x.actor)].filter(Boolean).join(" ").toLocaleLowerCase();
     return want.every((w) => hay.includes(w));
   });
 }
@@ -233,12 +239,15 @@ export function work(t: Trajectory): readonly Thing[] {
   return t.things.filter((x) => step(x) && (x.kind !== "run" || !holds.has(x.id)));
 }
 
+/** Whether a step says what went in and what came out, and not only both together. */
+const split = (x: Thing): boolean => x.tokensIn !== undefined || x.tokensOut !== undefined;
+
 export function totals(t: Trajectory): Totals {
-  const of = (kind: ThingKind) => t.things.filter((x) => x.kind === kind);
+  const of = (kind: ThingKind) => t.things.filter((x) => x.kind === kind), did = work(t);
   // Work whose steps are not on record, such as a Gauntlet round, still says what it used as a whole.
-  const whole = of("run").filter((x) => x.tokens !== undefined || x.costUsd !== undefined), requests = of("request"), tools = [...of("tool"), ...of("check")], priced = [...requests, ...whole].filter((x) => x.costUsd !== undefined);
+  const whole = did.filter((x) => x.kind === "run").filter((x) => x.tokens !== undefined || x.costUsd !== undefined), requests = of("request"), tools = [...of("tool"), ...of("check")], priced = [...requests, ...whole].filter((x) => x.costUsd !== undefined);
   // Time in which at least one agent was working, so that waiting for a person is not counted as work.
-  const did = work(t), busy = did.filter((x) => known(x.start) && known(x.end)).sort((a, b) => a.start! - b.start!);
+  const busy = did.filter((x) => known(x.start) && known(x.end)).sort((a, b) => a.start! - b.start!);
   let working = 0, until = -Infinity;
   for (const x of busy) { working += Math.max(0, x.end! - Math.max(until, x.start!)); until = Math.max(until, x.end!); }
   const live = shownLinks(t);
@@ -246,8 +255,8 @@ export function totals(t: Trajectory): Totals {
     ...(known(t.start) && known(t.end) ? { took: t.end - t.start } : {}), working, requests: requests.length, tools: tools.length,
     failures: did.filter((x) => x.state === "failed").length,
     tokensIn: requests.reduce((n, x) => n + (x.tokensIn ?? 0), 0), tokensOut: requests.reduce((n, x) => n + (x.tokensOut ?? 0), 0),
-    tokens: requests.reduce((n, x) => n + (x.tokensIn ?? 0) + (x.tokensOut ?? 0), 0) + whole.reduce((n, x) => n + (x.tokens ?? 0), 0),
-    unmeasured: requests.filter((x) => x.tokensIn === undefined).length,
+    tokens: requests.reduce((n, x) => n + (split(x) ? (x.tokensIn ?? 0) + (x.tokensOut ?? 0) : x.tokens ?? 0), 0) + whole.reduce((n, x) => n + (x.tokens ?? 0), 0),
+    unmeasured: requests.filter((x) => !split(x) && x.tokens === undefined).length,
     ...(priced.length ? { costUsd: priced.reduce((n, x) => n + x.costUsd!, 0) } : {}), unpriced: requests.filter((x) => x.costUsd === undefined).length,
     delegations: live.filter((l) => l.kind === "delegated").length, messages: of("message").length,
     retries: live.filter((l) => l.kind === "follows").length,
@@ -265,6 +274,7 @@ export type Outcome = {
   readonly observed: string;
   readonly by: readonly Thing[];
 };
+const SURE: readonly Basis[] = ["observed", "declared", "inferred"];
 /** What was expected beside what was recorded. An agent saying it is done is not an observation. */
 export function outcomes(t: Trajectory): readonly Outcome[] {
   const things = new Map(t.things.map((x) => [x.id, x]));
@@ -275,11 +285,12 @@ export function outcomes(t: Trajectory): readonly Outcome[] {
       const stale = x.state === "unknown";
       return { id: x.id, expected: x.title, basis: link?.basis ?? "declared", verdict: stale ? "changed" : x.state === "failed" ? "contradicted" : x.state === "done" ? "met" : "unseen", observed: x.note ?? "", by: [x] };
     }
-    const about = live.filter((l) => l.to === x.id && ["supports", "contradicts", "checked", "settled"].includes(l.kind) && l.basis !== "proposed");
+    const about = live.filter((l) => l.to === x.id && ["supports", "contradicts", "checked", "settled"].includes(l.kind) && l.basis !== "proposed" && l.basis !== "unknown");
     const against = about.filter((l) => l.kind === "contradicts"), decisive = about.filter((l) => l.kind === "supports" || l.kind === "settled");
-    const by = (against.length ? against : about).flatMap((l) => things.get(l.from) ?? []);
+    const by = (against.length ? against : about).flatMap((l) => things.get(l.from) ?? []), deciding = against.length ? against : decisive;
     return {
-      id: x.id, expected: x.title, basis: "declared", by,
+      // The verdict is as sure as the surest thing it rests on.
+      id: x.id, expected: x.title, basis: SURE.find((b) => deciding.some((l) => l.basis === b)) ?? "declared", by,
       verdict: against.length ? "contradicted" : decisive.length ? "met" : "unseen",
       observed: by.length ? by.map((b) => b.note ?? b.title).join(" · ") : "Nothing recorded looks at this.",
     };
@@ -294,7 +305,7 @@ export type Comparison = {
   readonly measures: readonly Measure[];
   readonly says: string;
 };
-const same = (a: readonly string[], b: readonly string[]) => a.length === b.length && [...a].sort().join("\n") === [...b].sort().join("\n");
+const same = (a: readonly string[], b: readonly string[]) => { const x = [...a].sort(), y = [...b].sort(); return x.length === y.length && x.every((v, i) => v === y[i]); };
 export function compare(a: Trajectory, b: Trajectory): Comparison {
   const differs: { name: string; a: string; b: string; breaks: boolean }[] = [];
   const put = (name: string, x: string | undefined, y: string | undefined, breaks: boolean) => { if ((x ?? "") !== (y ?? "")) differs.push({ name, a: x || "Not recorded", b: y || "Not recorded", breaks }); };
@@ -306,21 +317,21 @@ export function compare(a: Trajectory, b: Trajectory): Comparison {
   put("Arrangement", a.terms.arrangement, b.terms.arrangement, false);
   if (!same(a.terms.models, b.terms.models)) differs.push({ name: "Models", a: a.terms.models.join(", ") || "Not recorded", b: b.terms.models.join(", ") || "Not recorded", breaks: false });
   const x = totals(a), y = totals(b), met = (t: Trajectory) => outcomes(t).filter((o) => o.verdict === "met").length, all = (t: Trajectory) => outcomes(t).length;
-  // Quicker or cheaper is only better between two that got equally far, and got somewhere.
-  const level = all(a) === all(b) && met(a) === met(b) && met(a) > 0;
+  const fair = !differs.some((d) => d.breaks);
+  // Quicker or cheaper is only better between two that were given the same, got equally far, and got somewhere.
+  const level = fair && all(a) === all(b) && met(a) === met(b) && met(a) > 0;
   const less = (p: number | undefined, q: number | undefined): "a" | "b" | undefined => (!level || p === undefined || q === undefined || p === q ? undefined : p < q ? "a" : "b");
   const row = (name: string, p: number | undefined, q: number | undefined, say: (n: number) => string, better = less(p, q)): Measure => ({ name, a: p === undefined ? "Not recorded" : say(p), b: q === undefined ? "Not recorded" : say(q), ...(better ? { better } : {}) });
   const settled = (t: Trajectory) => t.things.filter((s) => s.kind === "settlement" && s.actor !== undefined).at(-1);
   const measures: Measure[] = [
-    { name: "Requirements met", a: `${met(a)} of ${all(a)}`, b: `${met(b)} of ${all(b)}`, ...(all(a) === all(b) && met(a) !== met(b) ? { better: met(a) > met(b) ? "a" as const : "b" as const } : {}) },
+    { name: "Requirements met", a: `${met(a)} of ${all(a)}`, b: `${met(b)} of ${all(b)}`, ...(fair && all(a) === all(b) && met(a) !== met(b) ? { better: met(a) > met(b) ? "a" as const : "b" as const } : {}) },
     { name: "Settled", a: settled(a)?.title ?? "No", b: settled(b)?.title ?? "No" },
     row("Time from start to end", x.took, y.took, duration), row("Time agents worked", x.working, y.working, duration),
-    row("Tokens", x.unmeasured ? undefined : x.tokensIn + x.tokensOut, y.unmeasured ? undefined : y.tokensIn + y.tokensOut, count),
+    row("Tokens", x.unmeasured ? undefined : x.tokens, y.unmeasured ? undefined : y.tokens, count),
     row("Cost", x.unpriced ? undefined : x.costUsd, y.unpriced ? undefined : y.costUsd, money),
     row("Failed steps", x.failures, y.failures, count), row("Handoffs and messages", x.delegations + x.messages, y.delegations + y.messages, count),
     row("Tries after a failure", x.retries, y.retries, count),
   ];
-  const fair = !differs.some((d) => d.breaks);
   return {
     differs, fair, measures,
     says: fair && met(a) + met(b) === 0
