@@ -40,7 +40,7 @@ export type Thing = {
   /** The durable record this was read from. */
   readonly record?: { readonly runId?: string; readonly eventId?: string };
   /** Where the host can open it: a path, a conversation, an address. */
-  readonly open?: { readonly kind: "file" | "conversation" | "assignment" | "task"; readonly ref: string };
+  readonly open?: { readonly kind: "file" | "conversation" | "assignment" | "task" | "assurance"; readonly ref: string };
 };
 
 export type LinkKind =
@@ -101,7 +101,7 @@ export type TrajectorySummary = {
   readonly state: ThingState;
   readonly start?: number;
   readonly end?: number;
-  readonly kind: "conversation" | "assignment" | "task" | "gauntlet";
+  readonly kind: "conversation" | "assignment" | "task" | "gauntlet" | "verification";
   readonly actors: readonly string[];
   readonly settled?: "accepted" | "revision";
   readonly workspace?: string;

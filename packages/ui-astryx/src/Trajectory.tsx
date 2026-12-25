@@ -363,7 +363,7 @@ function Detail({ t, x, close, choose, props, toMap, onMap }: { t: Trajectory; x
         {x.note && <p className={x.state === "failed" ? "tj-problem" : undefined}>{x.note}</p>}
         {act?.(x)}
         <div className="tj-acts">
-          {x.open && open && <button type="button" onClick={() => open(x.open!)}>{{ file: "Open file", conversation: "Open conversation", assignment: "Open in Teams", task: "Open task" }[x.open.kind]}</button>}
+          {x.open && open && <button type="button" onClick={() => open(x.open!)}>{{ file: "Open file", conversation: "Open conversation", assignment: "Open in Teams", task: "Open task", assurance: "Open in Assurance" }[x.open.kind]}</button>}
           {!onMap && <button type="button" onClick={toMap}>What led here</button>}
           {x.kind === "message" && x.record?.runId && fork && <button type="button" onClick={() => fork(x)} title="A new conversation with everything up to this message. This one stays as it is.">Continue from here</button>}
         </div>
@@ -477,7 +477,7 @@ export function TrajectoryList({ title = "Trajectories", all, problem, onPick, r
             <li key={x.id}>{day(x) !== (n ? day(match[n - 1]!) : "") && <h3 className="tjl-day">{day(x)}</h3>}<button type="button" onClick={() => onPick(x.id)}>
               <span className={`tj-dot is-${x.state}`} aria-hidden="true" />
               <span className="tjl-title">{x.title}</span>
-              <span className="tjl-who">{x.kind === "gauntlet" ? "Gauntlet run" : x.actors.join(", ") || "Task"}</span>
+              <span className="tjl-who">{x.kind === "gauntlet" ? "Gauntlet run" : x.kind === "verification" ? "Verification" : x.actors.join(", ") || "Task"}</span>
               <span className="tjl-state">{stands(x)}</span>
               <time dateTime={when(x) ? new Date(when(x)!).toISOString() : undefined} title={when(x) ? new Date(when(x)!).toLocaleString() : undefined}>{when(x) ? new Date(when(x)!).toLocaleTimeString(undefined, { timeStyle: "short" }) : ""}</time>
             </button></li>
