@@ -37,6 +37,16 @@ export type DocumentEditorProps = {
   /** Hands a selected passage to the conversation. */
   onAsk?: ((passage: { text: string; line: number }) => void) | undefined;
 };
+/** Where `query` occurs, ignoring case, as offsets in the text as written: lowercasing can change its length. */
+const finder = (query: string) => new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+export function matches(text: string, query: string, limit = 5000): number[] {
+  const out: number[] = [];
+  if (query) for (const m of text.matchAll(finder(query))) { if (out.length >= limit) break; out.push(m.index); }
+  return out;
+}
+/** Every occurrence, however many are listed. */
+export const replaceEvery = (text: string, query: string, swap: string) => (query ? text.replace(finder(query), () => swap) : text);
+
 type Mode = "write" | "split" | "read" | "changes";
 
 export function DocumentEditor({ text, saved, name, language, wrap: folds = true, onChange, onSave, onAsk }: DocumentEditorProps) {
@@ -45,13 +55,7 @@ export function DocumentEditor({ text, saved, name, language, wrap: folds = true
   const slow = useDeferredValue(text), colour = text.length <= COLOUR_LIMIT, findBox = useRef<HTMLInputElement>(null);
   const blocks = useMemo(() => (markdown && (mode === "split" || mode === "read") ? fromMarkdown(slow, () => "").blocks : []), [slow, markdown, mode]);
   const diff = useMemo(() => changes(saved, slow), [saved, slow]);
-  const hits = useMemo(() => {
-    const out: number[] = [];
-    if (!finding || !query) return out;
-    const hay = slow.toLowerCase(), needle = query.toLowerCase();
-    for (let i = hay.indexOf(needle); i >= 0 && out.length < 5000; i = hay.indexOf(needle, i + needle.length)) out.push(i);
-    return out;
-  }, [finding, query, slow]);
+  const hits = useMemo(() => (finding ? matches(slow, query) : []), [finding, query, slow]);
   const lines = text.split("\n").length, words = useMemo(() => slow.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu)?.length ?? 0, [slow]);
 
   /** Types as the person would, so the browser's own undo covers every button here. */
@@ -151,7 +155,7 @@ export function DocumentEditor({ text, saved, name, language, wrap: folds = true
         <span role="status">{query ? (hits.length ? `${hits.length} found` : "None found") : ""}</span>
         <input aria-label="Replace with" placeholder="Replace with" value={swap} onChange={(e) => setSwap(e.target.value)} />
         <button type="button" disabled={!hits.length} onClick={() => { const el = area.current!, i = hits.indexOf(el.selectionStart); if (i >= 0 && el.selectionEnd - el.selectionStart === query.length) type(el.selectionStart, el.selectionEnd, swap); else go(Math.max(0, current())); }}>Replace</button>
-        <button type="button" disabled={!hits.length} onClick={() => { let out = "", last = 0; for (const h of hits) { out += text.slice(last, h) + swap; last = h + query.length; } type(0, text.length, out + text.slice(last), [0, 0]); }}>All</button>
+        <button type="button" disabled={!hits.length} onClick={() => type(0, text.length, replaceEvery(text, query, swap), [0, 0])}>All</button>
       </div>}
       <div className="de-body">
         {typed && <div className="de-write">

@@ -5,7 +5,9 @@ import { Fragment, memo, type ReactNode } from "react";
 import { webUrl } from "./composition.ts";
 import { cells, type Block } from "./markdown.ts";
 
-const INLINE = /(`+)(.+?)\1(?!`)|\[\[([^\][\n]{1,200})\]\]|!?\[([^\][\n]*)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)?)\)|(\*\*|__)(?=\S)(.+?)(?<=\S)\6|~~(?=\S)(.+?)(?<=\S)~~|(\*|_)(?=\S)(.+?)(?<=\S)\9(?![\w*])|(https?:\/\/[^\s<>()"']+[^\s<>()"'.,;:!?])/;
+// A long run of one mark is plain text, taken whole so it is never retried at each length. Delimiter
+// runs count only whole, and a span has a longest length, so a hostile line cannot stall the page.
+const INLINE = /(?:`{9,}|\*{5,}|_{5,}|~{5,})|(?<!`)(`{1,8})(?!`)(.{1,4000}?)(?<!`)\1(?!`)|\[\[([^\][\n]{1,200})\]\]|!?\[([^\][\n]*)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)?)\)|(\*\*|__)(?=\S)(.{1,4000}?)(?<=\S)\6|~~(?=\S)(.{1,4000}?)(?<=\S)~~|(\*|_)(?=\S)(.{1,4000}?)(?<=\S)\9(?![\w*])|(https?:\/\/[^\s<>()"']+[^\s<>()"'.,;:!?])/;
 /** A list entry or a heading inside a note: its indent, its mark, and the words after it. */
 const LINE = /^( *)(?:([-*+]|\d+[.)])|(#{1,6})) +(?=\S)/;
 export const hasMarkup = (text: string) => INLINE.test(text) || text.split("\n").some((l) => LINE.test(l));
@@ -33,15 +35,20 @@ export const Inline = memo(function Inline({ text, at = 0, open }: { text: strin
       const title = m[3];
       out.push(open ? <button key={key} type="button" className="cw-ref" data-at={p + 2} onClick={() => open(title)}>{title}</button> : <span key={key} className="cw-ref" data-at={p + 2}>{title}</span>);
     } else if (m[5] !== undefined) {
-      const lead = m[0].startsWith("!") ? 2 : 1, words = m[4] || m[5];
+      const mark = m[0].startsWith("!") ? 2 : 1, words = m[4] || m[5];
+      // With no label the address itself is shown, and it starts later in the source.
+      const lead = m[4] ? mark : mark + 2;
       out.push(webUrl(m[5]) ? <a key={key} href={m[5]} target="_blank" rel="noopener noreferrer"><Inline text={words} at={p + lead} /></a> : <span key={key} title={m[5]}><Inline text={words} at={p + lead} open={open} /></span>);
     } else if (m[7] !== undefined) out.push(<strong key={key}><Inline text={m[7]} at={p + 2} open={open} /></strong>);
     else if (m[8] !== undefined) out.push(<s key={key}><Inline text={m[8]} at={p + 2} open={open} /></s>);
     else if (m[10] !== undefined) out.push(<em key={key}><Inline text={m[10]} at={p + 1} open={open} /></em>);
-    else out.push(<a key={key} data-at={p} href={m[11]} target="_blank" rel="noopener noreferrer">{m[11]}</a>);
+    else if (m[11] !== undefined) out.push(<a key={key} data-at={p} href={m[11]} target="_blank" rel="noopener noreferrer">{m[11]}</a>);
+    else out.push(<span key={key} data-at={p}>{m[0]}</span>);
     rest = rest.slice(m.index + m[0].length);
     from = p + m[0].length;
   }
+  // Past the limit the words are still shown, only without their formatting.
+  if (rest) out.push(<span key={from} data-at={from}>{rest}</span>);
   return <>{out}</>;
 });
 
@@ -98,7 +105,7 @@ export function Reading({ blocks, open, code }: { blocks: readonly Block[]; open
             {b.kind === "Heading" ? <H data-block={n}>{words}</H>
               : b.kind === "Divider" ? <hr data-block={n} />
               : b.kind === "Quote" ? <blockquote data-block={n}>{words}</blockquote>
-              : b.kind === "Code" ? (code?.(b) ?? <pre data-block={n} data-lang={b.lang} tabIndex={0} role="group" aria-label={b.lang ? `Code, ${b.lang}` : "Code"}><code>{b.text}</code></pre>)
+              : b.kind === "Code" ? (code?.(b) ?? <pre data-block={n} data-lang={b.lang} tabIndex={0} role="group" aria-label={b.lang ? `Code, ${b.lang}` : "Code"}><code data-at={0}>{b.text}</code></pre>)
               : b.kind === "Table" ? <div data-block={n}><Grid text={b.text} open={open} /></div>
               : list ? (
                 <div className="cw-entry" data-block={n} style={{ marginInlineStart: depth * 22 }}>

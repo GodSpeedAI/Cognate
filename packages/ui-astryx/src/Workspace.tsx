@@ -325,6 +325,8 @@ function Content({ children }: { children: ReactNode }) {
     }}>{children}</div>
   );
 }
+/** What one card holds. */
+const CARD_TEXT = 20_000;
 const reduced = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 const CLIP = "application/x-cognate-items";
 const writes = "input,textarea,select,[contenteditable=plaintext-only],[contenteditable=true]";
@@ -911,14 +913,18 @@ function Workspace({
   };
   function cite(f: Finding, claim: Item) {
     if (!claim.role) mark((i) => { i.role = "claim"; }, [claim.id]);
-    const card = add("File", findingRef(f.id), { quiet: true, w: 300, h: 150, role: "observation", basis: [claim.id], ...(flow ? { after: claim.id } : { at: beside(claim, 300, 150) }) });
+    const about = f.check, seen = about.kind === "model" ? [claim, ...current.current.items].find((i) => i.kind === "Model" && i.text === about.source) : undefined;
+    const card = add("File", findingRef(f.id), { quiet: true, w: 300, h: 150, role: "observation", basis: [claim.id, ...(seen ? [seen.id] : [])], ...(flow ? { after: claim.id } : { at: beside(claim, 300, 150) }) });
     edit((b) => points(b, card, claim.id, f));
     choose([claim.id]); say(outcome(f));
   }
   /** Look again and let the same card carry the new record. The earlier one stays in RealityTrace. */
   const recheck = (card: Item) => async (f: Finding) => {
     const claim = card.basis?.[0] ? byId(current.current, card.basis[0]) : undefined;
-    const reply = await findings.look(claim?.text.trim() || f.claim, f.check);
+    // A checked model may have been edited since. What is asked again is what it says now.
+    const about = f.check, model = card.basis?.[1] ? byId(current.current, card.basis[1]) : undefined;
+    if (about.kind === "model" && !model) return "The model that was checked is no longer in this notebook. Check the claim again.";
+    const reply = await findings.look(claim?.text.trim() || f.claim, about.kind === "model" ? { kind: "model", source: model!.text } : about);
     if (!reply.ok || !reply.finding) return reply.message ?? "The check could not be recorded.";
     const made = reply.finding;
     edit((b) => { const i = byId(b, card.id); if (!i) return; i.text = findingRef(made.id); if (claim) points(b, card.id, claim.id, made); });
@@ -984,7 +990,8 @@ function Workspace({
         if (flow) b.order.splice(at + n, 0, c.id);
       });
       for (const l of reply.links) {
-        if ([l.from, l.to].some((id) => byId(b, id)?.flowOnly !== undefined && flow)) continue;
+        // A connection lives on the canvas, so both of its ends must be there, whichever view this was accepted in.
+        if ([l.from, l.to].some((id) => { const i = byId(b, id); return !i || i.flowOnly; })) continue;
         connect(b, l.from, l.to);
         const e = b.links.find((x) => x.from === l.from && x.to === l.to)!;
         e.dashed = true; e.label ||= l.label;
@@ -1070,16 +1077,16 @@ function Workspace({
     else if (!flow && !e.altKey && k === "f") frame(active);
     else if (!flow && !e.altKey && k === "h") setPanMode(!panMode);
     else if (!flow && !e.altKey && k === "v") setPanMode(false);
-    else if (!flow && e.shiftKey && e.code === "Digit1") fit(board);
-    else if (!flow && e.shiftKey && e.code === "Digit2") fit(active);
-    else if (flow && e.key.length === 1 && e.key !== " " && !first) add("Paragraph", e.key === "/" ? "" : e.key);
+    else if (!flow && !e.altKey && e.shiftKey && e.code === "Digit1") fit(board);
+    else if (!flow && !e.altKey && e.shiftKey && e.code === "Digit2") fit(active);
+    else if (flow && !e.altKey && e.key.length === 1 && e.key !== " " && !first) add("Paragraph", e.key === "/" ? "" : e.key);
     else return;
     e.preventDefault();
   }
   const writeIn = (i: Item) => { choose([i.id]); setInside(i.id); focus({ id: i.id }); };
   function enter(i: Item, on?: Element) {
     if (i.kind === "Image") return on?.closest("figcaption") ? writeIn(i) : show(i.id);
-    if (i.kind === "File" && !source(i) && openFile) return openFile(i.text, i.resource);
+    if (i.kind === "File" && !source(i) && openFile && !/^(record|surface):/.test(i.text)) return openFile(i.text, i.resource);
     choose([i.id]); setInside(i.id);
     if (written(i)) focus({ id: i.id });
     else requestAnimationFrame(() => area.current?.querySelector<HTMLElement>(`[data-object="${i.id}"] :is(blockquote,textarea,button)`)?.focus());
@@ -1130,7 +1137,7 @@ function Workspace({
       }
       if (!flow || !text.trim().includes("\n") || i?.kind === "Code") return;
       e.preventDefault();
-      return insertBlocks(fromMarkdown(text).blocks, i);
+      return insertBlocks(fromMarkdown(text).blocks, i, [a, z]);
     }
     e.preventDefault();
     if (flow) return insertBlocks(fromMarkdown(text).blocks);
@@ -1141,7 +1148,20 @@ function Workspace({
     const lines = Math.ceil(bare.length / 34) + bare.split("\n").length;
     add("Note", bare, { quiet: true, w: bare.length > 200 ? 320 : 224, h: Math.min(420, Math.max(80, 30 + lines * 20)) });
   }
-  function insertBlocks(blocks: Block[], into?: Item) {
+  /** Long text becomes several cards, side by side, because one card holds a limited amount. Nothing is left out. */
+  function addText(text: string, at?: { x: number; y: number }, origin?: string) {
+    const parts: string[] = [];
+    for (let rest = text; rest || !parts.length;) {
+      const cut = rest.length <= CARD_TEXT ? rest.length : Math.max(rest.lastIndexOf("\n", CARD_TEXT - 1) + 1, 0) || CARD_TEXT - (/[\uD800-\uDBFF]/.test(rest[CARD_TEXT - 1]!) ? 1 : 0);
+      parts.push(rest.slice(0, cut));
+      rest = rest.slice(cut);
+    }
+    const from = at ?? (parts.length > 1 && !flow ? room(parts.length * 364, 320) : undefined);
+    parts.forEach((part, n) => add("Note", part, { quiet: true, w: 340, h: 320, ...(from ? { at: { x: from.x + n * 364, y: from.y } } : {}), ...(origin ? { origin } : {}) }));
+    if (parts.length > 1) say(`Added as ${parts.length} cards, in order`);
+  }
+  /** Put blocks after the one being written in. With a selection, they replace it and the text around it is kept. */
+  function insertBlocks(blocks: Block[], into?: Item, [a, z]: [number, number] = [into?.text.length ?? 0, into?.text.length ?? 0]) {
     if (!blocks.length) return;
     const ids: string[] = [];
     edit((b) => {
@@ -1152,7 +1172,16 @@ function Workspace({
         b.order.splice(at++, 0, id);
         ids.push(id);
       }
-      if (into && !into.text) { if (into.flowOnly) remove(b, [into.id]); else b.order = b.order.filter((id) => id !== into.id); }
+      const held = into && byId(b, into.id), rest = held?.text.slice(z) ?? "", ahead = !!held && !a && !!rest;
+      if (held) held.text = ahead ? rest : held.text.slice(0, a);
+      // Written before the first letter: the block keeps its words and place on the canvas, and follows what came in.
+      if (ahead) { b.order = b.order.filter((id) => id !== held!.id); b.order.splice(b.order.indexOf(ids.at(-1)!) + 1, 0, held!.id); }
+      else if (held && rest) {
+        const id = uid();
+        b.items.push({ id, kind: held.kind, text: rest, ...(held.depth ? { depth: held.depth } : {}), x: 0, y: 0, w: 320, h: 120, flowOnly: true });
+        b.order.splice(at, 0, id);
+      }
+      if (into && held && !held.text) { if (into.flowOnly) remove(b, [into.id]); else b.order = b.order.filter((id) => id !== into.id); }
     });
     choose([ids.at(-1)!]);
     focus({ id: ids.at(-1)! });
@@ -1363,7 +1392,7 @@ function Workspace({
       case "File": { const held = artifactOf(i.text); if (held) return <ArtifactCard id={held} state={ledger} open={() => { showRecord(held); setPanel("artifacts"); }} />;
         const seenAs = findingOf(i.text); if (seenAs) {
           const f = findings.all.find((x) => x.id === seenAs), at = f?.check.kind === "passage" ? f.check.subject : undefined;
-          return <FindingCard id={seenAs} state={findings} claim={i.basis?.[0] ? byId(book, i.basis[0])?.text : undefined} again={live ? recheck(i) : undefined}
+          return <FindingCard id={seenAs} state={findings} claim={i.basis?.[0] ? byId(book, i.basis[0])?.text : undefined} model={i.basis?.[1] ? byId(book, i.basis[1])?.text : undefined} again={live ? recheck(i) : undefined}
             open={at && openFile ? () => openFile(at.path, at.rootId && at.environmentId ? { rootId: at.rootId, environmentId: at.environmentId } : undefined) : undefined} />;
         } }
         return s ? <div className="cw-record"><header><Glyph name="file" /><span>{s.label}</span></header><div className="cw-scroll" tabIndex={0} aria-label={s.label}>{s.view}</div></div>
@@ -1679,7 +1708,7 @@ function Workspace({
               e.preventDefault();
               for (const f of files.slice(0, 12)) {
                 if (f.type.startsWith("image/")) importImage(f, p);
-                else if (/\.(md|markdown|txt)$/i.test(f.name) && f.size < 400_000) void f.text().then((t) => { if (flow) insertBlocks(fromMarkdown(t).blocks); else add("Note", t.slice(0, 20_000), { quiet: true, w: 340, h: 320, ...(p ? { at: p } : {}) }); });
+                else if (/\.(md|markdown|txt)$/i.test(f.name) && f.size < 400_000) void f.text().then((t) => { if (flow) insertBlocks(fromMarkdown(t).blocks); else addText(t, p); });
                 else say("Drop an image or a text file");
               }
             }}>
@@ -1791,7 +1820,7 @@ function Workspace({
                   const origin = artifactRef(a.id);
                   if (a.type === "sea_model") add("Model", content, { quiet: true, origin });
                   else if (flow) insertBlocks(fromMarkdown(content).blocks.map((b) => ({ ...b, origin })));
-                  else add("Note", content.slice(0, 20_000), { quiet: true, w: 340, h: 320, origin });
+                  else addText(content, undefined, origin);
                   say("Added a copy you can change. The registered artifact stays as it is.");
                 }} />
             ) : <dl className="cw-keys">{shortcuts.map(([k, v]) => <div key={k}><dt><kbd>{k}</kbd></dt><dd>{v}</dd></div>)}</dl>}

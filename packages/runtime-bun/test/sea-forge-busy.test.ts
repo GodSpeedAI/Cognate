@@ -132,7 +132,8 @@ test("a request larger than the socket's buffer arrives whole, and an answer spl
       },
     },
   });
-  const request = { content: "é".repeat(500_000) };
-  expect(await exchange(path, request, 5_000, 10_000)).toEqual({ size: Buffer.byteLength(JSON.stringify(request)) + 1, word: "é" });
-  server.stop(true);
+  try {
+    const request = { content: "é".repeat(500_000) };
+    expect(await exchange(path, request, 5_000, 10_000)).toEqual({ size: Buffer.byteLength(JSON.stringify(request)) + 1, word: "é" });
+  } finally { server.stop(true); }
 });

@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Book, Item } from "./composition.ts";
 import { Glyph } from "./glyphs.tsx";
+import { MOVED, useHostLink, type HostLink } from "./host-link.ts";
 import type { NotebookEndpoint } from "./notebook-client.ts";
 
 export type FindingSubject = { path: string; rootId?: string; environmentId?: string };
@@ -21,32 +22,42 @@ export const findingOf = (text = "") => (text.startsWith(PRE) ? text.slice(PRE.l
 const base = (path: string) => path.split(/[/\\]/).at(-1)!;
 const when = (iso: string) => { const d = new Date(iso); return Number.isNaN(+d) ? iso : d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }); };
 
+type Kept = { link?: HostLink; all: Finding[]; can: FindingState["can"]; problem: string };
+const NOTHING: Kept = { all: [], can: undefined, problem: "" };
 /** What RealityTrace has recorded for this person, read again when the page is looked at again. */
 export function useFindings(endpoint: NotebookEndpoint | undefined, wanted: boolean): FindingState {
-  const [all, setAll] = useState<Finding[]>([]), [can, setCan] = useState<FindingState["can"]>(), [problem, setProblem] = useState("");
-  const url = endpoint?.url, token = endpoint?.token, live = useRef(0);
+  const link = useHostLink(endpoint), { url, token } = link;
+  const [kept, keep] = useState<Kept>(), { all, can, problem } = kept?.link === link ? kept : NOTHING;
   const call = useCallback(async (init: RequestInit = {}): Promise<Answer> => {
-    const reply = await fetch(url!, { ...init, headers: { ...(token ? { authorization: "Bearer " + token } : {}), ...(init.body ? { "content-type": "application/json" } : {}) } }).catch(() => null);
+    if (!url) return { ok: false, message: "This workspace is not connected to RealityTrace." };
+    const reply = await fetch(url, { ...init, headers: { ...(token ? { authorization: "Bearer " + token } : {}), ...(init.body ? { "content-type": "application/json" } : {}) } }).catch(() => null);
     const body = (await reply?.json().catch(() => null)) as Answer | null | undefined;
     return body && typeof body === "object" ? body : { ok: false, message: reply?.status === 403 ? "You cannot check claims here." : "RealityTrace could not be reached." };
   }, [url, token]);
   const refresh = useCallback(async () => {
-    const turn = ++live.current, reply = await call();
-    if (turn !== live.current) return;
-    if (reply.ok) { setAll(reply.findings ?? []); setCan(reply.can); setProblem(""); } else setProblem(reply.message ?? "RealityTrace could not be reached.");
-  }, [call]);
+    if (!link.live) return;
+    const turn = ++link.turn, reply = await call();
+    if (!link.live || turn !== link.turn) return;
+    keep((k) => reply.ok ? { link, all: reply.findings ?? [], can: reply.can, problem: "" }
+      : { ...(k?.link === link ? k : NOTHING), link, problem: reply.message ?? "RealityTrace could not be reached." });
+  }, [call, link]);
   useEffect(() => {
     if (!url || !wanted) return;
     void refresh();
     const again = () => { if (document.visibilityState === "visible") void refresh(); };
     window.addEventListener("focus", again);
-    return () => { live.current++; window.removeEventListener("focus", again); };
-  }, [url, wanted, refresh]);
+    return () => { link.turn++; window.removeEventListener("focus", again); };
+  }, [url, wanted, refresh, link]);
   const look = useCallback(async (claim: string, check: FindingCheck) => {
     const reply = await call({ method: "POST", body: JSON.stringify({ claim, check }) });
-    if (reply.ok && reply.finding) { const made = reply.finding; live.current++; setAll((x) => [...x.filter((f) => f.id !== made.id), made]); }
+    if (!link.live) return { ok: false, message: MOVED };
+    if (reply.ok && reply.finding) {
+      const made = reply.finding;
+      link.turn++;
+      keep((k) => { const was = k?.link === link ? k : NOTHING; return { ...was, link, all: [...was.all.filter((f) => f.id !== made.id), made] }; });
+    }
     return reply;
-  }, [call]);
+  }, [call, link]);
   return useMemo(() => ({ all, can, problem, look }), [all, can, problem, look]);
 }
 
@@ -57,17 +68,18 @@ export function outcome(f: Finding): string {
   return f.check.kind === "model" ? (yes ? "DomainForge reads this model" : "DomainForge refuses this model") : yes ? "The words are there" : "The words are not there";
 }
 /** Why a record may no longer speak for what is on the page. */
-export function lapsed(f: Finding, claim?: string): string {
+export function lapsed(f: Finding, claim?: string, model?: string): string {
   if (f.now === "changed") return "The file has changed since.";
   if (f.now === "gone") return "The file is no longer there.";
   if (claim !== undefined && claim.trim() !== f.claim) return "The claim was reworded since.";
+  if (f.check.kind === "model" && model !== undefined && model !== f.check.source) return "The model was changed since.";
   return f.now === "unread" ? "The file could not be read again just now." : "";
 }
 
-export function FindingCard({ id, state, claim, again, open }: { id: string; state: FindingState; claim: string | undefined; again: ((f: Finding) => Promise<string>) | undefined; open: (() => void) | undefined }) {
+export function FindingCard({ id, state, claim, model, again, open }: { id: string; state: FindingState; claim: string | undefined; model?: string | undefined; again: ((f: Finding) => Promise<string>) | undefined; open: (() => void) | undefined }) {
   const f = state.all.find((x) => x.id === id), [busy, setBusy] = useState(false), [told, setTold] = useState("");
   if (!f) return <div className="cw-record cw-finding"><header><Glyph name="find" /><span>Evidence</span></header><p>{state.problem || (state.can ? "RealityTrace has no such record here." : "Reading RealityTrace’s record…")}</p></div>;
-  const old = lapsed(f, claim);
+  const old = lapsed(f, claim, model);
   return (
     <div className="cw-record cw-finding" data-points={f.direction} data-old={!!old || undefined}>
       <header><Glyph name={f.direction === "supports" ? "check" : f.direction === "contradicts" ? "close" : "find"} /><span>{outcome(f)}</span></header>
@@ -92,7 +104,7 @@ export function checkable(book: Book, item: Item): Option[] {
     const h = i.highlight, path = h?.path ?? (i.kind === "File" && !/^(record|surface):/.test(i.text) ? i.text : undefined);
     if (i.kind === "Model" && i.text.trim()) out.has(i.id) || out.set(i.id, { id: i.id, model: true, label: `${/^\s*(?:Entity|Resource)\s+"([^"]+)"/m.exec(i.text)?.[1] ?? "Domain"} model`, words: "", check: () => ({ kind: "model", source: i.text }) });
     else if (path) {
-      const rootId = h?.rootId ?? i.resource?.rootId, environmentId = i.resource?.environmentId, key = `${rootId ?? ""}:${path}`;
+      const rootId = h?.rootId ?? i.resource?.rootId, environmentId = h?.environmentId ?? i.resource?.environmentId, key = JSON.stringify([environmentId ?? "", rootId ?? "", path]);
       if (!out.has(key)) out.set(key, { id: key, label: path, words: h ? i.text : "", check: (words) => ({ kind: "passage", words, subject: { path, ...(rootId ? { rootId } : {}), ...(environmentId ? { environmentId } : {}) } }) });
     }
   }

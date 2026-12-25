@@ -4,7 +4,10 @@ import { Glyph } from "./glyphs.tsx";
 import { commandsOf, describeSurface, namesOf, readSurfaceText, surfaceCss, surfaceGuide, surfacesIn, type Kept, type PanelBlock, type PersonalSurface, type SurfaceCommand, type SurfaceHost } from "./personal-surface.ts";
 
 type Offer = { raw: string; source: string };
-type Trying = Offer & { surface: PersonalSurface };
+/** `base` is the kept version the previewed words were written against. */
+type Trying = Offer & { surface: PersonalSurface; base: number };
+/** An edit in progress: whose source it is, and the version it started from. */
+type Edit = { name: string; base: number };
 export type SurfaceOptions = {
   endpoint: { url: string; token?: string | undefined };
   host: SurfaceHost;
@@ -35,9 +38,13 @@ export function usePersonalSurfaces({ endpoint, host, replies, onAsk, reading, s
   const latest = useRef(host); latest.current = host;
   const { url, token } = endpoint;
   const call = useCallback((init?: RequestInit) => fetch(url, { cache: "no-store", ...init, headers: { ...(token ? { authorization: "Bearer " + token } : {}), ...init?.headers } }), [url, token]);
+  // Only the newest read may speak: an older answer can arrive after a change it does not know about.
+  const asked = useRef(0);
   const refresh = useCallback(async () => {
-    const r = await call().catch(() => undefined);
-    if (r?.ok) setKept(await r.json()); else setNote("Your surfaces could not be read. The interface is as it was made.");
+    const mine = ++asked.current;
+    const r = await call().catch(() => undefined), read = r?.ok ? await r.json().catch(() => undefined) : undefined;
+    if (mine !== asked.current) return;
+    if (read) setKept(read); else setNote("Your surfaces could not be read. The interface is as it was made.");
   }, [call]);
   useEffect(() => {
     void refresh();
@@ -45,9 +52,15 @@ export function usePersonalSurfaces({ endpoint, host, replies, onAsk, reading, s
     if (bus) bus.onmessage = () => void refresh();
     return () => bus?.close();
   }, [refresh]);
-  const save = async (body: Record<string, unknown>, done: string): Promise<boolean> => {
+  // Versions this window moved on without changing the words, so an open draft is not taken for stale.
+  const moved = useRef(new Map<string, number>());
+  const save = async (body: Record<string, unknown>, done: string, name = String(body.name ?? "")): Promise<boolean> => {
     setBusy(true);
     const r = await call({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).catch(() => undefined);
+    if (r?.ok && (body.op === "keep" || body.op === "set")) {
+      const now = ((await r.json().catch(() => undefined)) as { version?: number } | undefined)?.version;
+      if (now) moved.current.set(`${name}@${body.version}`, now);
+    }
     const why = r?.ok ? "" : ((await r?.json().catch(() => undefined)) as { message?: string } | undefined)?.message ?? "It was not saved. Check the connection and try again.";
     await refresh();
     setNote(why || done); setBusy(false);
@@ -75,9 +88,12 @@ export function usePersonalSurfaces({ endpoint, host, replies, onAsk, reading, s
     if (!theme) return;
     // The app's own shell may carry the theme too, so each place that names one is set and then put back.
     const at = [document.documentElement, ...document.querySelectorAll<HTMLElement>("body [data-theme]")], was = at.map((e) => e.dataset.theme);
-    const dark = theme === "system" ? matchMedia("(prefers-color-scheme: dark)").matches : theme === "dark";
-    for (const e of at) e.dataset.theme = dark ? "dark" : "light";
-    return () => at.forEach((e, i) => { if (was[i] === undefined) delete e.dataset.theme; else e.dataset.theme = was[i]; });
+    const system = theme === "system" ? matchMedia("(prefers-color-scheme: dark)") : undefined;
+    const paint = () => { for (const e of at) e.dataset.theme = (system ? system.matches : theme === "dark") ? "dark" : "light"; };
+    paint();
+    // "system" means whatever the system says now, so it is followed while the surface is on.
+    system?.addEventListener("change", paint);
+    return () => { system?.removeEventListener("change", paint); at.forEach((e, i) => { if (was[i] === undefined) delete e.dataset.theme; else e.dataset.theme = was[i]; }); };
   }, [theme]);
 
   const run = (c: SurfaceCommand) => (c.do !== undefined ? latest.current.actions[c.do]?.run() : onAsk(c.ask));
@@ -109,8 +125,14 @@ export function usePersonalSurfaces({ endpoint, host, replies, onAsk, reading, s
   }, [replies, kept, dismissed]);
   const putAside = (raw: string) => setDismissed((d) => { const next = [...d, same(raw)].slice(-50); try { localStorage.setItem(DISMISSED, JSON.stringify(next)); } catch { /* private window: it is offered again next time */ } return next; });
   const versionOf = (name: string) => kept.find((k) => k.name === name && !k.from)?.version ?? 0;
-  const keep = async (t: Trying) => { if (await save({ op: "keep", raw: t.raw, origin: t.source, version: versionOf(t.surface.name) }, `${t.surface.name} is kept.`)) setTrying(null); };
-  const attempt = (o: Offer) => { const r = readSurfaceText(o.raw, names); if (r.surface) { setPlain(false); setTrying({ ...o, surface: r.surface }); setNote(""); } };
+  const keep = async (t: Trying) => { if (await save({ op: "keep", raw: t.raw, origin: t.source, version: t.base }, `${t.surface.name} is kept.`, t.surface.name)) setTrying((now) => (now === t ? null : now)); };
+  const attempt = (o: Offer, edit?: Edit) => {
+    const r = readSurfaceText(o.raw, names);
+    if (!r.surface) return;
+    let base = edit?.name === r.surface.name ? edit.base : versionOf(r.surface.name);
+    for (let next; (next = moved.current.get(`${r.surface.name}@${base}`)) !== undefined && next > base; ) base = next;
+    setPlain(false); setTrying({ ...o, surface: r.surface, base }); setNote("");
+  };
 
   const shown: Offer | undefined = trying ?? offer, seen = shown && readSurfaceText(shown.raw, names);
   const bar = plain && (kept.some((k) => k.on) || trying) ? (
@@ -140,7 +162,7 @@ export function usePersonalSurfaces({ endpoint, host, replies, onAsk, reading, s
       </section>
     ))}</div> : null;
   };
-  const manager = <Manager {...{ read, host, starters, busy, note: told || note, names, asking, onAsk: say, plain, setPlain, trying }} tryIt={(raw, source) => attempt({ raw, source })} save={save} stop={() => setTrying(null)} />;
+  const manager = <Manager {...{ read, host, starters, busy, note: told || note, names, asking, onAsk: say, plain, setPlain, trying }} tryIt={(raw, source, edit) => attempt({ raw, source }, edit)} save={save} stop={() => setTrying(null)} />;
   return { bar, top: panels("top"), side: panels("side"), manager, commands: commands.map((c) => ({ label: c.label, keys: c.keys, from: c.from, run: () => run(c) })) };
 }
 
@@ -160,11 +182,11 @@ function Block({ block: b, host, run }: { block: PanelBlock; host: SurfaceHost; 
 type ManagerProps = {
   read: (Kept & { surface: PersonalSurface | undefined; problems: string[] })[]; host: SurfaceHost; starters: readonly PersonalSurface[]; busy: boolean; note: string; asking: string; names: ReturnType<typeof namesOf>;
   onAsk: (t: string) => void; plain: boolean; setPlain: (on: boolean) => void; trying: Trying | null;
-  tryIt: (raw: string, source: string) => void; stop: () => void; save: (body: Record<string, unknown>, done: string) => Promise<boolean>;
+  tryIt: (raw: string, source: string, edit?: Edit) => void; stop: () => void; save: (body: Record<string, unknown>, done: string) => Promise<unknown>;
 };
 function Manager({ read, host, starters, busy, note, asking, names, onAsk, plain, setPlain, trying, tryIt, stop, save }: ManagerProps) {
-  const [wish, setWish] = useState(""), [open, setOpen] = useState(""), [draft, setDraft] = useState(""), [sure, setSure] = useState("");
-  const id = useId(), problems = open ? readSurfaceText(draft, names).problems : [];
+  const [wish, setWish] = useState(""), [edit, setEdit] = useState<Edit>(), [draft, setDraft] = useState(""), [sure, setSure] = useState("");
+  const id = useId(), open = edit?.name ?? "", problems = open ? readSurfaceText(draft, names).problems : [];
   const ask = () => { if (!wish.trim()) return; onAsk(`Make me a surface: ${wish.trim()}`); setWish(""); };
   const fresh = starters.filter((s) => !read.some((k) => k.name === s.name));
   return (
@@ -187,7 +209,7 @@ function Manager({ read, host, starters, busy, note, asking, names, onAsk, plain
           </div>
           {!k.from && <div className="ps-acts">
             <button type="button" onClick={() => onAsk(`Change my surface "${label}": \n\nIt is now:\n\`\`\`json\n${k.raw}\n\`\`\``)}>Ask for a change</button>
-            <button type="button" aria-expanded={editing} onClick={() => { setOpen(editing ? "" : label); setDraft(JSON.stringify(JSON.parse(k.raw), null, 2)); }}>Edit</button>
+            <button type="button" aria-expanded={editing} onClick={() => { setEdit(editing ? undefined : { name: label, base: k.version }); setDraft(JSON.stringify(JSON.parse(k.raw), null, 2)); }}>Edit</button>
             {k.earlier > 0 && <button type="button" disabled={busy} onClick={() => void save({ op: "back", name: label, version: k.version }, `${label} is back to how it was.`)}>Step back</button>}
             {sure === label ? <><button type="button" className="ps-danger" disabled={busy} onClick={() => { setSure(""); void save({ op: "remove", name: label, version: k.version }, `${label} is removed.`); }}>Remove it</button><button type="button" onClick={() => setSure("")}>Cancel</button></>
               : <button type="button" onClick={() => setSure(label)}>Remove</button>}
@@ -195,7 +217,7 @@ function Manager({ read, host, starters, busy, note, asking, names, onAsk, plain
           {editing && <div className="ps-edit">
             <textarea aria-label={`Source of ${label}`} aria-invalid={problems.length > 0} spellCheck={false} rows={12} value={draft} onChange={(e) => setDraft(e.target.value)} />
             {problems.length > 0 ? <ul role="alert">{problems.slice(0, 4).map((p) => <li key={p}>{p}</li>)}</ul> : null}
-            <div className="ps-acts"><button type="button" disabled={problems.length > 0} onClick={() => tryIt(draft, "you")}>Try it</button>{trying && <button type="button" onClick={stop}>Stop trying</button>}</div>
+            <div className="ps-acts"><button type="button" disabled={problems.length > 0} onClick={() => tryIt(draft, "you", edit)}>Try it</button>{trying && <button type="button" onClick={stop}>Stop trying</button>}</div>
           </div>}
         </li>;
       })}</ul>}

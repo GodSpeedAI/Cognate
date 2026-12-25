@@ -169,7 +169,8 @@ body.is-col-resizing .resize-handle:active::after {
 .cw-pop button>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cw-pop button .cw-glyph{color:var(--cg-text-muted);width:16px;height:16px}
 .cw-pop button>i:first-child:empty{width:16px}
-.cw-pop button:hover:not(:disabled),.cw-pop button:focus-visible,.cw-pop button[aria-selected=true]{background:var(--cg-accent-soft);outline:0}
+.cw-pop button:hover:not(:disabled),.cw-pop button:focus-visible,.cw-pop button[aria-selected=true]{background:var(--cg-accent-soft)}
+.cw-pop button:focus-visible{outline:2px solid var(--cg-focus);outline-offset:-2px}
 .cw-pop button:disabled{opacity:.4;cursor:default}
 .cw-pop [data-danger=true],.cw-pop [data-danger=true] .cw-glyph{color:var(--cg-danger)}
 .cw-pop hr{border:0;border-block-start:1px solid var(--cg-border);margin:5px 8px}

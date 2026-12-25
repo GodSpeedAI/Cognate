@@ -16,11 +16,16 @@ describe("a model read for a page", () => {
     expect(m.concepts).toEqual([]);
     expect(m.problems[0]!.message).toContain("Nowhere");
   });
+  test("one name in two namespaces is two concepts", () => {
+    const m = readModel('Entity "A" in x\nEntity "A" in y\nEntity "B" in x\n');
+    expect(m).toMatchObject({ ok: true, concepts: [{ name: "A (x)", line: 1 }, { name: "A (y)", line: 2 }, { name: "B", line: 3 }] });
+  });
   test("every projection is DomainForge's own file", () => {
-    expect(projectModel(source, "rdf")).toContain("@prefix");
-    expect(() => JSON.parse(projectModel(source, "calm"))).not.toThrow();
-    for (const format of ["archimate", "bpmn"]) expect(projectModel(source, format)).toStartWith("<?xml");
-    expect(() => projectModel("x".repeat(MAX_MODEL + 1), "rdf")).toThrow("too long");
+    const text = (format: string) => { const made = projectModel(source, format); if (!made.ok) throw new Error(made.message); return made.text; };
+    expect(text("rdf")).toContain("@prefix");
+    expect(() => JSON.parse(text("calm"))).not.toThrow();
+    for (const format of ["archimate", "bpmn"]) expect(text(format)).toStartWith("<?xml");
+    for (const [given, format, why] of [["x".repeat(MAX_MODEL + 1), "rdf", "too long"], ["nonsense", "rdf", "Fix the model first"], [source, "pdf", "Unknown export"]] as const) expect(projectModel(given, format)).toEqual({ ok: false, message: expect.stringContaining(why) });
   });
 });
 

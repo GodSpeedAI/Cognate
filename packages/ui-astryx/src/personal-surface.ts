@@ -55,7 +55,11 @@ export function readSurfaceText(raw: string, names?: Names): Read {
   };
   const str = (x: unknown, at: string, max: number) => { if (typeof x !== "string" || !x.trim() || x.length > max) no(`${at} must be text of 1 to ${max} characters.`); };
   const list = (x: unknown, at: string, max: number): unknown[] => { if (x === undefined) return []; if (!Array.isArray(x) || x.length > max) { no(`${at} must be a list of at most ${max}.`); return []; } return x; };
-  const known = (x: unknown, at: string, set: readonly string[] | undefined) => { if (typeof x !== "string" || (set && !set.includes(x))) no(`${at} "${String(x)}" is not available here.${set?.length ? " Available: " + set.join(", ") + "." : ""}`); };
+  const known = (x: unknown, at: string, set: readonly string[] | undefined) => {
+    // Only text is quoted back: turning some other value into text can itself throw.
+    if (typeof x !== "string") no(`${at} must be text.`);
+    else if (set && !set.includes(x)) no(`${at} "${x}" is not available here.${set.length ? " Available: " + set.join(", ") + "." : ""}`);
+  };
   const command = (x: unknown, at: string) => {
     const c = obj(x, at, ["label", "keys", "do", "ask"]);
     str(c.label, at + ".label", 60);
@@ -227,16 +231,17 @@ export async function serveSurfaces(request: Request, store: DurableStore, owner
   if (sent === undefined) return refuse(413, "This surface is too large.");
   const { op, name, raw, on, origin, version } = (sent ?? {}) as { op?: string; name?: string; raw?: string; on?: boolean; origin?: string; version?: number };
   if (op === "keep" && typeof raw !== "string") return refuse(400, "A surface is kept as its text.");
+  if ([name, origin].some((v) => v !== undefined && v !== null && typeof v !== "string")) return refuse(400, "A surface's name and origin are text.");
   const read = op === "keep" ? readSurfaceText(raw!) : undefined;
   if (read && !read.surface) return refuse(400, read.problems.join(" "));
-  const called = read ? read.surface!.name : String(name ?? ""), id = JSON.stringify([owner.tenant, owner.operator, called]);
+  const called = read ? read.surface!.name : name ?? "", id = JSON.stringify([owner.tenant, owner.operator, called]);
   const row = await store.getRecord(collection, id), was = row?.value as unknown as Row | undefined;
   // The version says which one the person was looking at. If it moved in another window, nothing is overwritten.
   if ((row?.version ?? 0) !== version && !(op === "keep" && was?.raw === "" && version === 0)) return refuse(409, "This surface changed in another window. It has been read again.");
   if (!was?.raw && op !== "keep") return refuse(404, "There is no surface with that name.");
   const base: Row = was ?? { ...owner, name: called, raw: "", on: true, origin: "", earlier: [], at: Date.now() };
   let next: Row;
-  if (op === "keep") next = { ...base, raw: raw!, on: true, origin: String(origin ?? "").slice(0, 200), earlier: base.raw && base.raw !== raw ? [...base.earlier, base.raw].slice(-20) : base.earlier, at: base.raw ? base.at : Date.now() };
+  if (op === "keep") next = { ...base, raw: raw!, on: true, origin: (origin ?? "").slice(0, 200), earlier: base.raw && base.raw !== raw ? [...base.earlier, base.raw].slice(-20) : base.earlier, at: base.raw ? base.at : Date.now() };
   else if (op === "set") next = { ...base, on: on === true };
   else if (op === "back" && base.earlier.length) next = { ...base, raw: base.earlier.at(-1)!, earlier: base.earlier.slice(0, -1) };
   else if (op === "remove") next = { ...base, raw: "", on: false, earlier: [] };

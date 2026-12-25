@@ -2,10 +2,15 @@
 // tables convert both ways without loss. Blocks Markdown cannot express (excerpts, images, models,
 // references) are written as readable Markdown inside a pair of comments that carry the whole block,
 // so other editors show something useful and reading the file back restores identity and provenance.
+// A block is written plain only when the reader gives the same block back; anything else is wrapped.
 import { type Book, type Item, type Kind } from "./composition.ts";
 
 const OPEN = "<!-- cognate:block ";
 const CLOSE = "<!-- /cognate:block -->";
+/** The closing comment can occur inside a block, so body lines like it carry one more backslash. */
+const CLOSING = /^\\*<!-- \/cognate:block -->$/;
+const hide = (body: string) => body.split("\n").map((l) => (CLOSING.test(l) ? "\\" + l : l)).join("\n");
+const show = (body: string) => body.split("\n").map((l) => (l.startsWith("\\") && CLOSING.test(l) ? l.slice(1) : l)).join("\n");
 /** Block fields that belong to the material. Board geometry stays in the composition. */
 const FIELDS = [
   "id", "kind", "text", "highlight", "web", "role", "resource", "origin", "image", "basis", "level",
@@ -13,21 +18,7 @@ const FIELDS = [
 ] as const;
 export type Block = Pick<Item, "id" | "kind" | "text"> & Partial<Item>;
 
-const plain = new Set<Kind>(["Paragraph", "Heading", "List", "Checklist", "Code", "Quote", "Divider", "Table", "Note"]);
-/** True when Markdown alone says everything this block says. */
-export function isPlain(i: Item): boolean {
-  if (!plain.has(i.kind) || i.kind === "Note") return false;
-  if (i.role || i.origin || i.web || i.basis || (i.collapsed && i.kind !== "Heading") || i.tone) return false;
-  if (i.kind !== "List" && i.kind !== "Checklist" && i.depth) return false;
-  if (i.kind === "Paragraph" || i.kind === "Quote") return !/\n\s*\n/.test(i.text) && i.text === i.text.trim() && !!i.text;
-  if (i.kind === "Heading" || i.kind === "List" || i.kind === "Checklist") return !/\n/.test(i.text) && i.text === i.text.trim() && !!i.text;
-  if (i.kind === "Divider") return !i.text;
-  if (i.kind === "Table") {
-    const rows = cells(i.text);
-    return rows.length > 1 && rows[0]!.length > 0 && rows.every((r) => r.length === rows[0]!.length && r.every((c) => c === c.trim() && !c.includes("\n")));
-  }
-  return true;
-}
+const plain = new Set<Kind>(["Paragraph", "Heading", "List", "Checklist", "Code", "Quote", "Divider", "Table"]);
 
 /** Comma-separated rows with standard quoting: a cell may hold commas, quotes and line breaks. */
 export function cells(text: string): string[][] {
@@ -79,14 +70,14 @@ function fence(i: Item) {
   const marks = "`".repeat(longest + 1);
   return marks + (i.lang ?? "") + "\n" + i.text + "\n" + marks;
 }
-function print(i: Item, position: number): string {
-  if (!isPlain(i)) {
-    const data = Object.fromEntries(FIELDS.filter((f) => i[f] !== undefined).map((f) => [f, i[f]]));
-    const body = readable(i);
-    // "--" cannot appear inside a comment; its JSON escape can, and reads back the same.
-    const json = JSON.stringify({ ...data, shown: digest(body) }).replaceAll("--", "\\u002d\\u002d");
-    return OPEN + json + " -->\n" + body + "\n" + CLOSE;
-  }
+function wrap(i: Item): string {
+  const data = Object.fromEntries(FIELDS.filter((f) => i[f] !== undefined).map((f) => [f, i[f]]));
+  const body = hide(readable(i).replace(/\r\n?/g, "\n"));
+  // "--" cannot appear inside a comment; its JSON escape can, and reads back the same.
+  const json = JSON.stringify({ ...data, shown: digest(body) }).replaceAll("--", "\\u002d\\u002d");
+  return OPEN + json + " -->\n" + body + "\n" + CLOSE;
+}
+function bare(i: Item, position: number): string {
   switch (i.kind) {
     case "Heading": return "#".repeat(i.level ?? 1) + " " + i.text;
     case "List": return "    ".repeat(i.depth ?? 0) + (i.ordered ? position + ". " : "- ") + i.text;
@@ -102,6 +93,21 @@ function print(i: Item, position: number): string {
     default: return i.text.split("\n").map(guard).join("\n");
   }
 }
+/** What a block says, apart from its id and depth. Unset and default values are the same thing. */
+const said = (b: Block) =>
+  JSON.stringify(FIELDS.map((f) => {
+    // A folded heading is how the page is being looked at, not something to carry in the file.
+    if (f === "id" || f === "depth" || (f === "collapsed" && b.kind === "Heading")) return null;
+    if (f === "text") return b.text;
+    return (f === "level" && b.level === 1) || !b[f] ? null : b[f];
+  }));
+/** Ask the reader itself, so the writer cannot drift from what it can recover. Depth is judged by the caller. */
+function readsBack(i: Item): boolean {
+  if (!plain.has(i.kind)) return false;
+  const back = fromMarkdown(bare({ ...i, depth: 0 }, 1), () => "").blocks;
+  return back.length === 1 && said(back[0]!) === said(i);
+}
+const isList = (i: Block) => i.kind === "List" || i.kind === "Checklist";
 /** Small and stable: it only answers "did someone change the readable part in another editor?" */
 function digest(text: string) {
   let h = 0x811c9dc5;
@@ -109,23 +115,31 @@ function digest(text: string) {
   return h.toString(16);
 }
 
-export function toMarkdown(items: readonly Item[]): string {
-  let out = "", before: Item | undefined;
+/** `referred` names blocks something outside `items` points at; they keep their ids. */
+export function toMarkdown(items: readonly Item[], referred: Iterable<string> = []): string {
+  const kept = new Set([...referred, ...items.flatMap((i) => i.basis ?? [])]);
+  let out = "", before: Item | undefined, tidy = false;
+  // How deep the reader can place the next plain entry: one below the entry above it.
+  let reach = 0;
   const count: number[] = [];
   for (const i of items) {
-    if (!i.text && i.kind === "Paragraph" && !i.role && !i.origin && !i.web) continue; // an empty line is not material
-    const list = i.kind === "List" || i.kind === "Checklist", depth = i.depth ?? 0;
+    if (!i.text && i.kind === "Paragraph" && !i.role && !i.origin && !i.web && !kept.has(i.id)) continue; // an empty line is not material
+    const list = isList(i), depth = i.depth ?? 0;
     if (!list) count.length = 0;
     else { count.length = Math.min(count.length, depth + 1); count[depth] = i.kind === "List" && i.ordered ? (count[depth] ?? 0) + 1 : 0; }
-    const tight = list && before && (before.kind === "List" || before.kind === "Checklist") && isPlain(i) && isPlain(before);
-    out += (before ? (tight ? "\n" : "\n\n") : "") + print(i, count[depth] ?? 1);
+    const simple = !kept.has(i.id) && (list ? depth <= reach : !depth) && readsBack(i);
+    const tight = list && before && isList(before) && simple && tidy;
+    out += (before ? (tight ? "\n" : "\n\n") : "") + (simple ? bare(i, count[depth] ?? 1) : wrap(i));
+    reach = list ? depth + 1 : 0;
     before = i;
+    tidy = simple;
   }
   return out ? out + "\n" : "";
 }
 export const flowMarkdown = (b: Book) => {
   const all = new Map(b.items.map((i) => [i.id, i]));
-  return toMarkdown(b.order.map((id) => all.get(id)!).filter(Boolean));
+  const referred = [...b.items.flatMap((i) => i.basis ?? []), ...b.links.flatMap((l) => [l.from, l.to])];
+  return toMarkdown(b.order.map((id) => all.get(id)!).filter(Boolean), referred);
 };
 
 /**
@@ -146,9 +160,11 @@ export function fromMarkdown(source: string, id: () => string = () => crypto.ran
         const { shown, ...block } = data;
         const body = lines.slice(n + 1, end).join("\n");
         blocks.push(block);
+        // Entries after a wrapped one nest against its depth.
+        if (isList(block)) widths.set(blocks, Array.from({ length: Math.min(6, Math.max(0, Number(block.depth) || 0)) + 1 }, (_, k) => k * 4));
         if (shown !== digest(body)) {
           edited.push(block.id);
-          for (const b of fromMarkdown(body, id).blocks) blocks.push(b);
+          for (const b of fromMarkdown(show(body), id).blocks) blocks.push(b);
         }
         n = end + 1;
         continue;
@@ -202,7 +218,7 @@ export function fromMarkdown(source: string, id: () => string = () => crypto.ran
 const widths = new WeakMap<Block[], number[]>();
 function nest(blocks: Block[], width: number): number {
   const last = blocks.at(-1);
-  const stack = last && (last.kind === "List" || last.kind === "Checklist") ? (widths.get(blocks) ?? []) : [];
+  const stack = last && isList(last) ? (widths.get(blocks) ?? []) : [];
   while (stack.length && stack.at(-1)! >= width) stack.pop();
   const depth = Math.min(6, stack.length);
   stack.push(width);

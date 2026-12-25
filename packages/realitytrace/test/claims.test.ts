@@ -44,8 +44,10 @@ test.skipIf(!tools.bin || !tools.domainforge)("a model is read by DomainForge", 
 }, 20_000);
 
 test("only the listed checks are accepted", async () => {
-  expect((await post({ claim: "x", check: { kind: "command", argv: ["rm"] } })).status).toBe(400);
-  expect((await post({ claim: " ", check: { kind: "model", source: "a" } })).status).toBe(400);
+  // Refused before anything starts, so this needs no installed RealityTrace.
+  const send = (body: object) => serveClaims(new Request("http://x/claims", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), { ...ports, bin: "/not/started" });
+  expect((await send({ claim: "x", check: { kind: "command", argv: ["rm"] } })).status).toBe(400);
+  expect((await send({ claim: " ", check: { kind: "model", source: "a" } })).status).toBe(400);
 });
 
 test.skipIf(!tools.bin)("a file that cannot be read whole is neither checked nor called missing", async () => {

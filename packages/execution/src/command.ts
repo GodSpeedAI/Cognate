@@ -59,12 +59,14 @@ export function commandFileSystem(run: RunScript): FileSystemPort {
     },
     async list(path) {
       await guard.assertContained(path);
-      const out = await ok(`find ${q(path)} -mindepth 1 -maxdepth 1 -printf '%y\\0%f\\0%s\\0'`);
+      const find = `find ${q(path)} -mindepth 1 -maxdepth 1 -printf`, sized = await run(`${find} '%y\\0%f\\0%s\\0'`);
+      // A folder may let its names be read and nothing more. Then the names are the answer, without sizes.
+      const out = sized.exitCode === 0 ? sized.stdout : (await ok(`${find} '%y\\0%f\\0'`)).split("\0").flatMap((x, n) => (n % 2 ? [x, ""] : [x])).join("\0");
       const parts = out.split("\0");
       const entries: DirEntry[] = [];
       for (let i = 0; i + 2 < parts.length; i += 3) {
         const kind = (KIND[parts[i]!] ?? "other") as DirEntry["kind"];
-        entries.push({ name: parts[i + 1]!, kind, ...(kind === "file" ? { size: Number(parts[i + 2]) } : {}) });
+        entries.push({ name: parts[i + 1]!, kind, ...(kind === "file" && parts[i + 2] ? { size: Number(parts[i + 2]) } : {}) });
       }
       return entries;
     },

@@ -117,7 +117,7 @@ Before publication use `bash packages/ui-astryx/stage-composition.sh ../Horizon 
 - **Artifacts.** The Artifacts panel shows what SEA-Forge has recorded and the stage changes its gates allow. Nothing here changes a stage. The host asks SEA-Forge, and the panel shows the answer.
 - **Agents.** **Ask** sends the selected items. What comes back is a draft: connections stay dashed until a person confirms them.
 
-A host turns each of these on by passing its port (`semantics`, `checks`, `artifacts`, `onDiscuss`, `saveMarkdown`). Without a port the control is not drawn.
+A host turns each of these on by passing its port (`semantics`, `checks`, `artifacts`, `onDiscuss`, `saveMarkdown`). Without `checks`, `artifacts` or `onDiscuss` the control is not drawn. Without `semantics`, **Make a model** still drafts a model, but nothing checks it. Without `saveMarkdown`, **Save as Markdown** downloads the document.
 
 ### Personal surfaces
 

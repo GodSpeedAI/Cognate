@@ -99,6 +99,12 @@ describe("what a notebook offers", () => {
     expect(d).toMatchObject({ id: "m", name: "Workbench.sea", type: "sea_model", content: 'Entity "Workbench"\n', from: ["art_9"] });
     expect(d!.sources.toSorted()).toEqual(["https://example.org/ (read 2026-12-24)", artifactRef("art_9"), `src/a.ts@${hash}#1-9`]);
   });
+  test("what a model builds on does not depend on the order its links were drawn", () => {
+    const book = emptyBook();
+    book.items = [item("m", { kind: "Model", text: 'Entity "A"\n' }), item("n", {}), item("a", { kind: "File", text: artifactRef("art_9") })];
+    const links = [{ from: "n", to: "a", relation: "part of", label: "", dashed: false }, { from: "m", to: "n", relation: "depends on", label: "", dashed: false }] as typeof book.links;
+    for (book.links of [links, links.toReversed()]) expect(draftsOf(book, [], "x")[0]!.from).toEqual(["art_9"]);
+  });
   test("a file name is always one SEA-Forge accepts", () => {
     const book = emptyBook();
     const n = item("n", { text: "../Why: does/it settle?" });

@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { stages, steps, type Draft, type Holding, type Holdings, type Stage, type Work } from "./artifacts.ts";
 import { Glyph } from "./glyphs.tsx";
+import { MOVED, useHostLink, type HostLink } from "./host-link.ts";
 import type { NotebookEndpoint } from "./notebook-client.ts";
 
 const typeWords: Record<string, string> = { sea_model: "Domain model", evidence_file: "Document", generated_contract: "Contract", other: "Other" };
@@ -22,6 +23,7 @@ const refusal = (message = "SEA-Forge refused this.") => !/settlement was not ac
   : /authority_deny/.test(message) ? "SEA-Forge's policy does not allow this step here, so nothing was judged. The stage is unchanged."
   : `The gate looked at the work and did not accept it. The stage is unchanged.${/\(([^)]+)\)/.exec(message) ? ` Reason: ${/\(([^)]+)\)/.exec(message)![1]!.replaceAll("_", " ")}.` : ""}`;
 
+const UNCONNECTED = "This workspace is not connected to SEA-Forge.";
 type Answer = { ok: boolean; code?: string; message?: string; artifact_id?: string; content?: string };
 /** After these answers the work may still be done, or is still waiting. A retry keeps its ID, so nothing is done twice. */
 const UNSETTLED = ["unreachable", "awaiting_local_confirmation", "request_timeout"];
@@ -36,33 +38,37 @@ export type ArtifactState = {
 
 /** The ledger as this page last read it. Read again on focus, and after every change. */
 export function useArtifacts(endpoint: NotebookEndpoint | undefined, wanted: boolean): ArtifactState {
-  const [held, setHeld] = useState<Holdings>(), [problem, setProblem] = useState("");
-  const live = useRef(0), url = endpoint?.url, token = endpoint?.token;
+  const link = useHostLink(endpoint), { url, token } = link;
+  const [kept, keep] = useState<{ link: HostLink; held?: Holdings | undefined; problem: string }>();
+  const held = kept?.link === link ? kept.held : undefined, problem = !url ? UNCONNECTED : kept?.link === link ? kept.problem : "";
   const call = useCallback(async (query = "", init: RequestInit = {}): Promise<Answer & Partial<Holdings>> => {
-    if (!url) return { ok: false, message: "This workspace is not connected to SEA-Forge." };
+    if (!url) return { ok: false, message: UNCONNECTED };
     const reply = await fetch(url + (query ? (url.includes("?") ? "&" : "?") + query : ""), { ...init, headers: { ...(token ? { authorization: "Bearer " + token } : {}), ...(init.body ? { "content-type": "application/json" } : {}) } });
     const body: unknown = await reply.json().catch(() => null);
     return body && typeof body === "object" ? (body as Answer) : { ok: false, message: reply.status === 403 ? "You cannot see artifacts here." : "SEA-Forge could not be reached." };
   }, [url, token]);
   const refresh = useCallback(async () => {
-    const turn = ++live.current;
+    if (!link.live) return;
+    const turn = ++link.turn;
     const reply = await call().catch(() => ({ ok: false, message: "SEA-Forge could not be reached." }) as Answer & Partial<Holdings>);
-    if (turn !== live.current) return;
-    if (reply.ok && reply.artifacts && reply.works) { setHeld(reply as Holdings); setProblem(""); }
-    else setProblem(/no response within/.test(reply.message ?? "") ? "SEA-Forge is still checking its records and has not answered yet." : reply.message ?? "SEA-Forge could not be reached.");
-  }, [call]);
+    if (!link.live || turn !== link.turn) return;
+    if (reply.ok && reply.artifacts && reply.works) return keep({ link, held: reply as Holdings, problem: "" });
+    const why = /no response within/.test(reply.message ?? "") ? "SEA-Forge is still checking its records and has not answered yet." : reply.message ?? "SEA-Forge could not be reached.";
+    keep((k) => ({ link, held: k?.link === link ? k.held : undefined, problem: why }));
+  }, [call, link]);
   useEffect(() => {
     if (!url || !wanted) return;
     void refresh();
     const again = () => { if (document.visibilityState === "visible") void refresh(); };
     window.addEventListener("focus", again);
-    return () => { live.current++; window.removeEventListener("focus", again); };
-  }, [url, wanted, refresh]);
+    return () => { link.turn++; window.removeEventListener("focus", again); };
+  }, [url, wanted, refresh, link]);
   const send = useCallback(async (body: Record<string, unknown>) => {
     const reply = await call("", { method: "POST", body: JSON.stringify(body) }).catch(() => ({ ok: false, code: "unreachable", message: "The answer was lost. Try again: the same request cannot be applied twice." }) as Answer);
+    if (!link.live) return { ok: false, code: "unreachable", message: MOVED };
     await refresh();
     return reply;
-  }, [call, refresh]);
+  }, [call, refresh, link]);
   const read = useCallback((digest: string) => call("digest=" + encodeURIComponent(digest)).catch(() => ({ ok: false, message: "The content could not be read." }) as Answer), [call]);
   return useMemo(() => ({ held, problem, refresh, send, read }), [held, problem, refresh, send, read]);
 }
@@ -102,12 +108,16 @@ function Register({ pick, state, placed, done, cancel }: { pick: Pick; state: Ar
   // One attempt keeps one ID until its terms change, so a retry can never register the work twice.
   const terms = JSON.stringify([name, version, rights, license, from, draft?.name, draft?.type, draft?.content, work?.evidence_id]), attempt = useRef({ terms, id: crypto.randomUUID() });
   if (attempt.current.terms !== terms) attempt.current = { terms, id: crypto.randomUUID() };
+  // A form that was closed has nothing more to say: another one may be open in its place.
+  const open = useRef(true);
+  useEffect(() => { open.current = true; return () => { open.current = false; }; }, []);
   async function submit() {
     setBusy(true); say("");
     const reply = await state.send({
       op: "register", request_id: attempt.current.id, name, version, rights, derived_from: from,
       ...(draft ? { license, draft: { name: draft.name, type: draft.type, content: draft.content, sources: draft.sources } } : { evidence_id: work!.evidence_id }),
     });
+    if (!open.current) return;
     setBusy(false);
     if (reply.ok && reply.artifact_id) return done(reply.artifact_id);
     say(reply.message ?? "SEA-Forge refused this.");

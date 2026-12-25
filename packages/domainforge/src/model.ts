@@ -48,30 +48,42 @@ export function readModel(source: string): ModelReading {
   let graph: Graph;
   try { graph = Graph.parse(source); } catch (error) { return { ok: false, problems: [explain(source, error)], ...nothing }; }
   const entities = graph.allEntities(), resources = graph.allResources(), roles = graph.allRoles();
-  const entity = new Map(entities.map((e) => [e.id, e.name])), resource = new Map(resources.map((r) => [r.id, r.name])), role = new Map(roles.map((r) => [r.id, r.name]));
-  const at = (kind: string, name: string): ModelConcept => { const line = lineOf(source, declares(kind, name)); return { name, kind, ...(line ? { line } : {}) }; };
+  // A name is unique in its namespace only. One declared in several is shown with its namespace, so no two are mixed up.
+  type Named = { readonly name: string; readonly namespace: string | null };
+  const shared = [entities, resources, roles].map((list: readonly Named[]) => list.map((x) => x.name)).flatMap((names) => names.filter((n, k) => names.indexOf(n) !== k));
+  const called = (x: Named) => (shared.includes(x.name) ? `${x.name} (${x.namespace ?? "default"})` : x.name);
+  const entity = new Map(entities.map((e) => [e.id, called(e)])), resource = new Map(resources.map((r) => [r.id, called(r)])), role = new Map(roles.map((r) => [r.id, called(r)]));
+  const at = (kind: string, x: Named): ModelConcept => {
+    const here = declares(kind, x.name), line = (shared.includes(x.name) && lineOf(source, (l) => here(l) && new RegExp(`\\bin\\s+"?${(x.namespace ?? "").replace(/[^\w.-]/g, "\\$&")}"?\\s*$`).test(l))) || lineOf(source, here);
+    return { name: called(x), kind, ...(line ? { line } : {}) };
+  };
   const links: ModelLink[] = [];
   for (const f of graph.allFlows()) links.push({ from: entity.get(f.fromId) ?? "", to: entity.get(f.toId) ?? "", label: resource.get(f.resourceId) ?? "", kind: "flow" });
   for (const r of graph.allRelations()) links.push({ from: role.get(r.subjectRoleId) ?? "", to: role.get(r.objectRoleId) ?? "", label: r.predicate, kind: "relation" });
-  const concepts = entities.map((e) => at("Entity", e.name)), named = new Set(concepts.map((c) => c.name));
+  const concepts = entities.map((e) => at("Entity", e)), named = new Set(concepts.map((c) => c.name));
   // A role that shares an entity's name is that entity taking part; any other role is a place of its own.
-  for (const r of roles) if (!named.has(r.name)) { named.add(r.name); concepts.push(at("Role", r.name)); }
+  for (const r of roles) if (!named.has(called(r))) { named.add(called(r)); concepts.push(at("Role", r)); }
   const moved = new Set(links.filter((l) => l.kind === "flow").map((l) => l.label));
-  for (const r of resources) if (!moved.has(r.name) && !named.has(r.name)) { named.add(r.name); concepts.push(at("Resource", r.name)); }
+  for (const r of resources) if (!moved.has(called(r)) && !named.has(called(r))) { named.add(called(r)); concepts.push(at("Resource", r)); }
   for (const i of graph.allEntityInstances()) if (!named.has(i.name)) { named.add(i.name); concepts.push({ name: i.name, kind: "Instance" }); if (named.has(i.entityType)) links.push({ from: i.name, to: i.entityType, label: "instance of", kind: "relation" }); }
   const other = [
-    ...resources.filter((r) => moved.has(r.name)).map((r) => at("Resource", r.name)),
+    ...resources.filter((r) => moved.has(called(r))).map((r) => at("Resource", r)),
     ...graph.allPolicies().map((p) => ({ name: p.name, kind: "Policy" })), ...graph.allMetrics().map((m) => ({ name: m.name, kind: "Metric" })),
     ...graph.allPatterns().map((p) => ({ name: p.name, kind: "Pattern" })), ...graph.allConceptChanges().map((c) => ({ name: c.name, kind: "ConceptChange" })),
   ];
   return { ok: true, problems: [], concepts, links: links.filter((l) => l.from && l.to), other };
 }
 
-/** DomainForge's own projection of a valid model. The file it returns is DomainForge's, unedited. */
-export function projectModel(source: string, format: string): string {
-  if (source.length > MAX_MODEL) throw new Error("This model is too long to export here");
+export type Projection = { readonly ok: true; readonly text: string } | { readonly ok: false; readonly message: string };
+/** DomainForge's own projection of a valid model. The file it returns is DomainForge's, unedited. It never throws. */
+export function projectModel(source: string, format: string): Projection {
+  if (source.length > MAX_MODEL) return { ok: false, message: "This model is too long to export here" };
   let graph: Graph;
-  try { graph = Graph.parse(source); } catch (error) { throw new Error("Fix the model first: " + explain(source, error).message); }
+  try { graph = Graph.parse(source); } catch (error) { return { ok: false, message: "Fix the model first: " + explain(source, error).message }; }
+  try { const text = project(graph, format); return text === undefined ? { ok: false, message: "Unknown export format" } : { ok: true, text }; }
+  catch (error) { return { ok: false, message: error instanceof Error ? error.message : "This model could not be exported" }; }
+}
+function project(graph: Graph, format: string): string | undefined {
   /** These projections are a set of files; the one a person opens is named here. */
   const file = (bundle: string, name: string) => {
     const text = (JSON.parse(bundle) as Record<string, string>)[name];
@@ -83,7 +95,7 @@ export function projectModel(source: string, format: string): string {
     case "calm": return graph.exportCalm();
     case "archimate": return file(graph.exportArchimate(), "model.xml");
     case "bpmn": return file(graph.exportBpmn(), "model.bpmn");
-    default: throw new Error("Unknown export format");
+    default: return undefined;
   }
 }
 
@@ -96,6 +108,6 @@ export async function serveModel(request: Request): Promise<Response> {
   const body = (await request.json().catch(() => null)) as { source?: unknown; format?: unknown } | null;
   if (typeof body?.source !== "string" || (body.format !== undefined && typeof body.format !== "string")) return new Response(null, { status: 400, headers });
   if (body.format === undefined) return Response.json(readModel(body.source), { headers });
-  try { return Response.json({ text: projectModel(body.source, body.format) }, { headers }); }
-  catch (error) { return Response.json({ message: error instanceof Error ? error.message : "This model could not be exported" }, { status: 422, headers }); }
+  const made = projectModel(body.source, body.format);
+  return made.ok ? Response.json({ text: made.text }, { headers }) : Response.json({ message: made.message }, { status: 422, headers });
 }

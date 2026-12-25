@@ -67,7 +67,9 @@ export function draftsOf(book: Book, chosen: readonly Item[], title: string): Dr
   const made = (id: string, label: string, name: string, type: WorkType, content: string, parts: readonly Item[]): Draft => {
     // The work, what it was drafted from, and what the author connected to it.
     const near = new Set(parts.flatMap((i) => [i.id, ...(i.basis ?? [])]));
-    for (const l of book.links) if (near.has(l.from) && ["derived from", "part of", "depends on"].includes(l.relation ?? "")) near.add(l.to);
+    // A set visits what is added while it is walked, so the order links were drawn in does not matter.
+    for (const x of near)
+      for (const l of book.links) if (l.from === x && !l.dashed && ["derived from", "part of", "depends on"].includes(l.relation ?? "")) near.add(l.to);
     const items = [...near].map((x) => all.get(x)!).filter(Boolean);
     return {
       id, label, name, type, content, sources: [...new Set(items.flatMap(sourceOf))],

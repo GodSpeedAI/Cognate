@@ -6,6 +6,9 @@ import { Glyph } from "./glyphs.tsx";
 import { hasMarkup, Lines, offsetAt } from "./prose.tsx";
 import { arrange, type ModelReading, type Semantics } from "./model.ts";
 
+/** The length of what a range holds, where a drawn line break counts as the character it stands for. */
+const measure = (r: Range) => r.toString().length + r.cloneContents().querySelectorAll("br").length;
+const lengthOf = (el: HTMLElement) => el.textContent!.length + el.querySelectorAll("br").length;
 /** Selection offsets inside an editable element, counted in its own text. */
 export function caretOf(el: HTMLElement): [number, number] {
   const s = window.getSelection();
@@ -13,20 +16,27 @@ export function caretOf(el: HTMLElement): [number, number] {
   const r = s.getRangeAt(0), before = r.cloneRange();
   before.selectNodeContents(el);
   before.setEnd(r.startContainer, r.startOffset);
-  const start = before.toString().length;
-  return [start, start + r.toString().length];
+  const start = measure(before);
+  return [start, start + measure(r)];
 }
 export function placeCaret(el: HTMLElement, start: number, end = start) {
   const find = (at: number): [Node, number] => {
-    const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    let left = at, last: Node | null = null;
+    const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    let left = at, end: [Node, number] = [el, 0];
     for (let n = walk.nextNode(); n; n = walk.nextNode()) {
-      const size = n.textContent!.length;
-      if (left <= size) return [n, left];
-      left -= size;
-      last = n;
+      if (n.nodeName === "BR") {
+        const place = [...n.parentNode!.childNodes].indexOf(n as ChildNode);
+        if (left <= 0) return [n.parentNode!, place];
+        left--;
+        end = [n.parentNode!, place + 1];
+      } else if (n.nodeType === Node.TEXT_NODE) {
+        const size = n.textContent!.length;
+        if (left <= size) return [n, left];
+        left -= size;
+        end = [n, size];
+      }
     }
-    return last ? [last, last.textContent!.length] : [el, 0];
+    return end;
   };
   const r = document.createRange();
   r.setStart(...find(start));
@@ -39,7 +49,7 @@ export function placeCaret(el: HTMLElement, start: number, end = start) {
 export function atEdge(el: HTMLElement, side: "top" | "bottom"): boolean {
   const s = window.getSelection();
   if (!s?.rangeCount || !s.isCollapsed) return false;
-  const [at] = caretOf(el), size = el.textContent!.length;
+  const [at] = caretOf(el), size = lengthOf(el);
   if (side === "top" ? at === 0 : at >= size) return true;
   const caret = s.getRangeAt(0).getClientRects()[0], box = el.getBoundingClientRect();
   if (!caret) return false;
@@ -74,7 +84,7 @@ export function Prose({ item, live, change, keys, hint, focus, open, leave }: {
     const el = node.current;
     if (!el) return;
     el.focus({ preventScroll: false });
-    placeCaret(el, at ?? el.textContent!.length);
+    placeCaret(el, at ?? lengthOf(el));
   };
   useLayoutEffect(() => {
     if (!focus || !live || settled.current === focus) return;
@@ -116,7 +126,8 @@ export const host = (url: string) => { try { return new URL(url).hostname.replac
 /** The live page at the captured words, for browsers that support text fragments. */
 export const passageUrl = (w: WebSource, words: string) => {
   const lead = words.trim().split(/\s+/).slice(0, 8).join(" ");
-  return w.url.split("#:~:")[0] + (lead ? (w.url.includes("#") ? "" : "#") + ":~:text=" + encodeURIComponent(lead).replaceAll("-", "%2D") : "");
+  const page = w.url.split(":~:")[0]!.replace(/#$/, "");
+  return page + (lead ? (page.includes("#") ? "" : "#") + ":~:text=" + encodeURIComponent(lead).replaceAll("-", "%2D") : "");
 };
 
 export function Excerpt({ item, folded, toggle, open, openWeb }: {
@@ -178,15 +189,17 @@ const count = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
 export function ModelCard({ item, semantics, change, live, pick, actions }: {
   item: Item; semantics?: Semantics | undefined; change: (source: string) => void; live: boolean; pick?: ((name: string) => void) | undefined; actions?: ReactNode;
 }) {
-  const [reading, set] = useState<ModelReading>(), [failed, fail] = useState(""), [side, show] = useState<"diagram" | "source">("diagram");
+  const [read, set] = useState<{ source: string; reading: ModelReading }>(), reading = read?.reading, [failed, fail] = useState(""), [side, show] = useState<"diagram" | "source">("diagram");
   useEffect(() => {
     if (!semantics) return;
     let current = true;
     const wait = setTimeout(() => {
-      semantics.read(item.text).then((r) => { if (current) { set(r); fail(""); } }, () => { if (current) fail("The model could not be checked. Your text is kept."); });
+      semantics.read(item.text).then((r) => { if (current) { set({ source: item.text, reading: r }); fail(""); } }, () => { if (current) fail("The model could not be checked. Your text is kept."); });
     }, reading ? 280 : 0);
     return () => { current = false; clearTimeout(wait); };
   }, [item.text, semantics]);
+  // An answer about earlier text says nothing about this text.
+  const fresh = read?.source === item.text;
   // While a line is half typed the last good diagram stays; the problem is shown beside it.
   const good = useRef<ModelReading>(undefined);
   if (reading?.ok) good.current = reading;
@@ -194,9 +207,9 @@ export function ModelCard({ item, semantics, change, live, pick, actions }: {
   const placed = useMemo(() => (shown ? arrange(shown.concepts, shown.links, { x: 190 + Math.min(150, Math.max(30, ...shown.links.map((l) => l.label.length * 6.6))), y: 78 }) : []), [shown]);
   const at = new Map(placed.map((p) => [p.name, p]));
   const w = Math.max(200, ...placed.map((p) => p.x + 170)), h = Math.max(60, ...placed.map((p) => p.y + 52));
-  const state = !semantics ? "Not checked here" : failed || (!reading ? "Checking…" : reading.ok ? `Valid · ${count(reading.concepts.length, "concept")}, ${count(reading.links.length, "relationship")}` : `${reading.problems.length} to fix`);
+  const state = !semantics ? "Not checked here" : failed || (!reading || !fresh ? "Checking…" : reading.ok ? `Valid · ${count(reading.concepts.length, "concept")}, ${count(reading.links.length, "relationship")}` : `${reading.problems.length} to fix`);
   return (
-    <div className="cw-model" data-ok={reading?.ok}>
+    <div className="cw-model" data-ok={fresh ? reading?.ok : undefined}>
       <div className="cw-model-bar">
         <div className="cw-seg" role="group" aria-label="Model view">
           {(["diagram", "source"] as const).map((s) => <button key={s} type="button" aria-pressed={side === s} onClick={() => show(s)}>{s === "diagram" ? "Diagram" : "Source"}</button>)}
@@ -207,7 +220,7 @@ export function ModelCard({ item, semantics, change, live, pick, actions }: {
       {side === "source" ? (
         <textarea aria-label="Model source" value={item.text} readOnly={!live} spellCheck={false} onChange={(e) => change(e.target.value)} onKeyDown={(e) => { if (e.key !== "Escape") e.stopPropagation(); }} />
       ) : placed.length ? (
-        <svg className="cw-diagram" style={{ maxWidth: (w + 20) * 1.15, alignSelf: "center" }} viewBox={`-10 -10 ${w + 20} ${h + 20}`} role={pick ? "group" : "img"} aria-label={"Diagram of " + placed.map((p) => p.name).join(", ")} data-stale={!reading?.ok}>
+        <svg className="cw-diagram" style={{ maxWidth: (w + 20) * 1.15, alignSelf: "center" }} viewBox={`-10 -10 ${w + 20} ${h + 20}`} role={pick ? "group" : "img"} aria-label={"Diagram of " + placed.map((p) => p.name).join(", ")} data-stale={!fresh || !reading?.ok}>
           {shown!.links.map((l, n) => {
             const a = at.get(l.from), b = at.get(l.to);
             if (!a || !b) return null;

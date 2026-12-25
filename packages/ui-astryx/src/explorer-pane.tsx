@@ -806,7 +806,7 @@ export function ExplorerPane({
     } else {
       const el = viewerRef.current;
       if (el) {
-        (el.querySelector(".cv-textarea,.cv") ?? el).scrollTop = docScrollMapRef.current.get(activeTabId) ?? 0;
+        (el.querySelector(".de-write textarea,.de-page,.cv-textarea,.cv") ?? el).scrollTop = docScrollMapRef.current.get(activeTabId) ?? 0;
       }
       const strip = docTabsRef.current;
       const current = strip?.querySelector<HTMLElement>(".gxp-tab-active");
@@ -1597,6 +1597,13 @@ export function ExplorerPane({
 
   const activeDraft = activeTab ? drafts[activeTab.id] : undefined;
   const [sourceView, setSourceView] = useState<Record<string, boolean>>({});
+  // Each new request for a passage turns the file to its source; the person may turn it back afterwards.
+  const passageShown = useRef<typeof openRequest>(undefined);
+  useLayoutEffect(() => {
+    if (!activeDocPassage || !activeTab || passageShown.current === openRequest) return;
+    passageShown.current = openRequest;
+    setSourceView((was) => ({ ...was, [activeTab.id]: true }));
+  }, [activeDocPassage, activeTab, openRequest]);
   // A Markdown file opens as it reads. A saved passage needs its exact characters, so that opens the source.
   const asPage = Boolean(activeTab?.data && isMarkdown(activeTab.data.language, activeTab.name) && !(sourceView[activeTab.id] ?? Boolean(activeDocPassage)));
   const isEditingActive = Boolean(activeTab && editingTabId === activeTab.id && activeDraft !== undefined);
@@ -2714,9 +2721,7 @@ function PageReader({ name, text, source, insert, discuss }: { name: string; tex
     const update = () => {
       const box = page.current, sel = window.getSelection();
       if (!box || !sel?.rangeCount || sel.isCollapsed || !box.contains(sel.getRangeAt(0).startContainer) || !box.contains(sel.getRangeAt(0).endContainer)) return setAt(undefined);
-      const r = sel.getRangeAt(0), above = document.createRange();
-      above.selectNodeContents(box); above.setEnd(r.startContainer, r.startOffset);
-      const range = rangeInSource(text, r.toString(), above.toString());
+      const r = sel.getRangeAt(0), range = rangeInSource(text, box, r);
       if (!range) return setAt(undefined);
       const line = r.getClientRects()[0] ?? r.getBoundingClientRect(), frame = box.getBoundingClientRect();
       const top = line.top - frame.top + box.scrollTop;
