@@ -306,6 +306,15 @@ const reduced = () => typeof matchMedia === "function" && matchMedia("(prefers-r
 const CLIP = "application/x-cognate-items";
 const writes = "input,textarea,select,[contenteditable=plaintext-only],[contenteditable=true]";
 /** Items whose text is written in place. The rest are material: shown, moved and connected. */
+/** What the Explorer puts on a drag: which file, and which folder it belongs to. */
+const FILE_DRAG = "application/x-godspeed-explorer-item";
+function draggedFile(data: string): { path: string; resource: NonNullable<Item["resource"]> } | undefined {
+  try {
+    const { path, rootId, environmentId } = JSON.parse(data) as Record<string, unknown>;
+    if ([path, rootId, environmentId].every((v) => typeof v === "string" && v && v.length <= 512)) return { path: path as string, resource: { rootId: rootId as string, environmentId: environmentId as string } };
+  } catch { /* not one of ours */ }
+  return undefined;
+}
 const written = (i: Item) => !["Highlight", "File", "Image", "Divider", "Model"].includes(i.kind);
 const hints: Partial<Record<Kind, string>> = { Paragraph: "Write, or press / for more", Heading: "Heading", Note: "Note", List: "List", Checklist: "To do", Section: "Section", Code: "Code", Shape: "Label", Table: "Name,Value", Chart: "Before: 12", Link: "https://", Quote: "Quote", Image: "Caption", Frame: "Frame" };
 type Offer = { label: string; icon: GlyphName; hint?: string; run: () => void };
@@ -1004,7 +1013,7 @@ function Workspace({
       }
     }
     const step = e.key === "ArrowUp" || e.key === "ArrowLeft" ? -1 : 1;
-    if (cmd && k === "a") select(flow ? [...book.order] : board.map((i) => i.id));
+    if (cmd && k === "a") choose(flow ? [...book.order] : board.map((i) => i.id));
     else if (cmd && k === "d") { if (active.length) duplicate(active); }
     else if (cmd && (k === "=" || k === "+")) zoom(1.25);
     else if (cmd && k === "-") zoom(0.8);
@@ -1037,8 +1046,9 @@ function Workspace({
     else return;
     e.preventDefault();
   }
-  function enter(i: Item) {
-    if (i.kind === "Image") return show(i.id);
+  const writeIn = (i: Item) => { choose([i.id]); setInside(i.id); focus({ id: i.id }); };
+  function enter(i: Item, on?: Element) {
+    if (i.kind === "Image") return on?.closest("figcaption") ? writeIn(i) : show(i.id);
     if (i.kind === "File" && !source(i) && openFile) return openFile(i.text, i.resource);
     choose([i.id]); setInside(i.id);
     if (written(i)) focus({ id: i.id });
@@ -1382,7 +1392,7 @@ function Workspace({
         onFocus={(e) => { if (e.target === e.currentTarget && !selected.includes(i.id) && !connecting && !gesture.current) choose([i.id]); }}
         onKeyDown={(e) => { if (e.key === "Enter" && connecting && connecting.item.id !== i.id && e.target === e.currentTarget) { e.preventDefault(); e.stopPropagation(); join(connecting.item, connecting.side, i.id); } }}
         onClickCapture={(e) => { if (dragged.current) { dragged.current = false; e.preventDefault(); e.stopPropagation(); } }}
-        onDoubleClick={(e) => { e.stopPropagation(); if (!(e.target as Element).closest("button,a,summary")) enter(i); }}>
+        onDoubleClick={(e) => { e.stopPropagation(); if (!(e.target as Element).closest("button,a,summary")) enter(i, e.target as Element); }}>
         <span className="cw-grip cw-handle" aria-hidden="true" />
         {i.kind === "Frame" ? (
           <><header className="cw-frame-name">{work ? body(i) : <span>{i.text || "Frame"}</span>}</header>{far && <FrameMap frame={i} book={book} />}</>
@@ -1497,6 +1507,7 @@ function Workspace({
       ...(!flow && active.length ? [{ label: active.every((i) => book.route.includes(i.id)) ? "Remove from route" : "Add to route", icon: "play" as const, run: () => edit((b) => { const all = active.every((i) => b.route.includes(i.id)); b.route = b.route.filter((id) => !selected.includes(id)); if (!all) b.route.push(...selected); }) }] : []),
       ...(!flow ? [{ label: "Bring to front", icon: "next" as const, run: () => edit((b) => { b.items = [...b.items.filter((i) => !selected.includes(i.id)), ...b.items.filter((i) => selected.includes(i.id))]; }) }] : []),
       ...(flow ? [{ label: "Move up", icon: "undo" as const, hint: "Alt ↑", run: () => shift(-1) }, { label: "Move down", icon: "redo" as const, hint: "Alt ↓", run: () => shift(1) }] : []),
+      ...(!flow && one?.kind === "Image" ? [{ label: one.text ? "Edit caption" : "Add a caption", icon: "text" as const, run: () => writeIn(one) }] : []),
       { label: "Duplicate", icon: "copy", hint: "Ctrl D", run: () => duplicate(active) },
       "-", { label: "Delete", icon: "trash", hint: "Del", danger: true, run: () => drop(selected) },
     ];
@@ -1624,12 +1635,16 @@ function Workspace({
             onPointerMove={(e) => { if (gesture.current && e.pointerId === pointer.current) gesture.current(e.clientX, e.clientY, false, e.altKey); }}
             onPointerCancel={() => stopGesture(true)}
             onDoubleClick={(e) => { if (flow || hand || (e.target as Element).closest("article,button,.cw-line")) return; const p = world(e.clientX, e.clientY); add("Note", "", { at: { x: p.x - 112, y: p.y - 24 } }); }}
-            onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }}
+            onDragOver={(e) => { if (["Files", FILE_DRAG].some((t) => e.dataTransfer.types.includes(t))) e.preventDefault(); }}
             onDrop={(e) => {
-              const files = [...e.dataTransfer.files];
+              const files = [...e.dataTransfer.files], p = flow ? undefined : world(e.clientX, e.clientY), held = draggedFile(e.dataTransfer.getData(FILE_DRAG));
+              if (held) {
+                e.preventDefault();
+                add("File", held.path, { quiet: true, resource: held.resource, ...(p ? { at: p } : {}) });
+                return;
+              }
               if (!files.length) return;
               e.preventDefault();
-              const p = flow ? undefined : world(e.clientX, e.clientY);
               for (const f of files.slice(0, 12)) {
                 if (f.type.startsWith("image/")) importImage(f, p);
                 else if (/\.(md|markdown|txt)$/i.test(f.name) && f.size < 400_000) void f.text().then((t) => { if (flow) insertBlocks(fromMarkdown(t).blocks); else add("Note", t.slice(0, 20_000), { quiet: true, w: 340, h: 320, ...(p ? { at: p } : {}) }); });

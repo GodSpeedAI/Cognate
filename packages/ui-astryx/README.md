@@ -107,6 +107,26 @@ The current implementation targets a single operator per local browser profile. 
 
 Before publication use `bash packages/ui-astryx/stage-composition.sh ../Horizon ../cognate-workbench` from Cognate with disposable consumer installs only. See Workbench's `scripts/composition.md` for a full integration run.
 
+### What the workspace offers
+
+`Workspace` is one notebook with two views. Freeform is the canvas and Flow is the document. An item keeps its identity, source and connections in both.
+
+- **Sources.** An excerpt from a file or a page keeps its path or address, its revision and the place it came from. **Open source** shows the real file beside the notebook.
+- **Models.** Notes and named connections become a DomainForge model with **Make a model**. DomainForge says whether it is valid. It exports to RDF, CALM, ArchiMate and BPMN.
+- **Checks.** A note labelled Claim can be checked against a file. The host passes the question to RealityTrace, which records what the file says. A finding shows what was found. It does not show that the claim is right.
+- **Artifacts.** The Artifacts panel shows what SEA-Forge has recorded and the stage changes its gates allow. Nothing here changes a stage. The host asks SEA-Forge, and the panel shows the answer.
+- **Agents.** **Ask** sends the selected items. What comes back is a draft: connections stay dashed until a person confirms them.
+
+A host turns each of these on by passing its port (`semantics`, `checks`, `artifacts`, `onDiscuss`, `saveMarkdown`). Without a port the control is not drawn.
+
+### Personal surfaces
+
+A personal surface changes how an app looks and what it shows for one person. It is JSON, checked against the parts, actions and lists that the host names. It cannot run code, load a file or change what needs approval.
+
+An agent proposes a surface in a `surface` block. The person sees it at once with **Try it**, then **Keep** or **Stop trying**. Kept surfaces are listed under **Config**, where they can be paused, changed, stepped back or removed. A capability can carry a surface too. It is offered and never switched on by itself.
+
+Use `usePersonalSurfaces` in the app, `serveSurfaces` on the server and `surfaceGuide` to tell an agent what the host allows.
+
 ### Secondary panes and source excerpts
 
 The composition entry point exports Workbench’s `PaneHeader`, `ResizeHandle`, `CodeView`, the shared `SourceReader` and `useDeviceFiles`. Keep the device hook mounted above any conditional tab portal. Keep handles in memory. These objects convey a browser-mediated file choice and must never be serialized into notebook data, provided by a model or substituted for host access checks.

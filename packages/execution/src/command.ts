@@ -59,10 +59,13 @@ export function commandFileSystem(run: RunScript): FileSystemPort {
     },
     async list(path) {
       await guard.assertContained(path);
-      const out = await ok(`find ${q(path)} -mindepth 1 -maxdepth 1 -printf '%y\\0%f\\0'`);
+      const out = await ok(`find ${q(path)} -mindepth 1 -maxdepth 1 -printf '%y\\0%f\\0%s\\0'`);
       const parts = out.split("\0");
       const entries: DirEntry[] = [];
-      for (let i = 0; i + 1 < parts.length; i += 2) entries.push({ name: parts[i + 1]!, kind: (KIND[parts[i]!] ?? "other") as DirEntry["kind"] });
+      for (let i = 0; i + 2 < parts.length; i += 3) {
+        const kind = (KIND[parts[i]!] ?? "other") as DirEntry["kind"];
+        entries.push({ name: parts[i + 1]!, kind, ...(kind === "file" ? { size: Number(parts[i + 2]) } : {}) });
+      }
       return entries;
     },
     async writeText(path, content, options) {

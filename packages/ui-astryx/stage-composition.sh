@@ -19,6 +19,9 @@ for app in "$@"; do
   claims="$app/node_modules/@godspeedai/cognate-realitytrace/src"
   cp "$src/../../realitytrace/src/claims.ts" "$claims/claims.ts.new" && mv "$claims/claims.ts.new" "$claims/claims.ts"
   add "$claims/index.ts" 'export * from "./claims.ts";'
+  # Folder listings carry sizes.
+  listing="$app/node_modules/@godspeedai/cognate-execution/src"
+  if [ -d "$listing" ]; then for f in command types; do cp "$src/../../execution/src/$f.ts" "$listing/$f.ts.new" && mv "$listing/$f.ts.new" "$listing/$f.ts"; done; fi
   sdk="$app/node_modules/@godspeedai/cognate-runtime-bun/src"
   cp "$src/../../runtime-bun/src/sea-forge-authority.ts" "$sdk/sea-forge-authority.ts.new" && mv "$sdk/sea-forge-authority.ts.new" "$sdk/sea-forge-authority.ts"
   add "$sdk/index.ts" 'export { exchange } from "./sea-forge-authority.ts";'
