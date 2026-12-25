@@ -17,6 +17,11 @@ const stepWords: Record<string, string> = { synthesize: "Submit as intellectual 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const when = (iso: string) => { const d = new Date(iso); return Number.isNaN(+d) ? iso : d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }); };
 
+/** SEA-Forge's reason codes in words. A reason that is not known here is shown as it came. */
+const refusal = (message = "SEA-Forge refused this.") => !/settlement was not accepted/.test(message) ? message
+  : /authority_deny/.test(message) ? "SEA-Forge's policy does not allow this step here, so nothing was judged. The stage is unchanged."
+  : `The gate looked at the work and did not accept it. The stage is unchanged.${/\(([^)]+)\)/.exec(message) ? ` Reason: ${/\(([^)]+)\)/.exec(message)![1]!.replaceAll("_", " ")}.` : ""}`;
+
 type Answer = { ok: boolean; code?: string; message?: string; artifact_id?: string; content?: string };
 export type ArtifactState = {
   held: Holdings | undefined;
@@ -89,6 +94,8 @@ function Register({ pick, state, placed, done, cancel }: { pick: Pick; state: Ar
   const [rights, setRights] = useState(known.at(-1) ?? ""), [license, setLicense] = useState("internal");
   const [from, setFrom] = useState<string[]>(draft?.from ?? []);
   const [busy, setBusy] = useState(false), [said, say] = useState("");
+  // The same bytes are one artifact. Meeting them again leads to the record that exists, not to a dead end.
+  const held = /already registered as (art_\w+)/.exec(said)?.[1];
   // One attempt keeps one ID until its terms change, so a retry can never register the work twice.
   const terms = JSON.stringify([name, version, rights, license, from]), attempt = useRef({ terms, id: crypto.randomUUID() });
   if (attempt.current.terms !== terms) attempt.current = { terms, id: crypto.randomUUID() };
@@ -115,6 +122,7 @@ function Register({ pick, state, placed, done, cancel }: { pick: Pick; state: Ar
       {placed.length > 0 && <fieldset><legend>Built from</legend>{placed.map((a) => <label key={a.id} className="cw-tick"><input type="checkbox" checked={from.includes(a.id)} onChange={(e) => setFrom((f) => (e.target.checked ? [...f, a.id] : f.filter((x) => x !== a.id)))} />{a.name}</label>)}</fieldset>}
       {draft && draft.sources.length > 0 && <details><summary>{draft.sources.length} source{draft.sources.length > 1 ? "s" : ""} recorded with it</summary><ul>{draft.sources.map((s) => <li key={s}>{s}</li>)}</ul></details>}
       {said && <p role="alert">{said}</p>}
+      {held && <button type="button" className="cw-tool" onClick={() => done(held)}>Use that record</button>}
       <footer><button type="submit" className="cw-tool cw-primary" disabled={busy}>{busy ? "Registering…" : "Register"}</button><button type="button" className="cw-tool" onClick={cancel}>Cancel</button></footer>
     </form>
   );
@@ -131,7 +139,7 @@ function Record({ a, state, place, copy }: { a: Holding; state: ArtifactState; p
     const reply = await state.send({ ...body, artifact_id: a.id, request_id: id });
     setBusy("");
     if (reply.ok || (reply.code && !["unreachable", "awaiting_local_confirmation"].includes(reply.code))) ids.current.delete(key);
-    say({ ok: reply.ok, words: reply.message ?? "SEA-Forge refused this." });
+    say({ ok: reply.ok, words: reply.ok ? reply.message ?? "Recorded." : refusal(reply.message) });
   }
   async function open() {
     const reply = await state.read(a.digest);

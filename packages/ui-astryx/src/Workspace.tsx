@@ -137,8 +137,8 @@ function Connected(props:Props & {endpoint:NotebookEndpoint}) {
     // The shelf lives exactly as long as the authority that opened it: nothing queued is sent after this.
     return () => { active=false; db.close(); };
   },[attempt,props.scope,props.endpoint.url,props.endpoint.token,props.endpoint.principal]);
-  if (error) return <div role="alert">Could not open notebooks. Browser drafts are intact. <button onClick={() => {fail(false);retry(attempt+1)}}>Retry</button></div>;
-  if (!shelf) return <p role="status">Opening notebooks…</p>;
+  if (error) return <div role="alert" className="cw-closed"><p>Your notebooks could not be opened. Nothing in them has changed.</p><button type="button" className="cw-tool" onClick={() => {fail(false);retry(attempt+1)}}>Retry</button></div>;
+  if (!shelf) return <p role="status" className="cw-closed">Opening notebooks…</p>;
   return <Library key={shelf.id} {...props} shelf={shelf}/>;
 }
 
@@ -156,18 +156,20 @@ function SaveState({shelf}:{shelf:NotebookShelf}) {
 function Library(props: Props) {
   const root = localRoot(props.scope);
   const storage = props.shelf ?? localStorage;
-  const [name, open] = useState("Notebook");
   const [naming, rename] = useState(false);
   const [error, report] = useState("");
   const [names, setNames] = useState(() => {
     const found = ["Notebook"];
     try {
       for (const k of props.shelf?.keys() ?? Object.keys(localStorage))
-        if (k.startsWith(root + ":book/") && !k.endsWith(":view"))
+        if (k.startsWith(root + ":book/") && !k.slice((root + ":book/").length).includes(":"))
           found.push(decodeURIComponent(k.slice((root + ":book/").length)));
     } catch {}
     return found;
   });
+  // Coming back means coming back to the notebook that was open, in this browser. A name that is gone falls back.
+  const [name, show] = useState(() => { try { const last = localStorage.getItem(root + ":last"); if (last && names.includes(last)) return last; } catch { /* Start from the first. */ } return "Notebook"; });
+  const open = (title: string) => { show(title); try { localStorage.setItem(root + ":last", title); } catch { /* This visit only. */ } };
   const bookKey = (title: string) => title === "Notebook" ? root : root + ":book/" + encodeURIComponent(title);
   const key = bookKey(name);
   const [rightName, setRightName] = useState("");
@@ -466,11 +468,11 @@ function Workspace({
     };
     flight.current = requestAnimationFrame(tick);
   }
-  function fit(items: readonly Item[], most = 1.25) {
+  function fit(items: readonly Item[], most = 1) {
     const el = area.current;
     if (!el || !items.length) return;
-    const b = bounds(items), z = clamp(Math.min((el.clientWidth - 96) / b.w, (el.clientHeight - 150) / b.h, most));
-    if (el.clientWidth) glide({ x: (el.clientWidth - b.w * z) / 2 - b.x * z, y: (el.clientHeight - b.h * z) / 2 - b.y * z, z });
+    const b = bounds(items), z = clamp(Math.min((el.clientWidth - 96) / b.w, (el.clientHeight - 136) / b.h, most));
+    if (el.clientWidth) glide({ x: (el.clientWidth - b.w * z) / 2 - b.x * z, y: (el.clientHeight - 64 - b.h * z) / 2 - b.y * z, z });
   }
   /** Move only as far as needed, and never zoom, so the person keeps their bearings. */
   function bring(items: readonly Item[]) {
@@ -688,6 +690,14 @@ function Workspace({
   // ---- making, removing and arranging --------------------------------------------------------------------
   type Extra = { at?: Point; from?: { item: Item; side: Side }; quiet?: boolean; after?: string } & Partial<Item>;
   const sizes: Partial<Record<Kind, [number, number]>> = { Heading: [320, 64], Paragraph: [300, 96], Table: [320, 180], Chart: [320, 180], Code: [360, 180], Model: [460, 320], Image: [320, 240], Highlight: [340, 200], File: [340, 220], Frame: [560, 400], Shape: [180, 90], Divider: [240, 20] };
+  /** The nearest free place around an item, below it first. */
+  function beside(i: Item, w: number, h: number): Point {
+    const solid = current.current.items.filter((o) => !o.flowOnly && o.kind !== "Frame");
+    const free = (p: Point) => solid.every((o) => o.x + o.w + 14 <= p.x || o.y + o.h + 14 <= p.y || p.y + h + 14 <= o.y || p.x + w + 14 <= o.x);
+    const at = (gap: number): Point[] => [{ x: i.x, y: i.y + i.h + gap }, { x: i.x + i.w + gap, y: i.y }, { x: i.x - w - gap, y: i.y }, { x: i.x, y: i.y - h - gap }, { x: i.x + i.w + gap, y: i.y + i.h + gap }, { x: i.x - w - gap, y: i.y + i.h + gap }];
+    for (const gap of [64, 120, 200, 320, 480, 700]) { const p = at(gap).find(free); if (p) return p; }
+    return { x: i.x, y: Math.max(...solid.map((o) => o.y + o.h)) + 64 };
+  }
   function room(w: number, h: number): Point {
     // Free space in what the person can see, nearest its middle; otherwise beside everything else.
     const el = area.current, v = camera.current;
@@ -833,8 +843,8 @@ function Workspace({
   function formalize(items: Item[]) {
     const ids = new Set(items.map((i) => i.id)), made = draftModel(items, book.links.filter((l) => ids.has(l.from) && ids.has(l.to)), semantics?.known);
     if (!made.source) return say("Select notes that name things, and connect them");
-    const b0 = bounds(items);
-    add("Model", made.source, { quiet: true, basis: made.basis, at: { x: b0.x + b0.w + 60, y: b0.y } });
+    const b0 = bounds(items), [w, h] = sizes.Model ?? [224, 120];
+    add("Model", made.source, { quiet: true, basis: made.basis, at: beside({ ...items[0]!, x: b0.x, y: b0.y, w: b0.w, h: b0.h }, w, h) });
     say(made.left.length ? `Drafted. Left out: ${made.left.slice(0, 2).join("; ")}${made.left.length > 2 ? `, and ${made.left.length - 2} more` : ""}` : "Drafted from your sketch. The sketch is unchanged.");
   }
   // ---- evidence -------------------------------------------------------------------------------------------
@@ -847,8 +857,7 @@ function Workspace({
   };
   function cite(f: Finding, claim: Item) {
     if (!claim.role) mark((i) => { i.role = "claim"; }, [claim.id]);
-    const below = book.links.filter((l) => l.to === claim.id && findingOf(byId(book, l.from)?.text)).length;
-    const card = add("File", findingRef(f.id), { quiet: true, w: 300, h: 150, role: "observation", basis: [claim.id], ...(flow ? { after: claim.id } : { at: { x: claim.x + below * 324, y: claim.y + claim.h + 64 } }) });
+    const card = add("File", findingRef(f.id), { quiet: true, w: 300, h: 150, role: "observation", basis: [claim.id], ...(flow ? { after: claim.id } : { at: beside(claim, 300, 150) }) });
     edit((b) => points(b, card, claim.id, f));
     choose([claim.id]); say(outcome(f));
   }
@@ -893,7 +902,13 @@ function Workspace({
   function ask(intent: Intent, items: Item[]) {
     const ids = items.map((i) => i.id);
     const links = relation && !items.length ? [relation] : book.links.filter((l) => ids.includes(l.from) && ids.includes(l.to));
-    onDiscuss?.(question(intent, items, links), ids.map((refId) => ({ surfaceId: key, refId })));
+    const said = (i: Item) => {
+      const f = findings.all.find((x) => x.id === findingOf(i.text));
+      if (!f) return undefined;
+      const what = f.check.kind === "passage" ? `RealityTrace looked for ${JSON.stringify(f.check.words.slice(0, 400))} in ${f.check.subject.path}` : "DomainForge was asked to read a model";
+      return `${what}. ${outcome(f)} (${f.direction}, ${f.at.slice(0, 16)}). ${lapsed(f)}`.trim();
+    };
+    onDiscuss?.(question(intent, items, links, said), ids.map((refId) => ({ surfaceId: key, refId })));
   }
   const reply = useMemo(() => (review ? readReply(review.text, book.items) : undefined), [review, book.items]);
   function accept() {

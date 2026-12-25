@@ -42,7 +42,7 @@ test("a reply offers a surface only once its fence is closed", () => {
 test("the guide names exactly what this host allows, and its own example fields are accepted", () => {
   const g = surfaceGuide(host);
   for (const id of [...names.parts, ...names.actions, ...names.lists]) expect(g).toContain(id);
-  expect(describeSurface(evening, host)).toEqual(["Changes the theme, accent colour and text size", "Hides Plugins", "Adds Tonight", "Adds 2 commands"]);
+  expect(describeSurface(evening, host)).toEqual(["Changes the theme, accent colour and text size", "Hides Plugins", "Adds Tonight", "Starts with: Open the canvas", "Adds 2 commands"]);
 });
 
 test("any accent can be read on both themes", () => {

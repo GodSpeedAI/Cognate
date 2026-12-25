@@ -72,7 +72,9 @@ export const cobaltCss = `:root {
   --cg-danger-text: var(--cg-danger);
   --cg-danger-border: var(--cg-danger);
   --cg-accent-soft: color-mix(in oklch, var(--cg-accent) 14%, transparent);
-  --cg-accent-hover: color-mix(in oklch, var(--cg-accent) 82%, var(--cg-text));
+  /* oklab, so the shade keeps its hue whatever accent a person chooses. */
+  --cg-accent-hover: color-mix(in oklab, var(--cg-accent) 82%, var(--cg-text));
+  accent-color: var(--cg-accent);
 }
 
 @media (prefers-color-scheme: dark) {
