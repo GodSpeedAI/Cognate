@@ -42,6 +42,8 @@ describe.skipIf(!BIN)("governed operation -> RealityTrace -> evidence -> SEA-For
   let socket = "";
   let server: ReturnType<typeof Bun.spawn> | undefined;
   let world = "";
+  let meaning: Record<string, any> = {};
+  let policyFile = "";
   let runtime: Runtime;
   let authority: SeaForgeAuthority;
   let delivery: ObservationDelivery;
@@ -69,7 +71,9 @@ describe.skipIf(!BIN)("governed operation -> RealityTrace -> evidence -> SEA-For
     }));
     const cli = Bun.spawnSync(["domainforge", "envelope", "--emit", "cep", "--world-name", "demo", "demo.sea"], { cwd: join(cell, "worlds") });
     expect(cli.exitCode, cli.stderr.toString()).toBe(0);
-    world = JSON.parse(cli.stdout.toString()).scope.world_ref;
+    meaning = JSON.parse(cli.stdout.toString());
+    world = meaning.scope.world_ref;
+    policyFile = join(cell, "sea-forge-policy.yaml");
     server = Bun.spawn([BIN!], { env: { ...process.env, SEA_FORGE_ROOT: cell, SEA_FORGE_SOCKET: socket }, stdout: "ignore", stderr: "ignore" });
     for (let i = 0; i < 500 && !existsSync(socket); i++) await Bun.sleep(10);
     expect(existsSync(socket)).toBe(true);
@@ -249,5 +253,69 @@ describe.skipIf(!BIN)("governed operation -> RealityTrace -> evidence -> SEA-For
     // The genuine packet is still accepted afterwards: none of the above poisoned the record.
     const accepted = await authority.submitEvidence(good);
     expect(accepted.ok, JSON.stringify(accepted)).toBe(true);
+  });
+
+  // The five-stage work chain of CEP (godspeed.semantic_trace), over the records the real systems just made. Each system
+  // keeps its own record; the chain only names it. CEP's own code seals and checks it.
+  test.skipIf(!CEP_REPO)("one chain runs through all five systems, and authority that ends voids what had not happened", async () => {
+    const cep = await import(join(CEP_REPO!, "contracts/typescript/src/index.ts"));
+    const digest = (v: unknown): string => cep.identityDigest(v), T = (ms: number) => new Date(ms).toISOString();
+    type Ref = { ref: string; held_by: string; record_digest?: string; authority_ref?: string; withheld?: string; rests_on?: string };
+    type Said = readonly [state: "holds" | "broken" | "open", words: string, refs: Ref[]];
+    const chain = (work: string, said: readonly Said[], authorities: object[], effects: object[]) => {
+      let above: string = cep.workDigest(work);
+      const stages = cep.STAGES.map(([stage, meaning_owner]: [string, string], i: number) => {
+        const [state, words, refs] = said[i]!, body = { stage, meaning_owner, state, words, missing: [], refs: refs.map((r) => (r.rests_on === "evidence" ? { ...r, rests_on: above } : r)) };
+        above = cep.stageDigest(above, body);
+        return { ...body, digest: above };
+      });
+      const stop = stages.find((x: any) => x.state === "broken") ?? stages.find((x: any) => x.state === "open");
+      return {
+        envelope_id: `env-chain-${work}`, cep_version: "1.0.0", envelope_version: "1.0", envelope_kind: "semantic_trace", created_at: T(Date.now()), created_by: "cognate-live-test",
+        scope: { evaluation_context: "governed operation", world_ref: world },
+        boundary_record: { scope: "one governed operation", included_sections: ["questions", "provenance"], excluded_sections: [], known_omissions: ["the records themselves"], unknowns: [], redactions: [], compression_notes: [], out_of_scope_entities: [], limitations: [] },
+        completeness_status: "partial", omission_status: "marked", conformance_status: "unknown", provenance_refs: ["prov-1"], lineage_refs: [],
+        provenance: [{ provenance_id: "prov-1", source_system_refs: ["sea-forge", "realitytrace", "domainforge"], production_method: "worked out from their records", created_at: T(Date.now()) }],
+        questions: [{ question_id: "q-chain", question_form: "Does this work hold from its goal to what was kept?" }],
+        extensions: { "cep.profile": { profile_id: "godspeed.semantic_trace", profile_version: "1.0.0" }, "godspeed.work_chain": { work_ref: work, judged_at: T(Date.now()), state: stop?.state ?? "holds", ...(stop ? { stops_at: stop.stage } : {}), stages, authorities, effects } },
+      };
+    };
+
+    const { event, authorityRef, targetRef } = await governedRun("chain-1");
+    const run = JSON.parse(sxr(["run", "begin", "--repo", workflow.repoId, "--snapshot", "snapshot:genesis", "--question", workflow.questionId, "--threshold", workflow.thresholdId, "--json"]).out).run_id;
+    sxr(["plan", "create", "--run", run, "--verifier", "cargo-test", "--target", workflow.target, "--json"]);
+    const verified = JSON.parse(sxr(["verify", "run", "--run", run, "--json"]).out).observations[0];
+    sxr(["evidence", "create", "--run", run, "--observation", verified.observation_id, "--derive", "--json"]);
+    const packet = await packetFor(authorityRef, (row) => String(row.evidence.representation_ref).includes(verified.observation_id));
+    expect((await authority.submitEvidence(packet)).ok).toBe(true);
+    const settled = await authority.settle(authorityRef.operationId, world);
+    if (!settled.ok || settled.status !== "settled") throw new Error(JSON.stringify(settled));
+
+    const access = authorityRef.decisionEnvelopeId, done = { effect_ref: authorityRef.operationId, authority_ref: access, state: "committed", committed_at: T(Date.parse(event.occurredAt)) };
+    const goal: Said = ["holds", "The operation is defined in this world.", [{ ref: String(meaning.envelope_id), held_by: "domainforge", record_digest: digest(meaning) }]];
+    const rules: Said = ["holds", "The operation was put to the rules and allowed.", [{ ref: access, held_by: "sea-forge" }]];
+    const seen: Said = ["holds", "The operation ran and its trace is on record.", [{ ref: targetRef, held_by: "realitytrace", record_digest: digest(governedTraceFor(event as never)) }]];
+    const shown: Said = ["holds", "A verifier bears it out, and it was settled.", [{ ref: String(packet.envelope_id), held_by: "realitytrace", record_digest: digest(packet) }, { ref: String(settled.envelope.envelope_id), held_by: "sea-forge", record_digest: digest(settled.envelope) }]];
+    const whole = chain(authorityRef.operationId, [goal, rules, seen, shown, ["holds", "The run was kept, on exactly this evidence.", [{ ref: event.eventId, held_by: "cognate", rests_on: "evidence" }]]], [{ authority_ref: access, held_by: "sea-forge", state: "in_force" }], [done]);
+    expect(whole.extensions["godspeed.work_chain"].state).toBe("holds");
+    expect(cepErrors("semantic_trace", whole)).toEqual([]);
+
+    // The authority is taken back. SEA-Forge refuses what comes after, and the chain may not say otherwise.
+    const allowed = await Bun.file(policyFile).text(), before = captured.length;
+    writeFileSync(policyFile, allowed.replaceAll("verdict: allow", "verdict: deny"));
+    const ended = T(Date.now());
+    try {
+      const late = await runtime.service.startRun(alice, { agent: pinger.id, input: {}, idempotencyKey: "chain-late" }).then((r) => r.runId, () => undefined);
+      await runtime.idle();
+      if (late) expect((await runtime.service.getRun(alice, { runId: late })).status).toBe("failed");
+      // Nothing took place: there is no completed call on record.
+      expect(captured.slice(before).filter((e) => (governedTraceFor(e as never)?.extensions as any)?.["godspeed.execution_trace"]?.outcome === "completed")).toEqual([]);
+      const over = [{ authority_ref: access, held_by: "sea-forge", state: "revoked", ended_at: ended }], none: Said = ["open", "Nothing on record shows that it holds.", []];
+      const hidden: Ref = { ref: targetRef, held_by: "realitytrace", authority_ref: access, withheld: "authority_revoked" };
+      const after = (record: Ref, state: string) => cepErrors("semantic_trace", chain(authorityRef.operationId, [goal, rules, ["open", "What was recorded can no longer be looked at.", [record]], none, ["open", "Nothing has been kept.", []]], over, [done, { effect_ref: "chain-late", authority_ref: access, state }]));
+      expect(after(hidden, "void")).toEqual([]);
+      expect(after(hidden, "pending").join()).toContain("still pending under ended authority");
+      expect(after({ ref: targetRef, held_by: "realitytrace", authority_ref: access }, "void").join()).toContain("still visible under ended authority");
+    } finally { writeFileSync(policyFile, allowed); }
   });
 });
