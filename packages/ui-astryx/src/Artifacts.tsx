@@ -200,14 +200,14 @@ export function Artifacts({ state, drafts, placed, shown, show, place, copy }: {
     <>
       {problem && <p role="alert">{problem} This is the last answer.</p>}
       <h3>Register from this notebook</h3>
-      {drafts.length ? <ul className="cw-list">{drafts.map((d) => <li key={d.id}><button type="button" onClick={() => setPick({ draft: d })}><b>{d.label}</b><small>{typeWords[d.type]}</small></button></li>)}</ul>
+      {drafts.length ? <ul className="cw-list">{drafts.map((d) => <li key={d.id}><button type="button" onClick={() => setPick({ draft: d })}><span className="cw-cue" aria-hidden="true">Register</span><b>{d.label}</b><small>{typeWords[d.type]}</small></button></li>)}</ul>
         : <p className="cw-quiet">Write in Flow, add a formal model, or select notes to hand them over.</p>}
-      {waiting.length > 0 && <><h3>Made by runs</h3><ul className="cw-list">{waiting.toReversed().slice(0, 40).map((w) => <li key={w.evidence_id}><button type="button" onClick={() => setPick({ work: w })}><b>{w.name}</b><small>{typeWords[w.descriptor.artifact_type]}, {w.run_id}</small></button></li>)}</ul></>}
+      {waiting.length > 0 && <><h3>Made by runs</h3><ul className="cw-list">{waiting.toReversed().slice(0, 40).map((w) => <li key={w.evidence_id}><button type="button" onClick={() => setPick({ work: w })}><span className="cw-cue" aria-hidden="true">Register</span><b>{w.name}</b><small>{typeWords[w.descriptor.artifact_type]}, {w.run_id}</small></button></li>)}</ul></>}
       <h3>Registered</h3>
       {!held.artifacts.length && <p className="cw-quiet">Nothing is registered in this cell yet.</p>}
       <ul className="cw-list cw-holdings">{held.artifacts.toReversed().map((a) => (
         <li key={a.id}>
-          <button type="button" aria-expanded={shown === a.id} onClick={() => show(shown === a.id ? "" : a.id)}><b>{a.name}</b><small>{cap(a.stage)}, {(typeWords[a.type] ?? a.type).toLowerCase()} {a.version}</small></button>
+          <button type="button" aria-expanded={shown === a.id} onClick={() => show(shown === a.id ? "" : a.id)}><time dateTime={a.at}>{new Date(a.at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</time><b>{a.name}</b><small>{cap(a.stage)}, {(typeWords[a.type] ?? a.type).toLowerCase()} {a.version}</small></button>
           {shown === a.id && <Record a={a} state={state} place={place} copy={copy} />}
         </li>
       ))}</ul>

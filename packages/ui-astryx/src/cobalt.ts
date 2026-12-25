@@ -25,7 +25,7 @@ export const cobaltCss = `:root {
   --cg-danger-bg: oklch(96% 0.03 25);
   --cg-success: oklch(55% 0.14 152);
   --cg-code-bg: oklch(93% 0.01 255);
-  --cg-placeholder: oklch(45% 0.012 257);
+  --cg-placeholder: oklch(53% 0.012 257);
   --cg-hover: oklch(24% 0.02 258 / 0.045);
   --cg-active: oklch(24% 0.02 258 / 0.08);
   --cg-shadow: 0 1px 2px oklch(24% 0.02 258 / 0.06), 0 1px 3px oklch(24% 0.02 258 / 0.08);
@@ -132,7 +132,7 @@ export const cobaltCss = `:root {
   --cg-success: oklch(72% 0.15 152);
   --cg-code-bg: oklch(19% 0.012 258);
   --cg-hover: oklch(94% 0.008 258 / 0.06);
-  --cg-placeholder: oklch(65% 0.012 257);
+  --cg-placeholder: oklch(62% 0.012 257);
   --cg-active: oklch(94% 0.008 258 / 0.14);
   --cg-shadow: 0 1px 2px oklch(0% 0 0 / 0.4), 0 1px 3px oklch(0% 0 0 / 0.5);
   --cg-shadow-consequential: 0 4px 16px oklch(0% 0 0 / 0.5), 0 1px 2px oklch(0% 0 0 / 0.4);

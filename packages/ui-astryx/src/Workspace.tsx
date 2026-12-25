@@ -690,13 +690,17 @@ function Workspace({
   // ---- making, removing and arranging --------------------------------------------------------------------
   type Extra = { at?: Point; from?: { item: Item; side: Side }; quiet?: boolean; after?: string } & Partial<Item>;
   const sizes: Partial<Record<Kind, [number, number]>> = { Heading: [320, 64], Paragraph: [300, 96], Table: [320, 180], Chart: [320, 180], Code: [360, 180], Model: [460, 320], Image: [320, 240], Highlight: [340, 200], File: [340, 220], Frame: [560, 400], Shape: [180, 90], Divider: [240, 20] };
-  /** The nearest free place around an item, below it first. */
+  /** A free place near an item that keeps the whole board compact, so all of it can still be read at once. */
   function beside(i: Item, w: number, h: number): Point {
-    const solid = current.current.items.filter((o) => !o.flowOnly && o.kind !== "Frame");
+    const solid = current.current.items.filter((o) => !o.flowOnly && o.kind !== "Frame"), all = bounds(solid);
     const free = (p: Point) => solid.every((o) => o.x + o.w + 14 <= p.x || o.y + o.h + 14 <= p.y || p.y + h + 14 <= o.y || p.x + w + 14 <= o.x);
-    const at = (gap: number): Point[] => [{ x: i.x, y: i.y + i.h + gap }, { x: i.x + i.w + gap, y: i.y }, { x: i.x - w - gap, y: i.y }, { x: i.x, y: i.y - h - gap }, { x: i.x + i.w + gap, y: i.y + i.h + gap }, { x: i.x - w - gap, y: i.y + i.h + gap }];
-    for (const gap of [64, 120, 200, 320, 480, 700]) { const p = at(gap).find(free); if (p) return p; }
-    return { x: i.x, y: Math.max(...solid.map((o) => o.y + o.h)) + 64 };
+    const cost = (p: Point) => Math.hypot(p.x + w / 2 - i.x - i.w / 2, p.y + h / 2 - i.y - i.h / 2)
+      + Math.max(0, all.x - p.x, p.x + w - all.x - all.w) + 1.4 * Math.max(0, all.y - p.y, p.y + h - all.y - all.h);
+    const spots = [48, 72, 120, 200, 320, 480].flatMap((gap): Point[] => {
+      const [l, r, t, b] = [i.x - w - gap, i.x + i.w + gap, i.y - h - gap, i.y + i.h + gap], [end, foot] = [i.x + i.w - w, i.y + i.h - h];
+      return [{ x: i.x, y: b }, { x: end, y: b }, { x: r, y: i.y }, { x: r, y: foot }, { x: l, y: i.y }, { x: l, y: foot }, { x: i.x, y: t }, { x: end, y: t }, { x: r, y: b }, { x: l, y: b }, { x: r, y: t }, { x: l, y: t }];
+    }).filter(free).sort((a, b) => cost(a) - cost(b));
+    return spots[0] ?? { x: i.x, y: all.y + all.h + 64 };
   }
   function room(w: number, h: number): Point {
     // Free space in what the person can see, nearest its middle; otherwise beside everything else.
@@ -1590,7 +1594,7 @@ function Workspace({
       {paused && <div className="cw-paused"><p role="alert">{message}</p><button type="button" className="cw-tool" onClick={saveCopy}>Download local copy</button></div>}
       <div className="cw-main">
         <div className="cw-stage">
-          <div ref={area} className="cw-area" data-hand={hand} data-panning={panning || undefined} data-moving={moving || undefined} data-connecting={!!connecting || !!draft || undefined} tabIndex={0} aria-label={flow ? "Document" : "Canvas"}
+          <div ref={area} role="group" className="cw-area" data-hand={hand} data-panning={panning || undefined} data-moving={moving || undefined} data-connecting={!!connecting || !!draft || undefined} tabIndex={0} aria-label={flow ? "Document" : "Canvas"}
             style={flow ? undefined : { backgroundPosition: `${view.x}px ${view.y}px`, backgroundSize: `${24 * view.z * (view.z < 0.4 ? 4 : 1)}px ${24 * view.z * (view.z < 0.4 ? 4 : 1)}px` }}
             onPointerDown={(e) => { if (!flow) ground(e); else if (e.target === e.currentTarget) choose([]); }}
             onPointerMove={(e) => { if (gesture.current && e.pointerId === pointer.current) gesture.current(e.clientX, e.clientY, false, e.altKey); }}
@@ -1613,12 +1617,11 @@ function Workspace({
                 <svg className="cw-lines" aria-hidden="true">
                   <defs>{["plain", "for", "against", "on"].map((k) => <marker key={k} id={`cw-${side}-${k}`} className={"cw-tip-" + k} viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5L8.5 5L1 8.5" fill="none" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></marker>)}</defs>
                   {lines.map(({ l, n, points }) => {
-                    const on = n === edge, kind = on ? "on" : l.relation === "supports" ? "for" : l.relation === "contradicts" ? "against" : "plain", c = caption(points), words = [l.relation, l.label].filter(Boolean).join(" · ") || (l.dashed ? "proposed" : "");
+                    const on = n === edge, kind = on ? "on" : l.relation === "supports" ? "for" : l.relation === "contradicts" ? "against" : "plain";
                     return (
                       <g key={l.id ?? n} className="cw-line" data-kind={kind} data-dim={(selected.length > 0 && !selected.includes(l.from) && !selected.includes(l.to)) || undefined} onPointerDown={(e) => { if (e.button !== 0 || hand) return; e.stopPropagation(); e.preventDefault(); inspectLink(n); }}>
                         <path className="cw-hit" d={rounded(points)} />
                         <path className="cw-wire" d={rounded(points)} strokeDasharray={l.dashed ? "6 5" : undefined} markerEnd={l.directed ? `url(#cw-${side}-${kind})` : undefined} />
-                        {words && !far && <text x={c.x} y={c.y}>{words.length > 40 ? words.slice(0, 39) + "…" : words}</text>}
                       </g>
                     );
                   })}
@@ -1627,6 +1630,11 @@ function Workspace({
                   {guides.y !== undefined && <line className="cw-guide" y1={guides.y} y2={guides.y} x1={-1e5} x2={1e5} />}
                 </svg>
                 {objects}
+                {/* What a connection says is read above the cards it runs behind. */}
+                {!far && <svg className="cw-lines cw-words" aria-hidden="true">{lines.map(({ l, n, points }) => {
+                  const c = caption(points), words = [l.relation, l.label].filter(Boolean).join(" · ") || (l.dashed ? "proposed" : "");
+                  return words && <text key={l.id ?? n} x={c.x} y={c.y} data-dim={(selected.length > 0 && !selected.includes(l.from) && !selected.includes(l.to)) || undefined} onPointerDown={(e) => { if (e.button !== 0 || hand) return; e.stopPropagation(); e.preventDefault(); inspectLink(n); }}>{words.length > 40 ? words.slice(0, 39) + "…" : words}</text>;
+                })}</svg>}
               </div>
             )}
           </div>
