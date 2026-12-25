@@ -12,7 +12,7 @@ import { join } from "node:path";
 import type { Component } from "@godspeedai/cognate-kernel-api";
 import { createSxrCliPort, evidencePacketEnvelope, governedTraceFor, ObservationDelivery, observationIntent, type SxrEvidenceRow } from "@godspeedai/cognate-realitytrace";
 import type { AgentDefinition } from "@godspeedai/cognate-runtime-api";
-import { createRuntime, SeaForgeAuthority, type Runtime, type PendingEvent } from "@godspeedai/cognate-runtime-bun";
+import { createRuntime, SeaForgeAuthority, type GovernanceDecision, type Runtime, type PendingEvent } from "@godspeedai/cognate-runtime-bun";
 
 // `sxr verify` really compiles and runs `cargo test`; the default 5s is not enough on a cold build.
 setDefaultTimeout(240_000);
@@ -257,7 +257,7 @@ describe.skipIf(!BIN)("governed operation -> RealityTrace -> evidence -> SEA-For
 
   // The five-stage work chain of CEP (godspeed.semantic_trace), over the records the real systems just made. Each system
   // keeps its own record; the chain only names it. CEP's own code seals and checks it.
-  test.skipIf(!CEP_REPO)("one chain runs through all five systems, and authority that ends voids what had not happened", async () => {
+  test.skipIf(!CEP_REPO)("one chain runs through all five systems, and once SEA-Forge denies the same work, CEP holds the chain to it", async () => {
     const cep = await import(join(CEP_REPO!, "contracts/typescript/src/index.ts"));
     const digest = (v: unknown): string => cep.identityDigest(v), T = (ms: number) => new Date(ms).toISOString();
     type Ref = { ref: string; held_by: string; record_digest?: string; authority_ref?: string; withheld?: string; rests_on?: string };
@@ -300,22 +300,28 @@ describe.skipIf(!BIN)("governed operation -> RealityTrace -> evidence -> SEA-For
     expect(whole.extensions["godspeed.work_chain"].state).toBe("holds");
     expect(cepErrors("semantic_trace", whole)).toEqual([]);
 
-    // The authority is taken back. SEA-Forge refuses what comes after, and the chain may not say otherwise.
-    const allowed = await Bun.file(policyFile).text(), before = captured.length;
+    // The policy no longer allows it. SEA-Forge has no "revoked" mark on an earlier decision: what it says is a denial of the same
+    // work from now on. The chain takes the end of the authority from that denial, and only a real one counts here.
+    const allowed = await Bun.file(policyFile).text(), before = captured.length, said: GovernanceDecision[] = [], decide = authority.decide.bind(authority);
+    authority.decide = async (...asked) => { const d = await decide(...asked); said.push(d); return d; };
     writeFileSync(policyFile, allowed.replaceAll("verdict: allow", "verdict: deny"));
     const ended = T(Date.now());
     try {
       const late = await runtime.service.startRun(alice, { agent: pinger.id, input: {}, idempotencyKey: "chain-late" }).then((r) => r.runId, () => undefined);
       await runtime.idle();
+      const denial = said.at(-1)!;
+      expect(said.map((d) => d.disposition), JSON.stringify(said)).toEqual(["deny"]);
+      expect(denial.authority!.worldRef).toBe(world); expect(denial.authority!.operationId).not.toBe(authorityRef.operationId);
+      expect(denial.authority!.decisionEnvelopeId).toBe(`env-authority_decision-${denial.authority!.operationId}`);
       if (late) expect((await runtime.service.getRun(alice, { runId: late })).status).toBe("failed");
       // Nothing took place: there is no completed call on record.
       expect(captured.slice(before).filter((e) => (governedTraceFor(e as never)?.extensions as any)?.["godspeed.execution_trace"]?.outcome === "completed")).toEqual([]);
       const over = [{ authority_ref: access, held_by: "sea-forge", state: "revoked", ended_at: ended }], none: Said = ["open", "Nothing on record shows that it holds.", []];
       const hidden: Ref = { ref: targetRef, held_by: "realitytrace", authority_ref: access, withheld: "authority_revoked" };
-      const after = (record: Ref, state: string) => cepErrors("semantic_trace", chain(authorityRef.operationId, [goal, rules, ["open", "What was recorded can no longer be looked at.", [record]], none, ["open", "Nothing has been kept.", []]], over, [done, { effect_ref: "chain-late", authority_ref: access, state }]));
+      const after = (record: Ref, state: string) => cepErrors("semantic_trace", chain(authorityRef.operationId, [goal, rules, ["open", "What was recorded can no longer be looked at.", [record]], none, ["open", "Nothing has been kept.", []]], over, [done, { effect_ref: denial.authority!.operationId, authority_ref: access, state }]));
       expect(after(hidden, "void")).toEqual([]);
       expect(after(hidden, "pending").join()).toContain("still pending under ended authority");
       expect(after({ ref: targetRef, held_by: "realitytrace", authority_ref: access }, "void").join()).toContain("still visible under ended authority");
-    } finally { writeFileSync(policyFile, allowed); }
+    } finally { writeFileSync(policyFile, allowed); authority.decide = decide; }
   });
 });
