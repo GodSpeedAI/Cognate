@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.29.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.28.10...cognate-runtime-bun-v0.29.0) (2026-12-25)
+
+
+### Features
+
+* **ui:** one canvas and document for Horizon and Workbench ([#179](https://github.com/GodSpeedAI/Cognate/issues/179)) ([b1632b9](https://github.com/GodSpeedAI/Cognate/commit/b1632b955af53d056bf280a512082a9e5d9af4b0))
+
 ## [0.28.10](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.28.9...cognate-runtime-bun-v0.28.10) (2026-12-24)
 
 
