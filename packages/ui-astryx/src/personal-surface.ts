@@ -63,15 +63,16 @@ export function readSurfaceText(raw: string, names?: Names): Read {
     if (c.do !== undefined) known(c.do, at + ".do", names?.actions);
     if (c.ask !== undefined) str(c.ask, at + ".ask", 2000);
     // Alt+Shift is free in both apps and in browsers, so a surface can never take a key that already means something.
-    if (c.keys !== undefined && !/^Alt\+Shift\+[A-Z1-9]$/.test(String(c.keys))) no(`${at}.keys must be Alt+Shift+ and one letter or a digit from 1 to 9.`);
+    if (c.keys !== undefined && !(typeof c.keys === "string" && /^Alt\+Shift\+[A-Z1-9]$/.test(c.keys))) no(`${at}.keys must be Alt+Shift+ and one letter or a digit from 1 to 9.`);
   };
+  const needed = (x: unknown, at: string, max: number) => (x === undefined ? (no(`${at} is missing.`), []) : list(x, at, max));
   const s = obj(v, "The surface", ["name", "purpose", "look", "hide", "start", "commands", "panels"]);
   str(s.name, "name", 60); str(s.purpose, "purpose", 200);
   if (s.look !== undefined) {
     const l = obj(s.look, "look", ["theme", "accent", "font", "text", "corners", "width", "motion"]);
     const pick = (k: string, set: readonly string[]) => { if (l[k] !== undefined && !set.includes(l[k] as string)) no(`look.${k} must be one of ${set.join(", ")}.`); };
     pick("theme", ["light", "dark", "system"]); pick("font", one(FONTS)); pick("text", one(TEXT)); pick("corners", one(CORNERS)); pick("width", one(WIDTH)); pick("motion", ["none"]);
-    if (l.accent !== undefined && !/^#[0-9a-fA-F]{6}$/.test(String(l.accent))) no("look.accent must be a colour such as #2f7d5b.");
+    if (l.accent !== undefined && !(typeof l.accent === "string" && /^#[0-9a-fA-F]{6}$/.test(l.accent))) no("look.accent must be a colour such as #2f7d5b.");
   }
   list(s.hide, "hide", 20).forEach((p) => known(p, "hide", names?.parts));
   if (s.start !== undefined) known(s.start, "start", names?.actions);
@@ -80,17 +81,17 @@ export function readSurfaceText(raw: string, names?: Names): Read {
     const at = `panels[${i}]`, p = obj(x, at, ["title", "place", "blocks"]);
     str(p.title, at + ".title", 60);
     if (p.place !== "top" && p.place !== "side") no(`${at}.place must be top or side.`);
-    list(p.blocks, at + ".blocks", 12).forEach((y, j) => {
+    needed(p.blocks, at + ".blocks", 12).forEach((y, j) => {
       const b = `${at}.blocks[${j}]`, kind = (y as PanelBlock | null)?.kind;
       if (kind === "text") str(obj(y, b, ["kind", "text"]).text, b + ".text", 2000);
       else if (kind === "callout") { const c = obj(y, b, ["kind", "tone", "text"]); str(c.text, b + ".text", 600); if (!["info", "warning", "neutral"].includes(c.tone as string)) no(`${b}.tone must be info, warning or neutral.`); }
-      else if (kind === "facts") list(obj(y, b, ["kind", "rows"]).rows, b + ".rows", 12).forEach((r, n) => {
+      else if (kind === "facts") needed(obj(y, b, ["kind", "rows"]).rows, b + ".rows", 12).forEach((r, n) => {
         const row = obj(r, `${b}.rows[${n}]`, ["label", "value", "count"]); str(row.label, `${b}.rows[${n}].label`, 60);
         if ((row.value === undefined) === (row.count === undefined)) no(`${b}.rows[${n}] needs exactly one of "value" and "count".`);
         if (row.value !== undefined) str(row.value, `${b}.rows[${n}].value`, 200); else known(row.count, `${b}.rows[${n}].count`, names?.lists);
       });
       else if (kind === "list") { const l = obj(y, b, ["kind", "from", "limit", "empty"]); known(l.from, b + ".from", names?.lists); if (l.limit !== undefined && !(Number.isInteger(l.limit) && (l.limit as number) > 0 && (l.limit as number) <= 50)) no(`${b}.limit must be a whole number from 1 to 50.`); if (l.empty !== undefined) str(l.empty, b + ".empty", 200); }
-      else if (kind === "buttons") list(obj(y, b, ["kind", "commands"]).commands, b + ".commands", 8).forEach((c, n) => command(c, `${b}.commands[${n}]`));
+      else if (kind === "buttons") needed(obj(y, b, ["kind", "commands"]).commands, b + ".commands", 8).forEach((c, n) => command(c, `${b}.commands[${n}]`));
       else no(`${b}.kind must be text, callout, facts, list or buttons.`);
     });
   });
@@ -109,8 +110,20 @@ export function surfaceGuide(h: { parts: Labels; actions: Labels; lists: Labels 
     `Fields: name, purpose (both required); look { theme: light|dark|system, accent: "#rrggbb", font: ${one(FONTS).join("|")}, text: ${one(TEXT).join("|")}, corners: ${one(CORNERS).join("|")}, width: ${one(WIDTH).join("|")}, motion: none }; hide [part]; start: action; commands [{ label, keys?: "Alt+Shift+K", and either do: action or ask: "words for the composer" }]; panels [{ title, place: top|side, blocks }].`,
     'Blocks: { kind: "text", text }, { kind: "callout", tone: info|warning|neutral, text }, { kind: "facts", rows: [{ label, value or count: list }] }, { kind: "list", from: list, limit?, empty? }, { kind: "buttons", commands }.',
     `Parts: ${rows(h.parts)}.`, `Actions: ${rows(h.actions)}.`, `Lists: ${rows(h.lists)}.`,
+    `Leave out every field the person did not ask about. A whole answer to "a calmer dark look" is:\nA darker, calmer look.\n\`\`\`surface\n{ "name": "Calm evening", "purpose": "A darker, calmer look", "look": { "theme": "dark", "motion": "none" } }\n\`\`\``,
     "Use only these names. It cannot run code, load files or change what needs approval.",
   ].join("\n");
+}
+
+/**
+ * An answer to someone who asked for a surface. There the block is one whether it is marked `surface` or `json`.
+ * `again` says what to put right when there is no usable one, in words for the agent.
+ */
+export function surfaceAnswered(text: string, names: Parameters<typeof readSurfaceText>[1]): { text: string; again?: string } {
+  const marked = text.replace(/^```json[ \t]*$/gm, "```surface"), found = surfacesIn(marked);
+  if (!found.length) return { text, again: "Your last answer had no ```surface block with JSON in it." };
+  const read = readSurfaceText(found.at(-1)!, names);
+  return read.surface ? { text: marked } : { text: marked, again: `Your last surface could not be used. ${read.problems.join(" ")}` };
 }
 
 /** What a surface would do, in plain words, so the person knows before trying it. */
@@ -176,6 +189,17 @@ export function commandsOf(on: readonly PersonalSurface[]): (SurfaceCommand & { 
   }));
 }
 
+/** The JSON a request carries, read no further than `max` bytes. `undefined` when there is more, `null` when it is not JSON. */
+export async function boundedJson(request: Request, max: number): Promise<unknown> {
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for await (const part of (request.body ?? []) as AsyncIterable<Uint8Array>) {
+    if ((size += part.byteLength) > max) return undefined;
+    parts.push(part);
+  }
+  try { return JSON.parse(await new Blob(parts as BlobPart[]).text()); } catch { return null; }
+}
+
 // ---- keeping (server) -----------------------------------------------------------------------
 
 export type Kept = { name: string; raw: string; on: boolean; origin: string; version: number; earlier: number; from?: string };
@@ -184,8 +208,8 @@ const collection = "cognate-personal-surface-v1";
 
 /**
  * The person's own surfaces: GET lists them, POST keeps, turns on or off, steps back, or removes one.
- * `carried` are surfaces that come with an active capability; they are listed as on, and are turned off
- * by turning off the capability.
+ * `carried` are surfaces that come with an active capability. They are offered, never on by themselves:
+ * the interface changes only when a person tries a surface and keeps it.
  */
 export async function serveSurfaces(request: Request, store: DurableStore, owner: { tenant: string; operator: string }, carried: readonly { from: string; raw: string }[] = []): Promise<Response> {
   const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
@@ -194,19 +218,22 @@ export async function serveSurfaces(request: Request, store: DurableStore, owner
     const rows = (await store.listRecords(collection, { tenant: owner.tenant })).map((r) => ({ version: r.version, value: r.value as unknown as Row }))
       .filter(({ value: v }) => v.operator === owner.operator && v.raw !== "").sort((a, b) => a.value.at - b.value.at);
     return Response.json([
-      ...carried.map(({ from, raw }): Kept => ({ name: (JSON.parse(raw) as PersonalSurface).name, raw, on: true, origin: "", version: 0, earlier: 0, from })),
+      ...carried.map(({ from, raw }): Kept => ({ name: (JSON.parse(raw) as PersonalSurface).name, raw, on: false, origin: "", version: 0, earlier: 0, from })).filter((c) => !rows.some((r) => r.value.name === c.name)),
       ...rows.map(({ version, value: v }): Kept => ({ name: v.name, raw: v.raw, on: v.on, origin: v.origin, version, earlier: v.earlier.length })),
     ], { headers });
   }
   if (request.method !== "POST" || request.headers.get("content-type") !== "application/json") return refuse(415, "Send JSON.");
-  const { op, name, raw, on, origin, version } = (await request.json().catch(() => ({}))) as { op?: string; name?: string; raw?: string; on?: boolean; origin?: string; version?: number };
-  const read = op === "keep" ? readSurfaceText(String(raw ?? "")) : undefined;
+  const sent = await boundedJson(request, 256 * 1024);
+  if (sent === undefined) return refuse(413, "This surface is too large.");
+  const { op, name, raw, on, origin, version } = (sent ?? {}) as { op?: string; name?: string; raw?: string; on?: boolean; origin?: string; version?: number };
+  if (op === "keep" && typeof raw !== "string") return refuse(400, "A surface is kept as its text.");
+  const read = op === "keep" ? readSurfaceText(raw!) : undefined;
   if (read && !read.surface) return refuse(400, read.problems.join(" "));
   const called = read ? read.surface!.name : String(name ?? ""), id = JSON.stringify([owner.tenant, owner.operator, called]);
   const row = await store.getRecord(collection, id), was = row?.value as unknown as Row | undefined;
   // The version says which one the person was looking at. If it moved in another window, nothing is overwritten.
-  if ((row?.version ?? 0) !== version && !(was?.raw === "" && version === 0)) return refuse(409, "This surface changed in another window. It has been read again.");
-  if (!was && op !== "keep") return refuse(404, "There is no surface with that name.");
+  if ((row?.version ?? 0) !== version && !(op === "keep" && was?.raw === "" && version === 0)) return refuse(409, "This surface changed in another window. It has been read again.");
+  if (!was?.raw && op !== "keep") return refuse(404, "There is no surface with that name.");
   const base: Row = was ?? { ...owner, name: called, raw: "", on: true, origin: "", earlier: [], at: Date.now() };
   let next: Row;
   if (op === "keep") next = { ...base, raw: raw!, on: true, origin: String(origin ?? "").slice(0, 200), earlier: base.raw && base.raw !== raw ? [...base.earlier, base.raw].slice(-20) : base.earlier, at: base.raw ? base.at : Date.now() };

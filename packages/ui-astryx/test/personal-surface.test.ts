@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { openSqliteStore } from "../../store-sqlite/src/index.ts";
-import { commandsOf, contrast, describeSurface, legible, namesOf, readSurfaceText, serveSurfaces, surfaceCss, surfaceGuide, surfacesIn, type Kept, type PersonalSurface, type SurfaceHost } from "../src/personal-surface.ts";
+import { commandsOf, contrast, describeSurface, legible, namesOf, readSurfaceText, serveSurfaces, surfaceCss, surfaceGuide, surfacesIn, type Kept, type PersonalSurface, type SurfaceHost, surfaceAnswered } from "../src/personal-surface.ts";
 
 const host: SurfaceHost = {
   parts: { plugins: { label: "Plugins", selector: ".nav-plugins" } },
@@ -82,6 +82,32 @@ test("a kept surface can be changed, stepped back, turned off, removed and made 
   expect((await post({ op: "keep", raw, version: 0 })).status).toBe(200);
   expect(await all()).toHaveLength(1);
   expect((await post({ op: "keep", raw: '{"name":"x"}', version: 0 })).status).toBe(400);
-  const carried = await (await serveSurfaces(new Request("http://x/"), store, me, [{ from: "Night kit", raw }])).json();
-  expect(carried[0]).toMatchObject({ from: "Night kit", on: true });
+  expect((await post({ op: "keep", raw: [raw], version: 1 })).status).toBe(400);
+  expect((await post({ op: "keep", raw: "x".repeat(300_000), version: 1 })).status).toBe(413);
+  // One that was removed can be made again, and nothing else can be done to it.
+  await post({ op: "remove", name: "Evening", version: 6 });
+  expect((await post({ op: "set", name: "Evening", on: true, version: 0 })).status).toBe(409);
+  expect((await post({ op: "set", name: "Evening", on: true, version: 7 })).status).toBe(404);
+  // A capability's surface is offered. The interface changes only when a person tries it and keeps it.
+  const carried = async () => (await serveSurfaces(new Request("http://x/"), store, me, [{ from: "Night kit", raw }])).json();
+  expect(await carried()).toMatchObject([{ from: "Night kit", on: false }]);
+  await post({ op: "keep", raw, version: 0 });
+  const kept = await carried();
+  expect(kept).toHaveLength(1);
+  expect(kept[0].from).toBeUndefined();
+});
+
+test("a surface with a part missing, or a value that only prints like one, is refused and never drawn", () => {
+  const base = { name: "X", purpose: "Y" }, panel = (blocks?: unknown) => ({ ...base, panels: [{ title: "P", place: "top", ...(blocks === undefined ? {} : { blocks }) }] });
+  for (const bad of [panel(), panel([{ kind: "facts" }]), panel([{ kind: "buttons" }]), { ...base, commands: [{ label: "A", do: "settings", keys: ["Alt+Shift+K"] }] }, { ...base, look: { accent: ["#112233"] } }])
+    expect(readSurfaceText(JSON.stringify(bad)).surface).toBeUndefined();
+});
+
+test("an answer to someone who asked may mark its block json, and what is wrong with it is said for a second try", () => {
+  const names = { parts: [], actions: [], lists: [] }, good = '{ "name": "Larger", "purpose": "Larger text", "look": { "text": "large" } }';
+  const read = surfaceAnswered("Done.\n\n```json\n" + good + "\n```", names);
+  expect(read.again).toBeUndefined();
+  expect(surfacesIn(read.text)).toEqual([good]);
+  expect(surfaceAnswered("Done.", names).again).toContain("no ```surface block");
+  expect(surfaceAnswered('```surface\n{ "name": "A", "purpose": "B", "start": "today" }\n```', names).again).toContain('"today" is not available');
 });

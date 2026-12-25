@@ -17,12 +17,16 @@ export type SurfaceOptions = {
   starters?: readonly PersonalSurface[];
   /** The host tells its agents how to write a surface, so the person's message holds only their own words. */
   taught?: boolean;
+  /** Said while an agent writes one, so the wait is seen. */
+  asking?: string;
+  /** What came of asking, when it was not a surface. */
+  told?: string;
 };
 const DISMISSED = "cognate-surface-dismissed", channel = "cognate-surfaces";
 const same = (raw: string) => { try { return JSON.stringify(JSON.parse(raw)); } catch { return raw; } };
 
 /** Keeps the person's surfaces applied, live. A kept change shows here at once and in every other window of this browser. */
-export function usePersonalSurfaces({ endpoint, host, replies, onAsk, reading, starters = [], taught = false }: SurfaceOptions) {
+export function usePersonalSurfaces({ endpoint, host, replies, onAsk, reading, starters = [], taught = false, asking = "", told = "" }: SurfaceOptions) {
   const [kept, setKept] = useState<Kept[]>([]), [trying, setTrying] = useState<Trying | null>(null), [plain, setPlain] = useState(false);
   const [note, setNote] = useState(""), [busy, setBusy] = useState(false);
   const [dismissed, setDismissed] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem(DISMISSED) ?? "[]"); } catch { return []; } });
@@ -136,7 +140,7 @@ export function usePersonalSurfaces({ endpoint, host, replies, onAsk, reading, s
       </section>
     ))}</div> : null;
   };
-  const manager = <Manager {...{ read, host, starters, busy, note, names, onAsk: say, plain, setPlain, trying }} tryIt={(raw, source) => attempt({ raw, source })} save={save} stop={() => setTrying(null)} />;
+  const manager = <Manager {...{ read, host, starters, busy, note: told || note, names, asking, onAsk: say, plain, setPlain, trying }} tryIt={(raw, source) => attempt({ raw, source })} save={save} stop={() => setTrying(null)} />;
   return { bar, top: panels("top"), side: panels("side"), manager, commands: commands.map((c) => ({ label: c.label, keys: c.keys, from: c.from, run: () => run(c) })) };
 }
 
@@ -154,11 +158,11 @@ function Block({ block: b, host, run }: { block: PanelBlock; host: SurfaceHost; 
 }
 
 type ManagerProps = {
-  read: (Kept & { surface: PersonalSurface | undefined; problems: string[] })[]; host: SurfaceHost; starters: readonly PersonalSurface[]; busy: boolean; note: string; names: ReturnType<typeof namesOf>;
+  read: (Kept & { surface: PersonalSurface | undefined; problems: string[] })[]; host: SurfaceHost; starters: readonly PersonalSurface[]; busy: boolean; note: string; asking: string; names: ReturnType<typeof namesOf>;
   onAsk: (t: string) => void; plain: boolean; setPlain: (on: boolean) => void; trying: Trying | null;
   tryIt: (raw: string, source: string) => void; stop: () => void; save: (body: Record<string, unknown>, done: string) => Promise<boolean>;
 };
-function Manager({ read, host, starters, busy, note, names, onAsk, plain, setPlain, trying, tryIt, stop, save }: ManagerProps) {
+function Manager({ read, host, starters, busy, note, asking, names, onAsk, plain, setPlain, trying, tryIt, stop, save }: ManagerProps) {
   const [wish, setWish] = useState(""), [open, setOpen] = useState(""), [draft, setDraft] = useState(""), [sure, setSure] = useState("");
   const id = useId(), problems = open ? readSurfaceText(draft, names).problems : [];
   const ask = () => { if (!wish.trim()) return; onAsk(`Make me a surface: ${wish.trim()}`); setWish(""); };
@@ -171,15 +175,15 @@ function Manager({ read, host, starters, busy, note, names, onAsk, plain, setPla
       <form className="ps-ask" onSubmit={(e) => { e.preventDefault(); ask(); }}>
         <textarea aria-label="Describe a surface" rows={2} value={wish} maxLength={1500} placeholder="A calm evening look with my open tasks on top" onChange={(e) => setWish(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); ask(); } }} />
-        <button type="submit" className="ps-main" disabled={!wish.trim()}>Ask</button>
+        <button type="submit" className="ps-main" disabled={!wish.trim() || !!asking}>Ask</button>
       </form>
-      {note && <p className="ps-note" role="status">{note}</p>}
+      {(asking || note) && <p className="ps-note" role="status" data-busy={!!asking || undefined}>{asking || note}</p>}
       {read.length > 0 && <ul className="ps-mine">{read.map((k) => {
         const label = k.name, editing = open === label, said = k.surface ? describeSurface(k.surface, host) : [];
         return <li key={(k.from ?? "") + label} data-off={!k.on || undefined}>
           <div className="ps-row">
             <div><b>{label}</b><span>{k.surface?.purpose ?? k.problems[0]}</span>{said.length > 0 && <small>{said.join(". ")}{k.from ? `. Comes with ${k.from}` : ""}</small>}</div>
-            {!k.from && <button type="button" role="switch" aria-checked={k.on} aria-label={label} className="ps-switch" disabled={busy} onClick={() => void save({ op: "set", name: label, on: !k.on, version: k.version }, `${label} is ${k.on ? "off" : "on"}.`)}><i /></button>}
+            {k.from ? <button type="button" className="ps-try" disabled={busy || !k.surface} onClick={() => tryIt(k.raw, `Comes with ${k.from}`)}>Try it</button> : <button type="button" role="switch" aria-checked={k.on} aria-label={label} className="ps-switch" disabled={busy} onClick={() => void save({ op: "set", name: label, on: !k.on, version: k.version }, `${label} is ${k.on ? "off" : "on"}.`)}><i /></button>}
           </div>
           {!k.from && <div className="ps-acts">
             <button type="button" onClick={() => onAsk(`Change my surface "${label}": \n\nIt is now:\n\`\`\`json\n${k.raw}\n\`\`\``)}>Ask for a change</button>

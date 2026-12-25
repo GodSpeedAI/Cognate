@@ -23,6 +23,9 @@ const refusal = (message = "SEA-Forge refused this.") => !/settlement was not ac
   : `The gate looked at the work and did not accept it. The stage is unchanged.${/\(([^)]+)\)/.exec(message) ? ` Reason: ${/\(([^)]+)\)/.exec(message)![1]!.replaceAll("_", " ")}.` : ""}`;
 
 type Answer = { ok: boolean; code?: string; message?: string; artifact_id?: string; content?: string };
+/** After these answers the work may still be done, or is still waiting. A retry keeps its ID, so nothing is done twice. */
+const UNSETTLED = ["unreachable", "awaiting_local_confirmation", "request_timeout"];
+
 export type ArtifactState = {
   held: Holdings | undefined;
   problem: string;
@@ -81,8 +84,8 @@ export function ArtifactCard({ id, state, open }: { id: string; state: ArtifactS
           <Track stage={a.stage} />
           <p>{typeWords[a.type] ?? a.type} {a.version}, owned by {a.owner}. {a.identity === "attested" ? "Identity attested." : "Identity not attested."}</p>
         </>
-      ) : <p>{state.problem || (state.held ? "This cell has no such artifact." : "Reading the ledger…")}</p>}
-      {a && <button type="button" className="cw-tool" onClick={open}>Open record</button>}
+      ) : <p>{state.problem || (state.held ? "This cell has no such artifact." : "Reading what SEA-Forge has recorded…")}</p>}
+      {a && <button type="button" className="cw-tool" data-link="" onClick={open}>Open record</button>}
     </div>
   );
 }
@@ -97,7 +100,7 @@ function Register({ pick, state, placed, done, cancel }: { pick: Pick; state: Ar
   // The same bytes are one artifact. Meeting them again leads to the record that exists, not to a dead end.
   const held = /already registered as (art_\w+)/.exec(said)?.[1];
   // One attempt keeps one ID until its terms change, so a retry can never register the work twice.
-  const terms = JSON.stringify([name, version, rights, license, from]), attempt = useRef({ terms, id: crypto.randomUUID() });
+  const terms = JSON.stringify([name, version, rights, license, from, draft?.name, draft?.type, draft?.content, work?.evidence_id]), attempt = useRef({ terms, id: crypto.randomUUID() });
   if (attempt.current.terms !== terms) attempt.current = { terms, id: crypto.randomUUID() };
   async function submit() {
     setBusy(true); say("");
@@ -109,7 +112,7 @@ function Register({ pick, state, placed, done, cancel }: { pick: Pick; state: Ar
     if (reply.ok && reply.artifact_id) return done(reply.artifact_id);
     say(reply.message ?? "SEA-Forge refused this.");
     // A refusal is an answer. Asking again after something changed is a new request.
-    if (reply.code && !["unreachable", "awaiting_local_confirmation"].includes(reply.code)) attempt.current = { terms, id: crypto.randomUUID() };
+    if (!reply.ok && !UNSETTLED.includes(reply.code ?? "")) attempt.current = { terms, id: crypto.randomUUID() };
   }
   return (
     <form className="cw-form" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
@@ -138,7 +141,7 @@ function Record({ a, state, place, copy }: { a: Holding; state: ArtifactState; p
     setBusy(key); say(undefined);
     const reply = await state.send({ ...body, artifact_id: a.id, request_id: id });
     setBusy("");
-    if (reply.ok || (reply.code && !["unreachable", "awaiting_local_confirmation"].includes(reply.code))) ids.current.delete(key);
+    if (!UNSETTLED.includes(reply.code ?? "")) ids.current.delete(key);
     say({ ok: reply.ok, words: reply.ok ? reply.message ?? "Recorded." : refusal(reply.message) });
   }
   async function open() {

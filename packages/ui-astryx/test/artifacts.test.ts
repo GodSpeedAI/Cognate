@@ -77,6 +77,8 @@ test("only the gates a cell holds for this kind and stage are steps", () => {
   const h = readHoldings({ candidates: [], gates: [gate, { hash: "d", profile: { profile_ref: "demote@1", transition_kind: "demote", artifact_types: ["sea_model"] } }] }, { registrations: [registration], states: { art_1: { recognized_stage: "cognitive" } } });
   const a = h.artifacts[0]!;
   expect(steps(a, h.gates).map((s) => s.kind)).toEqual(["synthesize"]);
+  const old = h.gates.find((g) => g.kind === "synthesize")!, at = (n: number) => ({ ...old, ref: `synthesize-domain-model@${n}`, hash: `h${n}` });
+  expect(steps(a, [at(9), at(10), at(2)]).map((s) => s.gate.hash)).toEqual(["h10"]);
   expect(steps({ ...a, stage: "product" }, h.gates).map((s) => s.to)).toEqual(["intellectual"]);
   expect(steps({ ...a, type: "evidence_file" }, h.gates)).toEqual([]);
   expect(proposalFor({ ...a, history: [{ id: "tok_0" } as never] }, steps(a, h.gates)[0]!, "t").parent_transition_token_ids).toEqual(["tok_0"]);

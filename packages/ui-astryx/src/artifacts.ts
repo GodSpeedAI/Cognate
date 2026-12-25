@@ -126,9 +126,20 @@ export function readHoldings(offered: unknown, verified: unknown): Holdings {
 }
 
 const up: Record<string, [Stage, Stage]> = { synthesize: ["cognitive", "intellectual"], productize: ["intellectual", "product"], capitalize: ["product", "capital"] };
+/** A gate that was revised is one gate. Its newest version decides from then on; the older ones stay for the record. */
+function newest(gates: readonly Gate[]): Gate[] {
+  const parts = (g: Gate) => { const at = g.ref.lastIndexOf("@"); return at < 0 ? { name: g.ref, version: "" } : { name: g.ref.slice(0, at), version: g.ref.slice(at + 1) }; };
+  const last = new Map<string, Gate>();
+  for (const gate of gates) {
+    const { name, version } = parts(gate), held = last.get(name);
+    if (!held || parts(held).version.localeCompare(version, "en", { numeric: true }) < 0) last.set(name, gate);
+  }
+  return [...last.values()];
+}
+
 /** The stage changes this cell could decide now. A stage with no gate has no button: nothing here invents one. */
 export function steps(a: Pick<Holding, "stage" | "type">, gates: readonly Gate[]): Step[] {
-  return gates.filter((g) => g.types.includes(a.type)).flatMap((gate): Step[] => {
+  return newest(gates).filter((g) => g.types.includes(a.type)).flatMap((gate): Step[] => {
     if (gate.kind === "demote") { const below = stages[stages.indexOf(a.stage) - 1]; return below ? [{ kind: "demote", to: below, gate }] : []; }
     const edge = up[gate.kind];
     return edge && edge[0] === a.stage ? [{ kind: gate.kind, to: edge[1], gate }] : [];

@@ -76,7 +76,7 @@ export function claimChecks(ports: ClaimPorts) {
   }
 
   async function check(claim: string, asked: ClaimCheck): Promise<string> {
-    const text = asked.kind === "model" ? asked.source : await ports.read(asked.subject);
+    const text = asked.kind === "model" ? asked.source : await Promise.resolve(ports.read(asked.subject)).catch(() => { throw new Refused(422, "This file could not be read whole, so nothing was checked."); });
     if (text === null) throw new Refused(404, "This file could not be read, so there is nothing to check.");
     if (text.length > MAX) throw new Refused(413, "This file is too large to check.");
     if (asked.kind === "model" && !ports.domainforge) throw new Refused(409, "DomainForge is not installed here, so a model cannot be checked.");
@@ -145,17 +145,31 @@ export async function serveClaims(request: Request, ports: ClaimPorts): Promise<
       return say({ ok: true, findings: await checks.findings(ids.length ? new Set(ids) : undefined), can: { passage: true, model: !!ports.domainforge } });
     }
     if (request.method !== "POST" || request.headers.get("content-type") !== "application/json") return say({ ok: false }, 415);
-    if (Number(request.headers.get("content-length") ?? 0) > MAX * 6) return say({ ok: false, message: "This is too large to check." }, 413);
-    const body = (await request.json().catch(() => null)) as { claim?: unknown; check?: unknown } | null;
+    const sent = await boundedJson(request, MAX * 6);
+    if (sent === undefined) return say({ ok: false, message: "This is too large to check." }, 413);
+    const body = sent as { claim?: unknown; check?: unknown } | null;
     const asked = checkOf(body?.check);
     if (!asked || !str(body?.claim, 20_000) || !(body!.claim as string).trim()) return say({ ok: false, message: "Say what is claimed and what would show it." }, 400);
     const id = await checks.check((body!.claim as string).trim(), asked);
-    return say({ ok: true, finding: (await checks.findings(new Set([id])))[0] });
+    const [finding] = await checks.findings(new Set([id]));
+    if (!finding) throw new Error("the check it recorded cannot be read back");
+    return say({ ok: true, finding });
   } catch (error) {
     if (error instanceof Refused) return say({ ok: false, message: error.message }, error.status);
     console.warn("[claims]", error instanceof Error ? error.message : error);
     return say({ ok: false, message: "RealityTrace could not record this check. Nothing was concluded." }, 502);
   }
+}
+
+/** The JSON a request carries, read no further than `max` bytes. `undefined` when there is more, `null` when it is not JSON. */
+async function boundedJson(request: Request, max: number): Promise<unknown> {
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for await (const part of (request.body ?? []) as AsyncIterable<Uint8Array>) {
+    if ((size += part.byteLength) > max) return undefined;
+    parts.push(part);
+  }
+  try { return JSON.parse(await new Blob(parts as BlobPart[]).text()); } catch { return null; }
 }
 
 /** Where the CLIs are: named by the environment, else on the path. */

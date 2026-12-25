@@ -474,6 +474,17 @@ function Workspace({
     const b = bounds(items), z = clamp(Math.min((el.clientWidth - 96) / b.w, (el.clientHeight - 136) / b.h, most));
     if (el.clientWidth) glide({ x: (el.clientWidth - b.w * z) / 2 - b.x * z, y: (el.clientHeight - 64 - b.h * z) / 2 - b.y * z, z });
   }
+  // A notebook opens where it was left. When a narrower pane would now hide most of it, it opens on all of it instead.
+  const opened = useRef(false);
+  useLayoutEffect(() => {
+    const el = area.current;
+    if (opened.current || !el?.clientWidth) return;
+    opened.current = true;
+    if (mode !== "Freeform" || !board.length) return;
+    const v = camera.current, b = bounds(board);
+    const seen = board.filter((i) => { const l = i.x * v.z + v.x, t = i.y * v.z + v.y; return l >= -8 && t >= -8 && l + i.w * v.z <= el.clientWidth + 8 && t + i.h * v.z <= el.clientHeight + 8; });
+    if (seen.length * 2 < board.length && Math.min((el.clientWidth - 96) / b.w, (el.clientHeight - 136) / b.h) >= 0.4) fit(board);
+  });
   /** Move only as far as needed, and never zoom, so the person keeps their bearings. */
   function bring(items: readonly Item[]) {
     const el = area.current, v = camera.current;

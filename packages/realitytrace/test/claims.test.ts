@@ -47,3 +47,13 @@ test("only the listed checks are accepted", async () => {
   expect((await post({ claim: "x", check: { kind: "command", argv: ["rm"] } })).status).toBe(400);
   expect((await post({ claim: " ", check: { kind: "model", source: "a" } })).status).toBe(400);
 });
+
+test.skipIf(!tools.bin)("a file that cannot be read whole is neither checked nor called missing", async () => {
+  files.set("big.md", "Whole today.");
+  await post(passage("Whole today", "big.md"));
+  const broken = { ...ports, read: async () => { throw new Error("cut short"); } };
+  const seen = (await (await serveClaims(new Request("http://x/claims"), broken)).json()) as { findings: ClaimFinding[] };
+  expect(seen.findings.map((f) => f.now)).not.toContain("gone");
+  const asked = await serveClaims(new Request("http://x/claims", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(passage("Whole", "big.md")) }), broken);
+  expect(asked.status).toBe(422);
+}, 20_000);

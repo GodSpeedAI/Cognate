@@ -81,7 +81,7 @@ export function Reading({ blocks, open, code }: { blocks: readonly Block[]; open
             {b.kind === "Heading" ? <H data-block={n}>{words}</H>
               : b.kind === "Divider" ? <hr data-block={n} />
               : b.kind === "Quote" ? <blockquote data-block={n}>{words}</blockquote>
-              : b.kind === "Code" ? (code?.(b) ?? <pre data-block={n} data-lang={b.lang}><code>{b.text}</code></pre>)
+              : b.kind === "Code" ? (code?.(b) ?? <pre data-block={n} data-lang={b.lang} tabIndex={0} role="group" aria-label={b.lang ? `Code, ${b.lang}` : "Code"}><code>{b.text}</code></pre>)
               : b.kind === "Table" ? <div data-block={n}><Grid text={b.text} open={open} /></div>
               : list ? (
                 <div className="cw-entry" data-block={n} style={{ marginInlineStart: depth * 22 }}>
