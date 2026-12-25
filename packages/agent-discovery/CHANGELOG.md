@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.30.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-agent-discovery-v0.29.0...cognate-agent-discovery-v0.30.0) (2026-12-25)
+
+
+### Miscellaneous Chores
+
+* **cognate-agent-discovery:** Synchronize cognate SDK packages versions
+
 ## [0.29.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-agent-discovery-v0.28.10...cognate-agent-discovery-v0.29.0) (2026-12-25)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.30.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-ui-astryx-v0.29.0...cognate-ui-astryx-v0.30.0) (2026-12-25)
+
+
+### Features
+
+* **ui-astryx:** one view for a trajectory and one list of them ([#181](https://github.com/GodSpeedAI/Cognate/issues/181)) ([f38bf86](https://github.com/GodSpeedAI/Cognate/commit/f38bf861b278f887fc01e74c2db6f5c12a3c110b))
+
 ## [0.29.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-ui-astryx-v0.28.10...cognate-ui-astryx-v0.29.0) (2026-12-25)
 
 

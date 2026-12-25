@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.30.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-protocol-connect-v0.29.0...cognate-protocol-connect-v0.30.0) (2026-12-25)
+
+
+### Miscellaneous Chores
+
+* **cognate-protocol-connect:** Synchronize cognate SDK packages versions
+
 ## [0.29.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-protocol-connect-v0.28.10...cognate-protocol-connect-v0.29.0) (2026-12-25)
 
 

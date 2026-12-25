@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.30.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-continuations-v0.29.0...cognate-continuations-v0.30.0) (2026-12-25)
+
+
+### Miscellaneous Chores
+
+* **cognate-continuations:** Synchronize cognate SDK packages versions
+
 ## [0.29.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-continuations-v0.28.10...cognate-continuations-v0.29.0) (2026-12-25)
 
 
