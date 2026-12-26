@@ -28,6 +28,59 @@ for (const storeCase of storeCases) {
       expect((await store.listOutbox({ status: "delivered" })).map((i) => i.receipt)).toEqual([{ accepted: "m1" }, { accepted: "m2" }]);
     });
 
+    /** The store, with something else in place of its settling. */
+    const settling = (store: DurableStore, instead: (settle: () => Promise<unknown>) => Promise<unknown>) => new Proxy(store, { get(target, key) {
+      const value = Reflect.get(target, key, target) as unknown;
+      if (typeof value !== "function") return value;
+      return key === "settleOutboxLease" || key === "settleOutbox" ? (...given: unknown[]) => instead(async () => value.apply(target, given)) : value.bind(target);
+    } }) as DurableStore;
+    const backoff = { baseMs: 10, maxMs: 100, maxAttempts: 3 };
+
+    test("work that is done is settled although the store fails for a moment, and is not done again", async () => {
+      const { store } = await open();
+      await intents(store, "m1", "m2");
+      let settled = 0, delivered = 0;
+      const busy = settling(store, async (settle) => { if (settled++ < 2) throw new Error("busy"); return settle(); });
+      expect(await new OutboxDispatcher(busy, { topic: "mail", backoff, deliver: async () => { delivered++; return null; } }).drain()).toEqual({ delivered: ["m1", "m2"], retried: [], poisoned: [] });
+      expect([settled, delivered]).toEqual([4, 2]);
+    });
+
+    test("a settlement whose answer got lost is reported as what it was", async () => {
+      const { store } = await open();
+      for (const fails of [false, true]) {
+        const id = fails ? "to retry" : "to deliver";
+        await intents(store, id);
+        let settled = 0;
+        const deaf = settling(store, async (settle) => { const answer = await settle(); if (settled++ === 0) throw new Error("the answer got lost"); return answer; });
+        const report = await new OutboxDispatcher(deaf, { topic: "mail", backoff: { ...backoff, baseMs: 60_000, maxMs: 60_000 }, deliver: async () => { if (fails) throw new Error("no"); return null; } }).drain();
+        expect([report.delivered, report.retried.map((one) => one.id), report.lost]).toEqual(fails ? [[], [id], undefined] : [[id], [], undefined]);
+      }
+    });
+
+    test("a store that stays broken, or never answers, is reported well before the lease is over", async () => {
+      const { store } = await open();
+      await intents(store, "m1", "m2");
+      const from = performance.now();
+      const never = (first: string) => { let settled = 0; return settling(store, () => (settled++ === 0 ? Promise.reject(new Error(first)) : new Promise(() => {}))); };
+      await expect(new OutboxDispatcher(settling(store, async () => { throw new Error("gone"); }), { topic: "mail", batchSize: 1, leaseMs: 300, backoff, deliver: async () => null }).drain()).rejects.toThrow("gone");
+      await expect(new OutboxDispatcher(never("gone too"), { topic: "mail", batchSize: 1, leaseMs: 300, backoff, deliver: async () => null }).drain()).rejects.toThrow("gone too");
+      expect(performance.now() - from).toBeLessThan(290);
+    });
+
+    test("a look at an empty queue asks once, however many slots there are, and a full one still uses them all", async () => {
+      const { store } = await open();
+      if (!store.claimOutboxLeased) return;
+      let asked = 0, working = 0, most = 0;
+      const counted = new Proxy(store, { get(target, key) { const value = Reflect.get(target, key, target) as unknown; if (key === "claimOutboxLeased") asked++; return typeof value === "function" ? value.bind(target) : value; } }) as DurableStore;
+      const dispatcher = new OutboxDispatcher(counted, { topic: "mail", concurrency: 16, backoff, deliver: async () => { most = Math.max(most, ++working); await new Promise((resolve) => setTimeout(resolve, 100)); working--; return null; } });
+      const idle = asked; await dispatcher.drain(); const forNothing = asked - idle;
+      asked = 0; await new OutboxDispatcher(counted, { topic: "mail", backoff, deliver: async () => null }).drain();
+      expect(forNothing).toBe(asked);
+      await intents(store, ...Array.from({ length: 16 }, (_, n) => `m${n}`));
+      expect((await dispatcher.drain()).delivered).toHaveLength(16);
+      expect(most).toBe(16);
+    });
+
     test("retains serial delivery with an older adapter that lacks fenced methods", async () => {
       const { store } = await open();
       await intents(store, "legacy");

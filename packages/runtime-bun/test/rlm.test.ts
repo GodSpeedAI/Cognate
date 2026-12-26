@@ -1669,7 +1669,7 @@ describe("RLM component (I1)", () => {
   });
 
   test("the cancel error recorded for a failed provider cancel is its class, never its message", async () => {
-    const provider = testProvider("test-provider", "complete", { gateBeforeOutcome: deferred().promise, cancelFailures: 1 });
+    const provider = testProvider("test-provider", "complete", { gateBeforeOutcome: deferred().promise, cancelFailures: 1000 });
     const rt = await open([{ provider, label: "cancel-class" }], waitingParent());
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "cancel-class" });
     const probe = await continuation(rt, run.runId, "rlm-probe");

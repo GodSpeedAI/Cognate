@@ -62,12 +62,25 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   const recordEligibilitySlots = new ExecutionSlots(RECORDINGS);
   // Run and resume topics share one pre-claim budget. ExecutionSlots separately enforces
   // run-local/resource exclusion for every execution path.
+  // Whoever is turned away is called again when a place is given back: a place may be held only to look at an empty topic,
+  // and then no commit and no settled work would wake the loop.
   let admittedDeliveries = 0;
+  let turnedAway = false;
   const deliveryAdmission = { tryAcquire(): (() => void) | undefined {
-    if (admittedDeliveries >= capacity) return undefined;
+    if (admittedDeliveries >= capacity) {
+      turnedAway = true;
+      return undefined;
+    }
     admittedDeliveries++;
     let released = false;
-    return () => { if (!released) { released = true; admittedDeliveries--; } };
+    return () => {
+      if (released) return;
+      released = true;
+      admittedDeliveries--;
+      if (!turnedAway) return;
+      turnedAway = false;
+      kick();
+    };
   } };
   const system: Principal = options.system ?? { id: "system", kind: "system" };
   const governor = new Governor(options.actions, options.policy, options.governance ?? { mode: "off" });
@@ -116,7 +129,12 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     },
     delivery: DELIVERY,
     deliveryConcurrency: capacity,
-    deliveryAdmission,
+    deliveryAdmission: { tryAcquire: () => {
+      const release = deliveryAdmission.tryAcquire();
+      // The next pass looks at resumes again, first. Turning away the runs does not ask for that, so the two cannot go on in turns.
+      if (!release) resumeDirty = true;
+      return release;
+    } },
   });
 
   let closed = false;
@@ -415,7 +433,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     await persistRecoveryIntents();
     // Resume delivery is driven by continuation commits and the safety-net cadence, not every pass.
     // An empty resume drain still holds the shared admission permit while its claim is in flight,
-    // so running it on every wake would refuse the run drain with no later wake to retry it.
+    // so running it on every wake would turn the run drain away for nothing.
     const drainResumes = resumeDirty || scanNow >= nextResumeScanAt;
     if (drainResumes) {
       resumeDirty = false;
@@ -440,6 +458,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
 
   let ticking: Promise<void> | null = null;
   let again = false;
+  let passes = 0;
   function kick(): void {
     if (closed) return;
     if (ticking) {
@@ -450,9 +469,12 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       do {
         again = false;
         await tick().catch(() => {});
+        passes++;
       } while (again && !closed);
     })().finally(() => {
       ticking = null;
+      // A call that came after the last look at `again` and before this one must not wait for the safety net.
+      if (again) kick();
     });
   }
 
@@ -701,21 +723,25 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     approvalTimer = setInterval(() => void pollApprovals().catch(() => {}), options.governance.approvalPollMs);
   }
 
-  async function quiescent(): Promise<boolean> {
-    if (ticking || pending.size > 0 || chains.size > 0 || deliveries.size>0) return false;
+  /** What is still to be done, or undefined when nothing is. A look at the queue that finds nothing is not work: the safety net
+   *  may start the next before the last is over. What a look does find is in the queue until it is done. */
+  async function unfinished(): Promise<string | undefined> {
+    if (pending.size > 0) return `runs to take up again: ${[...pending].join(", ")}`;
+    if (chains.size > 0) return `runs: ${[...chains.keys()].join(", ")}`;
     const now = Date.now();
     for (const topic of TOPICS) {
       const items = await store.listOutbox({ topic, status: "pending" });
       // Items waiting out a retry backoff do not count as queued work.
-      if (items.some((item) => item.availableAt <= now || item.lastError === null)) return false;
+      const queued = items.filter((item) => item.availableAt <= now || item.lastError === null);
+      if (queued.length > 0) return `queued in ${topic}: ${queued.map((item) => (item.availableAt > now ? `${item.id} (claimed for ${item.availableAt - now} ms more)` : item.id)).join(", ")}`;
     }
     for (const name of names) {
       const checkpoint = await store.getProjection(name);
       if (checkpoint?.status === "error") continue;
       const behind = await store.readAll({ afterPosition: checkpoint?.position ?? 0, limit: 1 });
-      if (behind.length > 0) return false;
+      if (behind.length > 0) return `the view ${name}, at ${checkpoint?.position ?? 0}`;
     }
-    return true;
+    return undefined;
   }
 
   const built = createService(core, new Set((options.projections ?? []).filter((p) => p.public).map((p) => p.projection.name)));
@@ -745,9 +771,15 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     async idle(timeoutMs = 10_000) {
       const deadline = Date.now() + timeoutMs;
       for (;;) {
-        // Two consecutive quiet observations, so work kicked off between checks is not missed.
-        if ((await quiescent()) && (await Bun.sleep(1), await quiescent())) return;
-        if (Date.now() > deadline) throw new Error(`runtime-bun: idle() timed out after ${timeoutMs}ms`);
+        // Quiet before and after a whole pass, so what a pass brings up is not missed. The one under way may have begun earlier.
+        const seen = passes;
+        let left = await unfinished();
+        if (left === undefined) {
+          while (!closed && passes < seen + 2 && Date.now() <= deadline) { kick(); await Bun.sleep(1); }
+          left = passes < seen + 2 && !closed ? "a pass over the queue" : await unfinished();
+        }
+        if (left === undefined) return;
+        if (Date.now() > deadline) throw new Error(`runtime-bun: idle() timed out after ${timeoutMs}ms, waiting for ${left}`);
         kick();
         await Bun.sleep(2);
       }
