@@ -18,6 +18,7 @@ The event envelope, the `DurableStore` port every runtime adapter implements, th
 - `semanticRef`, when present, must carry namespace, id, source uri and digest, and `projectionVersion` `[src/validate.ts:validateNewEvent]`
 - `fingerprint` sorts object keys before hashing, so idempotency fingerprints are key-order independent `[src/fingerprint.ts:fingerprint]`
 - Work that was delivered is settled again and again for up to a third of its lease when the store fails, so a busy moment does not leave it claimed `[src/dispatcher.ts:OutboxDispatcher]`
+- A pass over an empty queue asks the store once; a worker that finds something brings in the next, up to `concurrency` `[src/dispatcher.ts:OutboxDispatcher]`
 - Dispatcher `concurrency` above one requires stores that implement the fenced lease trio, else it throws `[src/dispatcher.ts:OutboxDispatcher]`
 - The fallback snapshot reader reads the checkpoint before the rows so the reported checkpoint is never ahead of the rows `[src/snapshot.ts:readProjectionSnapshotFallback]`
 - `OutboxStatus` is exactly `pending`, `delivered`, `poisoned` `[src/types.ts:OutboxStatus]`

@@ -440,6 +440,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
 
   let ticking: Promise<void> | null = null;
   let again = false;
+  let passes = 0;
   function kick(): void {
     if (closed) return;
     if (ticking) {
@@ -450,6 +451,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       do {
         again = false;
         await tick().catch(() => {});
+        passes++;
       } while (again && !closed);
     })().finally(() => {
       ticking = null;
@@ -701,12 +703,11 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     approvalTimer = setInterval(() => void pollApprovals().catch(() => {}), options.governance.approvalPollMs);
   }
 
-  /** What is still to be done, or undefined when nothing is. */
+  /** What is still to be done, or undefined when nothing is. A look at the queue that finds nothing is not work: the safety net
+   *  may start the next before the last is over. What a look does find is in the queue until it is done. */
   async function unfinished(): Promise<string | undefined> {
-    if (ticking) return "a pass over the queue";
     if (pending.size > 0) return `runs to take up again: ${[...pending].join(", ")}`;
     if (chains.size > 0) return `runs: ${[...chains.keys()].join(", ")}`;
-    if (deliveries.size > 0) return `${deliveries.size} deliveries`;
     const now = Date.now();
     for (const topic of TOPICS) {
       const items = await store.listOutbox({ topic, status: "pending" });
@@ -750,8 +751,13 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     async idle(timeoutMs = 10_000) {
       const deadline = Date.now() + timeoutMs;
       for (;;) {
-        // Two consecutive quiet observations, so work kicked off between checks is not missed.
-        const left = (await unfinished()) ?? (await Bun.sleep(1), await unfinished());
+        // Quiet before and after a whole pass, so what a pass brings up is not missed. The one under way may have begun earlier.
+        const seen = passes;
+        let left = await unfinished();
+        if (left === undefined) {
+          while (!closed && passes < seen + 2 && Date.now() <= deadline) { kick(); await Bun.sleep(1); }
+          left = passes < seen + 2 && !closed ? "a pass over the queue" : await unfinished();
+        }
         if (left === undefined) return;
         if (Date.now() > deadline) throw new Error(`runtime-bun: idle() timed out after ${timeoutMs}ms, waiting for ${left}`);
         kick();
