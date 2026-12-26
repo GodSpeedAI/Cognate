@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-api-v0.31.0...cognate-runtime-api-v0.32.0) (2026-12-26)
+
+
+### Features
+
+* **runtime:** the host gives out the recording lane, and one chain runs through all five programs in CI ([#186](https://github.com/GodSpeedAI/Cognate/issues/186)) ([451d47c](https://github.com/GodSpeedAI/Cognate/commit/451d47c395813addb0ac5046382440417e6be653))
+
 ## [0.31.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-api-v0.30.0...cognate-runtime-api-v0.31.0) (2026-12-26)
 
 

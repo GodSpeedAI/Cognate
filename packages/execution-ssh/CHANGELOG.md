@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-ssh-v0.31.0...cognate-execution-ssh-v0.32.0) (2026-12-26)
+
+
+### Miscellaneous Chores
+
+* **cognate-execution-ssh:** Synchronize cognate SDK packages versions
+
 ## [0.31.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-execution-ssh-v0.30.0...cognate-execution-ssh-v0.31.0) (2026-12-26)
 
 
