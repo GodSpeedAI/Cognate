@@ -14,7 +14,7 @@ import {
   type Currency, ServiceError, type SpendEntry, spendOf, stepAssignment, validateAssignmentEvent,
 } from "@godspeedai/cognate-runtime-api";
 import type { Core } from "./core.ts";
-import { assignmentControlStream, field, foldRun, isTerminal, meta, RUN_EXECUTE_TOPIC, runStream } from "./fold.ts";
+import { assignmentControlStream, field, foldRun, isTerminal, meta, RUN_EXECUTE_TOPIC, runStream, runTopic } from "./fold.ts";
 
 export const ASSIGNMENT_EVENT_PREFIX = "assignment.";
 /** Records collection holding one entry per assignment id (tenant-qualified): the run it was opened as. */
@@ -309,7 +309,7 @@ export function createAssignmentService(core: Core, pacing: AppendPacing = {}): 
     const scope = `${caller.tenant}:${caller.actor.id}:${action}`;
     const base = fingerprint({ scope, key: idempotencyKey, request: requestFingerprint });
     for (let attempt = 0; attempt < APPEND_MAX_ATTEMPTS; attempt++) {
-      const { events, control, view } = await load(caller, runId);
+      const { events, control, view, run } = await load(caller, runId);
       // A redelivered request finds its own first event (the id derives from the scope, key and request) on either
       // stream (a pre-upgrade control is on the run stream) and is a no-op, before any transition is validated.
       if (control.some((e) => e.eventId === `asg_${base}_0`) || events.some((e) => e.eventId === `asg_${base}_0`)) return view;
@@ -321,7 +321,7 @@ export function createAssignmentService(core: Core, pacing: AppendPacing = {}): 
           idempotency: { scope, key: idempotencyKey, fingerprint: base },
           appends: [{ streamId: controlId, expectedVersion: control.length, events: controlEvents }],
           outbox: [
-            ...(built.execute ? [{ id: `${RUN_EXECUTE_TOPIC}:${runId}:${base}`, topic: RUN_EXECUTE_TOPIC, payload: { runId } } satisfies OutboxIntent] : []),
+            ...(built.execute ? [{ id: `${RUN_EXECUTE_TOPIC}:${runId}:${base}`, topic: runTopic(core.agents.get(run.agent)), payload: { runId } } satisfies OutboxIntent] : []),
             // The ordering coordinate of an observation is run-wide: both streams' events so far plus this one.
             ...controlEvents.flatMap((event, i) => core.outboxFor({ ...event, streamId: controlId, recordedAt: event.occurredAt, streamSequence: events.length + control.length + i + 1 })),
           ],

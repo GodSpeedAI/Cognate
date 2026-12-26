@@ -119,6 +119,10 @@ export interface AgentDefinition {
   /** Capability id the agent is published as, e.g. `agent.refund`. */
   readonly id: string;
   readonly version: string;
+  /** This agent only writes down what it is given. Its runs have a lane of their own and take none of `maxConcurrentRuns`, so
+   *  a fact is on record at once, however busy the other agents are, and a run may wait for a recording it started without
+   *  holding it up. Resource keys still apply. In return the runtime refuses it capabilities, remote offers and waiting. */
+  readonly records?: true;
   /** Deterministic given recorded step results. Return value becomes the run output. */
   run(input: Json, context: RunContext): Promise<Json>;
 }

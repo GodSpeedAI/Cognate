@@ -20,6 +20,7 @@ The Bun reference runtime composes kernel, durable store, runs, continuations, c
 - A capability revalidation and its recorded decision belong to the owning call; nested calls never inherit approval or claims [src/invoker.ts:Invoker]
 - Execution is deterministic replay: every `RunContext` call with a recorded result is answered from the stream [src/executor.ts:executeOnce]
 - Run appends are serialized against one `expectedVersion`; `ConcurrencyError` retries the pass, `StaleRunOwnerError` never does [src/executor.ts:append]
+- An agent with `records: true` runs in the `run.record` lane: no slot of `maxConcurrentRuns`, resource keys still in turn, and no capability, remote offer or wait [src/runtime.ts:startRuntime]
 - `execution.maxConcurrentRuns` must be 1–64 and capacity above one requires `resourceKeys` plus complete fenced outbox lease support [src/runtime.ts:startRuntime]
 - Caller state writes land on `run-state-<id>`, never the run stream [src/fold.ts:runStateStream]
 - Observations are keyed by tenant, world, and resource so equal resource strings in different worlds are distinct streams [src/fold.ts:observationStream]

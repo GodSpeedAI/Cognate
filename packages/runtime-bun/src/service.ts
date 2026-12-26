@@ -9,7 +9,7 @@ import { buildControlEvents, controlEnvelope, decide, execute, readParent, Refus
 import type { ActionName, GovernedResult } from "./governed-operation.ts";
 import { approvedFieldsEqual, canonicalApprovedBinding, validateAdmissionBinding, type AdmissionBinding, type ApprovedCriterionBinding, type RecordRef } from "./criterion-binding.ts";
 import { currentCallContext, startContextMetadata } from "./call-context.ts";
-import { assignmentControlStream, foldRun, isTerminal, observationStream, RUN_EXECUTE_TOPIC, RUNS, runStateStream, runStream, readThreadState, threadStateStream, toJson } from "./fold.ts";
+import { assignmentControlStream, foldRun, isTerminal, observationStream, RUN_EXECUTE_TOPIC, runTopic, RUNS, runStateStream, runStream, readThreadState, threadStateStream, toJson } from "./fold.ts";
 
 const PAGE = 500;
 
@@ -323,7 +323,7 @@ export function createService(core: Core, publicProjections: ReadonlySet<string>
             ...(assignment ? [{ collection: ASSIGNMENTS, id: `${encodeURIComponent(caller.tenant)}/${assignment.assignment_id}`, expectedVersion: 0, value: { runId } }] : []),
           ],
           outbox: [
-            { id: `${RUN_EXECUTE_TOPIC}:${runId}`, topic: RUN_EXECUTE_TOPIC, payload: { runId } },
+            { id: `${RUN_EXECUTE_TOPIC}:${runId}`, topic: runTopic(agent), payload: { runId } },
             ...core.outboxFor({ ...startedEvent, eventId: startedId, streamId: runStream(runId), recordedAt: occurredAt, streamSequence: 1 }),
             ...lifecycle.flatMap((event, i) => core.outboxFor({ ...event, streamId: runStream(runId), recordedAt: event.occurredAt, streamSequence: i + 2 })),
           ],
