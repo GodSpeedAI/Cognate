@@ -4,6 +4,8 @@ import type { DurableStore, Json, StoredEvent } from "@godspeedai/cognate-events
 import { foldState, type RunView } from "@godspeedai/cognate-runtime-api";
 
 export const RUN_EXECUTE_TOPIC = "run.execute";
+/** The lane of agents that only record (`AgentDefinition.records`). */
+export const RUN_RECORD_TOPIC = "run.record";
 export const RESUME_HANDLER = { id: "run.resume", version: "1" } as const;
 export const RUNS = "runs";
 

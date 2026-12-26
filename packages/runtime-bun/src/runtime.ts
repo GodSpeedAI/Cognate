@@ -14,7 +14,7 @@ import { withoutCallContext } from "./call-context.ts";
 import type { Core } from "./core.ts";
 import { executeOnce, type ExecutionResult, type RunExecutionOwnership } from "./executor.ts";
 import { ExecutionSlots } from "./execution-slots.ts";
-import { foldRun, isTerminal, RESUME_HANDLER, RUN_EXECUTE_TOPIC, RUNS, runStream } from "./fold.ts";
+import { foldRun, isTerminal, RESUME_HANDLER, RUN_EXECUTE_TOPIC, RUN_RECORD_TOPIC, RUNS, runStream } from "./fold.ts";
 import type { Runtime, RuntimeOptions } from "./index.ts";
 import { inspectCorrelation } from "./inspect.ts";
 import { Governor } from "./governed-operation.ts";
@@ -24,7 +24,9 @@ import { createService } from "./service.ts";
 import { RemoteOfferRegistry } from "./remote-offers.ts";
 
 const DELIVERY = { baseMs: 50, maxMs: 5_000, maxAttempts: 10 };
-const TOPICS = [RUN_EXECUTE_TOPIC, "continuation.resume"];
+/** Recordings under way at once. They are short, and most only wait for one another. */
+const RECORDINGS = 16;
+const TOPICS = [RUN_EXECUTE_TOPIC, RUN_RECORD_TOPIC, "continuation.resume"];
 /** The one runtime-owned record that enforcement is active (written at startup under required enforcement). */
 const ENFORCEMENT_COLLECTION = "runtime-enforcement";
 const ENFORCEMENT_ID = "active";
@@ -114,7 +116,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   const shutdown = new AbortController();
   const executionControllers = new Map<string, AbortController>();
   const acquireExecutionSlot = async (runId: string, view: RunView): Promise<(() => void) | undefined> => {
-    const resolveKeys = options.execution?.resourceKeys;
+    const resolveKeys = options.execution?.resourceKeys, records = core.agents.get(view.agent)?.records === true;
     const controller = new AbortController();
     const signal = controller.signal;
     executionControllers.set(runId, controller);
@@ -135,7 +137,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       if (resolveKeys) {
         // A cancelled waiter may still be in this semaphore queue. Attach a release handler now so
         // its eventual permit is returned even when the abort race lets execute() stop waiting.
-        const acquisition = eligibilitySlots.acquire([]).then((release) => {
+        const acquisition = eligibilitySlots.acquire([], records).then((release) => {
           if (closed || signal.aborted) { release(); return undefined; }
           releaseEligibility = release;
           return release;
@@ -165,7 +167,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       }
       // Keep the run controller registered until both policy and execution-slot admission finish.
       // If cancellation wins while queued, a later grant is immediately returned by this handler.
-      const acquisition = slots.acquire(keys).then((release) => {
+      const acquisition = slots.acquire(keys, records).then((release) => {
         if (closed || signal.aborted) { release(); return undefined; }
         return release;
       });
@@ -296,10 +298,9 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     handle: (record) => execute(record.runId),
   });
 
-  const runDispatcher = new OutboxDispatcher(store, {
-    topic: RUN_EXECUTE_TOPIC,
-    concurrency: capacity,
-    admission: deliveryAdmission,
+  const dispatcher = (topic: string, lane: { readonly concurrency: number; readonly admission?: typeof deliveryAdmission }) => new OutboxDispatcher(store, {
+    topic,
+    ...lane,
     backoff: DELIVERY,
     deliver: async (item) => {
       const runId = (item.payload as { runId: string }).runId;
@@ -313,6 +314,9 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       }
     },
   });
+  const runDispatcher = dispatcher(RUN_EXECUTE_TOPIC, { concurrency: capacity, admission: deliveryAdmission });
+  const fenced = Boolean(store.claimOutboxLeased && store.renewOutboxLease && store.settleOutboxLease);
+  const recordDispatcher = dispatcher(RUN_RECORD_TOPIC, { concurrency: fenced ? RECORDINGS : 1 });
 
   async function persistRecoveryIntents(): Promise<void> {
     // Reconcile only when a new recovery candidate exists. A tracked intent already has a
@@ -326,7 +330,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     }
     // Set the deadline before awaiting: a slow or failing store query must not hot-loop scans.
     nextRecoveryReconciliationAt = now + recoveryReconciliationIntervalMs;
-    const pendingItems = await store.listOutbox({ topic: RUN_EXECUTE_TOPIC, status: "pending" });
+    const pendingItems = (await Promise.all([RUN_EXECUTE_TOPIC, RUN_RECORD_TOPIC].map((topic) => store.listOutbox({ topic, status: "pending" })))).flat();
     const pendingItemIds = new Set(pendingItems.map((item) => item.id));
     for (const [runId, id] of recoveryOutboxByRun) {
       if (pendingItemIds.has(id)) pending.delete(runId);
@@ -345,7 +349,9 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       const existing = pendingRunItems.get(runId);
       const id = existing ?? `${RUN_EXECUTE_TOPIC}:recovery:${recoveryEpoch}:${++recoverySequence}:${runId}`;
       selected.set(runId, id);
-      if (!existing) intents.push({ id, topic: RUN_EXECUTE_TOPIC, payload: { runId } });
+      if (existing) continue;
+      const agent = ((await store.getRecord(RUNS, runId))?.value as { readonly agent?: string } | undefined)?.agent;
+      intents.push({ id, topic: agent !== undefined && core.agents.get(agent)?.records ? RUN_RECORD_TOPIC : RUN_EXECUTE_TOPIC, payload: { runId } });
     }
     if (intents.length > 0) await store.commit({ appends: [], outbox: intents });
     for (const [runId, id] of selected) {
@@ -410,6 +416,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     // arrival can fill a free slot while an earlier long-running delivery is still executing.
     // Rotate priority: even an empty topic briefly reserves capacity while its claim is
     // in flight. A fixed first topic could otherwise starve the other at capacity one.
+    trackDrain(recordDispatcher.drain());
     if (resumeFirst && drainResumes) {
       trackDrain(continuations.dispatchResumes());
       trackDrain(runDispatcher.drain());

@@ -106,6 +106,8 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
     if (halted) throw halted;
     if (controller.signal.aborted) halt("done");
   };
+  /** The other half of `AgentDefinition.records`: its runs take no slot, so they may not do work in their lane. */
+  const works = (what: string) => { guard(); if (agent?.records) throw new Error(`${agent.id} only records: ${what} is refused`); };
 
   const caseContext = field<Json>(meta(started), "caseContext") ?? undefined;
   // The approved criterion binding frozen on `run.started` (#214): like the case context, it rides
@@ -296,7 +298,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
     },
 
     async invoke(capability: string, input: Json, options?: { readonly version?: string; readonly authorityClaims?: Readonly<Record<string, string | number>> }): Promise<Json> {
-      guard();
+      works("a capability");
       // Refused before anything is recorded or sent: claims leave the process only in a validated shape.
       const claims = options?.authorityClaims === undefined ? undefined : assertAuthorityClaims(options.authorityClaims);
       const stepId = `invoke:${++counters.invoke}`;
@@ -439,7 +441,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
     },
 
     async waitFor(id: string, spec: WaitSpec): Promise<Json> {
-      guard();
+      works("waiting");
       const stepId = `wait:${id}`;
       const resumed = find(stepId, "run.resumed");
       if (resumed) return field(resumed.payload, "input");
@@ -586,7 +588,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
     },
 
     async invokeRemoteOffer(id: string, offerId: string, input: Json, options: { readonly expiresAt?: number } = {}): Promise<Json> {
-      guard();
+      works("a remote offer");
       const waitStep = `wait:remote:${id}`;
       // Availability is checked only before the durable selection. A replay resumes the same
       // continuation even after a browser has disconnected or its offer has expired.
