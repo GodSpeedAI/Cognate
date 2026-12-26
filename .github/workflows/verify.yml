@@ -93,6 +93,7 @@ jobs:
           CEP_REPO: ${{ github.workspace }}/.tmp/cep
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
+          (cd "$CEP_REPO/contracts/typescript" && bun install --frozen-lockfile)
           just setup-sea-forge
           just sea-forge-live
       - name: Provider and agent interoperability conformance
