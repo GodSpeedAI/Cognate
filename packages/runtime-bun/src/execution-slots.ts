@@ -20,13 +20,12 @@ export class ExecutionSlots {
     const earlier=new Set<string>();
     for(let i=0;i<this.waiting.length;){
       const item=this.waiting[i]!;
-      // Whoever finds no slot is passed by for the time being. Its keys count as taken for those behind it only when it is
-      // the keys it waits for, so that what takes no slot goes past.
-      if(!item.free && this.active>=this.capacity){i++;continue;}
       if(item.keys.some(key=>this.held.has(key) || earlier.has(key))){
         for(const key of item.keys)earlier.add(key);
         i++;continue;
       }
+      // Whoever waits only for a slot is passed by: what takes no slot does not wait for one.
+      if(!item.free && this.active>=this.capacity){i++;continue;}
       this.waiting.splice(i,1);if(!item.free)this.active++;
       for(const key of item.keys)this.held.add(key);
       let released=false;

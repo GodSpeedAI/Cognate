@@ -14,7 +14,7 @@ import { withoutCallContext } from "./call-context.ts";
 import type { Core } from "./core.ts";
 import { executeOnce, type ExecutionResult, type RunExecutionOwnership } from "./executor.ts";
 import { ExecutionSlots } from "./execution-slots.ts";
-import { foldRun, isTerminal, RESUME_HANDLER, RUN_EXECUTE_TOPIC, RUN_RECORD_TOPIC, RUNS, runStream } from "./fold.ts";
+import { foldRun, isTerminal, RESUME_HANDLER, RUN_EXECUTE_TOPIC, RUN_RECORD_TOPIC, RUNS, runTopic, runStream } from "./fold.ts";
 import type { Runtime, RuntimeOptions } from "./index.ts";
 import { inspectCorrelation } from "./inspect.ts";
 import { Governor } from "./governed-operation.ts";
@@ -53,6 +53,9 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   // Recovery can enqueue many runs at once. Bound authoritative eligibility lookups with the
   // same primitive/capacity so metadata resolution cannot fan out without limit.
   const eligibilitySlots = new ExecutionSlots(capacity);
+  // A record never waits for a working agent's lookup. Its own are bounded too: one that ignores
+  // cancellation keeps its place until it settles.
+  const recordEligibilitySlots = new ExecutionSlots(RECORDINGS);
   // Run and resume topics share one pre-claim budget. ExecutionSlots separately enforces
   // run-local/resource exclusion for every execution path.
   let admittedDeliveries = 0;
@@ -137,7 +140,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       if (resolveKeys) {
         // A cancelled waiter may still be in this semaphore queue. Attach a release handler now so
         // its eventual permit is returned even when the abort race lets execute() stop waiting.
-        const acquisition = eligibilitySlots.acquire([], records).then((release) => {
+        const acquisition = (records ? recordEligibilitySlots : eligibilitySlots).acquire([]).then((release) => {
           if (closed || signal.aborted) { release(); return undefined; }
           releaseEligibility = release;
           return release;
@@ -338,20 +341,22 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     }
     const candidates = [...pending].filter((runId) => !recoveryOutboxByRun.has(runId)).slice(0, 100);
     if (candidates.length === 0) return;
+    // By topic: an agent may have been made a recording one since its item was written.
     const pendingRunItems = new Map<string, string>();
     for (const item of pendingItems) {
       const runId = (item.payload as { runId?: unknown } | null)?.runId;
-      if (typeof runId === "string" && !pendingRunItems.has(runId)) pendingRunItems.set(runId, item.id);
+      const key = `${item.topic}:${runId}`;
+      if (typeof runId === "string" && !pendingRunItems.has(key)) pendingRunItems.set(key, item.id);
     }
     const intents: { id: string; topic: string; payload: Json }[] = [];
     const selected = new Map<string, string>();
     for (const runId of candidates) {
-      const existing = pendingRunItems.get(runId);
-      const id = existing ?? `${RUN_EXECUTE_TOPIC}:recovery:${recoveryEpoch}:${++recoverySequence}:${runId}`;
-      selected.set(runId, id);
-      if (existing) continue;
       const agent = ((await store.getRecord(RUNS, runId))?.value as { readonly agent?: string } | undefined)?.agent;
-      intents.push({ id, topic: agent !== undefined && core.agents.get(agent)?.records ? RUN_RECORD_TOPIC : RUN_EXECUTE_TOPIC, payload: { runId } });
+      const topic = runTopic(agent === undefined ? undefined : core.agents.get(agent));
+      const existing = pendingRunItems.get(`${topic}:${runId}`);
+      const id = existing ?? `${topic}:recovery:${recoveryEpoch}:${++recoverySequence}:${runId}`;
+      selected.set(runId, id);
+      if (!existing) intents.push({ id, topic, payload: { runId } });
     }
     if (intents.length > 0) await store.commit({ appends: [], outbox: intents });
     for (const [runId, id] of selected) {

@@ -6,6 +6,9 @@ import { foldState, type RunView } from "@godspeedai/cognate-runtime-api";
 export const RUN_EXECUTE_TOPIC = "run.execute";
 /** The lane of agents that only record (`AgentDefinition.records`). */
 export const RUN_RECORD_TOPIC = "run.record";
+
+/** The queue a run of `agent` is delivered through, wherever its delivery is written. */
+export const runTopic = (agent: { readonly records?: true } | undefined): string => agent?.records ? RUN_RECORD_TOPIC : RUN_EXECUTE_TOPIC;
 export const RESUME_HANDLER = { id: "run.resume", version: "1" } as const;
 export const RUNS = "runs";
 
