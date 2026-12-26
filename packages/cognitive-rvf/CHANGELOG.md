@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-cognitive-rvf-v0.31.0...cognate-cognitive-rvf-v0.32.0) (2026-12-26)
+
+
+### Miscellaneous Chores
+
+* **cognate-cognitive-rvf:** Synchronize cognate SDK packages versions
+
 ## [0.31.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-cognitive-rvf-v0.30.0...cognate-cognitive-rvf-v0.31.0) (2026-12-26)
 
 
