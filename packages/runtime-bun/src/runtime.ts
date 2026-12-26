@@ -34,6 +34,10 @@ const ENFORCEMENT_ID = "active";
 export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   const capacity=options.execution?.maxConcurrentRuns ?? 1;
   if(!Number.isInteger(capacity) || capacity<1 || capacity>64)throw new Error("execution.maxConcurrentRuns must be an integer between 1 and 64");
+  // The recording lane is outside the limit on runs, so the host says who is in it, and both sides have to agree.
+  const recorders = new Set(options.execution?.recorders ?? []), scribes = new Set(options.agents.filter((a) => a.records).map((a) => a.id));
+  for (const id of scribes) if (!recorders.has(id)) throw new Error(`${id} says it only records, but this host has not given it the recording lane (execution.recorders)`);
+  for (const id of recorders) if (!scribes.has(id)) throw new Error(`${id} is named in execution.recorders, but there is no such agent that only records`);
   if(capacity>1 && typeof options.execution?.resourceKeys!=="function")throw new Error("Concurrent execution requires an explicit execution.resourceKeys eligibility policy");
   if(capacity>1 && typeof options.store!=="string" && "store" in options.store){
     const injected=options.store.store;
