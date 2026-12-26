@@ -16,12 +16,13 @@ const target = "x86_64-unknown-linux-gnu";
 const folder = ".tmp/sea-forge";
 const mark = join(folder, "installed");
 const digest = DIGESTS[target]!;
-if (existsSync(mark) && readFileSync(mark, "utf8") === digest) {
+const name = `sea-forge-${VERSION}-${target}`;
+const server = join(folder, name, "sea-forge-server");
+if (existsSync(server) && existsSync(mark) && readFileSync(mark, "utf8") === digest) {
   console.log(`setup-sea-forge: ${VERSION} is already installed`);
   process.exit(0);
 }
 
-const name = `sea-forge-${VERSION}-${target}`;
 const url = `https://github.com/GodSpeedAI/SEA-Forge/releases/download/v${VERSION}/${name}.tar.gz`;
 console.log(`setup-sea-forge: downloading ${url}`);
 const response = await fetch(url);
@@ -37,5 +38,6 @@ writeFileSync(archive, bytes);
 const unpacked = Bun.spawnSync(["tar", "-xzf", archive, "-C", folder], { stderr: "pipe" });
 if (unpacked.exitCode !== 0) throw new Error(`setup-sea-forge: ${unpacked.stderr.toString()}`);
 rmSync(archive);
+if (!existsSync(server)) throw new Error(`setup-sea-forge: the release has no ${server}`);
 writeFileSync(mark, digest);
 console.log(`setup-sea-forge: ${VERSION} installed in ${folder} (sha256 verified)`);
