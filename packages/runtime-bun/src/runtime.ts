@@ -62,12 +62,25 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   const recordEligibilitySlots = new ExecutionSlots(RECORDINGS);
   // Run and resume topics share one pre-claim budget. ExecutionSlots separately enforces
   // run-local/resource exclusion for every execution path.
+  // Whoever is turned away is called again when a place is given back: a place may be held only to look at an empty topic,
+  // and then no commit and no settled work would wake the loop.
   let admittedDeliveries = 0;
+  let turnedAway = false;
   const deliveryAdmission = { tryAcquire(): (() => void) | undefined {
-    if (admittedDeliveries >= capacity) return undefined;
+    if (admittedDeliveries >= capacity) {
+      turnedAway = true;
+      return undefined;
+    }
     admittedDeliveries++;
     let released = false;
-    return () => { if (!released) { released = true; admittedDeliveries--; } };
+    return () => {
+      if (released) return;
+      released = true;
+      admittedDeliveries--;
+      if (!turnedAway) return;
+      turnedAway = false;
+      kick();
+    };
   } };
   const system: Principal = options.system ?? { id: "system", kind: "system" };
   const governor = new Governor(options.actions, options.policy, options.governance ?? { mode: "off" });
@@ -116,7 +129,12 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     },
     delivery: DELIVERY,
     deliveryConcurrency: capacity,
-    deliveryAdmission,
+    deliveryAdmission: { tryAcquire: () => {
+      const release = deliveryAdmission.tryAcquire();
+      // The next pass looks at resumes again, first. Turning away the runs does not ask for that, so the two cannot go on in turns.
+      if (!release) resumeDirty = true;
+      return release;
+    } },
   });
 
   let closed = false;
@@ -415,7 +433,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     await persistRecoveryIntents();
     // Resume delivery is driven by continuation commits and the safety-net cadence, not every pass.
     // An empty resume drain still holds the shared admission permit while its claim is in flight,
-    // so running it on every wake would refuse the run drain with no later wake to retry it.
+    // so running it on every wake would turn the run drain away for nothing.
     const drainResumes = resumeDirty || scanNow >= nextResumeScanAt;
     if (drainResumes) {
       resumeDirty = false;
@@ -455,6 +473,8 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       } while (again && !closed);
     })().finally(() => {
       ticking = null;
+      // A call that came after the last look at `again` and before this one must not wait for the safety net.
+      if (again) kick();
     });
   }
 

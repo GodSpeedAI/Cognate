@@ -173,9 +173,13 @@ export class OutboxDispatcher {
     const start = () => { running++; workers.push(worker().finally(() => { running--; })); };
     const worker = async (): Promise<void> => {
       while (claimedCount < batchSize) {
-        if (this.activeReservations >= concurrency) return;
+        // Admission is asked first, so that it knows of everyone it turns away.
         const releaseAdmission = this.options.admission?.tryAcquire();
         if (this.options.admission && !releaseAdmission) return;
+        if (this.activeReservations >= concurrency) {
+          releaseAdmission?.();
+          return;
+        }
         this.activeReservations++;
         let held = true;
         const release = () => {

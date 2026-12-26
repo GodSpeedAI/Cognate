@@ -43,3 +43,33 @@ test("idle ends on a slow machine too", async () => {
     await rm(folder, { recursive: true, force: true });
   }
 }, 20_000);
+
+/** One place, and a safety net that comes too late to help. */
+test("work that finds the only place taken by a look at another queue is called again", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "place-")), inner = openSqliteStore({ path: join(folder, "store.sqlite") });
+  let looking = () => {};
+  const looked = new Promise<void>((resolve) => { looking = resolve; });
+  const store = new Proxy(inner, { get(target, key) {
+    const value = Reflect.get(target, key, target) as unknown;
+    if (typeof value !== "function") return value;
+    return key === "claimOutboxLeased" ? async (options: { topic: string }) => {
+      const found = await value.call(target, options);
+      if (options.topic === "continuation.resume") { looking(); await Bun.sleep(100); }
+      return found;
+    } : value.bind(target);
+  } }) as typeof inner;
+  const runtime = await createRuntime({ store: { store }, policy: allow, actions: allow, tickMs: 60_000, execution: { maxConcurrentRuns: 1 }, agents: [{ id: "quick", version: "1.0.0", run: async () => ({}) }] });
+  try {
+    // The runs are looked at first, so this look was turned away once.
+    expect(await Promise.race([looked.then(() => "looked"), Bun.sleep(5_000)])).toBe("looked");
+    const caller = { actor: { id: "u", kind: "user" as const }, tenant: "local" };
+    const { runId } = await runtime.service.startRun(caller, { agent: "quick", input: {}, idempotencyKey: randomUUID() });
+    const status = async () => (await runtime.service.getRun(caller, { runId })).status;
+    for (let i = 0; i < 500 && (await status()) !== "completed"; i++) await Bun.sleep(10);
+    expect(await status()).toBe("completed");
+  } finally {
+    await runtime.close();
+    await inner.close();
+    await rm(folder, { recursive: true, force: true });
+  }
+}, 20_000);
