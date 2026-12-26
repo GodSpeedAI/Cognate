@@ -346,6 +346,17 @@ describe("RLM component (I1)", () => {
     return rt;
   }
 
+  /** Two things end a child whose grant was revoked, and either may be first: its own last look before the call, and the
+   *  cancellation that the revocation asks for. What the tests go on to check is that the provider was never called. */
+  async function stopped(rt: Runtime, runId: string): Promise<void> {
+    for (const deadline = Date.now() + 5_000; ; await Bun.sleep(10)) {
+      const view = await rt.service.getRun(alice, { runId });
+      if (view.status === "cancelled") return;
+      if (view.status === "failed") return void expect(view.error).toMatch(/cancelled before dispatch/);
+      if (view.status === "completed" || Date.now() > deadline) throw new Error(`run ${runId} was not stopped: ${view.status}`);
+    }
+  }
+
   async function until(rt: Runtime, runId: string, status: RunView["status"], ms = 5_000): Promise<RunView> {
     const deadline = Date.now() + ms;
     for (;;) {
@@ -1142,7 +1153,7 @@ describe("RLM component (I1)", () => {
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "late-revoke" });
     const probe = await continuation(rt, run.runId, "rlm-probe");
     const child = await childOf(rt, run.runId);
-    expect((await until(rt, child.runId, "failed")).error).toMatch(/cancelled before dispatch/);
+    await stopped(rt, child.runId);
     expect(fired).toBe(true);
     expect(provider.spawns).toBe(0);
     await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: "probe-go" });
@@ -2007,7 +2018,7 @@ describe("RLM component (I1)", () => {
     const run = await rt.service.startRun(alice, { agent: "agent.parent", input: {}, idempotencyKey: "aborted" });
     const probe = await continuation(rt, run.runId, "rlm-probe");
     const child = await childOf(rt, run.runId);
-    await until(rt, child.runId, "failed");
+    await stopped(rt, child.runId);
     expect(fired).toBe(true);
     expect((await controlOf(rt, run.runId))).toMatchObject({ dispatchIntended: true, neverInvoked: true });
     await rt.service.resolveContinuation(alice, { continuationId: probe.id, action: "resume", input: {}, idempotencyKey: "probe-go" });

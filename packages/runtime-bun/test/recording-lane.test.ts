@@ -17,10 +17,11 @@ async function busy(records: true | undefined, use: (x: { start: (agent: string,
     const what = (input as { try?: string }).try;
     if (what === "invoke") return ctx.invoke("some.capability", {});
     if (what === "wait") return ctx.waitFor("x", { type: "t", condition: { kind: "t" }, payload: null });
+    if (what === "step") return ctx.step("work", async () => "done");
     if (what === "offer") return ctx.invokeRemoteOffer("x", "offer", {});
     await ctx.emit("fact.recorded", input); return input;
   } };
-  const runtime = await createRuntime({ store: ":memory:", agents: [worker, scribe], policy, actions, execution: { maxConcurrentRuns: 1, resourceKeys: keys as never } });
+  const runtime = await createRuntime({ store: ":memory:", agents: [worker, scribe], policy, actions, execution: { maxConcurrentRuns: 1, resourceKeys: keys as never, recorders: records ? ["agent.scribe"] : [] } });
   const status = async (runId: string) => (await runtime.service.getRun(caller, { runId })).status;
   let n = 0;
   try {
@@ -57,10 +58,19 @@ test("a recording still waits for its resource key", async () => {
   }, (run) => [(run.input as { key: string }).key]);
 });
 
-test("an agent that only records gets no capability, no remote offer and no waiting", async () => {
+test("an agent that only records gets no step, no capability, no remote offer and no waiting", async () => {
   await busy(true, async ({ start, settled }) => {
-    for (const what of ["invoke", "wait", "offer"]) expect(await settled(await start("agent.scribe", { try: what }))).toBe("failed");
+    for (const what of ["step", "invoke", "wait", "offer"]) expect(await settled(await start("agent.scribe", { try: what }))).toBe("failed");
   });
+});
+
+test("the lane is the host's to give: an agent cannot take it, and a name without such an agent is a mistake", async () => {
+  const agent = (records?: true): AgentDefinition => ({ id: "agent.scribe", version: "1.0.0", ...(records ? { records } : {}), async run(input) { return input; } });
+  const open = (a: AgentDefinition, recorders?: string[]) => createRuntime({ store: ":memory:", agents: [a], policy, actions, execution: { maxConcurrentRuns: 1, ...(recorders ? { recorders } : {}) } });
+  await expect(open(agent(true))).rejects.toThrow("has not given it the recording lane");
+  await expect(open(agent(true), ["agent.other"])).rejects.toThrow("has not given it the recording lane");
+  await expect(open(agent(), ["agent.scribe"])).rejects.toThrow("no such agent that only records");
+  await (await open(agent(true), ["agent.scribe"])).close();
 });
 
 test("slots: what takes none goes past what waits for one, and keys keep their turn", async () => {
@@ -91,7 +101,7 @@ test("lookups of recordings that ignore cancellation stay bounded", async () => 
   const scribe: AgentDefinition = { id: "agent.scribe", version: "1.0.0", records: true, async run(input) { return input; } };
   const runtime = await createRuntime({
     store: ":memory:", agents: [scribe], policy, actions,
-    execution: { maxConcurrentRuns: 1, resourceKeys: async () => { open++; await new Promise<void>((go) => gates.push(go)); return []; } },
+    execution: { maxConcurrentRuns: 1, recorders: ["agent.scribe"], resourceKeys: async () => { open++; await new Promise<void>((go) => gates.push(go)); return []; } },
   });
   try {
     for (let i = 0; i < 40; i++) {
@@ -119,7 +129,7 @@ test("a run left behind is delivered through the lane its agent has now", async 
     const before = await createRuntime({ store, agents: [scribe(false, true), worker], policy, actions, execution: { maxConcurrentRuns: 1 } });
     const { runId } = await before.service.startRun(caller, { agent: "agent.scribe", input: {}, idempotencyKey: "left" });
     await started; await before.close();
-    const after = await createRuntime({ store, agents: [scribe(true, false), worker], policy, actions, execution: { maxConcurrentRuns: 1 } });
+    const after = await createRuntime({ store, agents: [scribe(true, false), worker], policy, actions, execution: { maxConcurrentRuns: 1, recorders: ["agent.scribe"] } });
     try {
       await after.service.startRun(caller, { agent: "agent.worker", input: {}, idempotencyKey: "work" });
       let status = ""; for (let i = 0; i < 100 && status !== "completed"; i++) { status = (await after.service.getRun(caller, { runId })).status; await Bun.sleep(20); }

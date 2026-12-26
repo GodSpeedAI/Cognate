@@ -268,6 +268,7 @@ async function executeRegistered(core: Core, runId: string, controller: AbortCon
     // execution model) — concurrent sibling steps racing on the same shared counters can misattribute
     // drift between them and are not supported.
     async step<T extends Json>(id: string, fn: () => T | Promise<T>): Promise<T> {
+      works("a step");
       guard();
       const stepId = `step:${id}`;
       const done = find(stepId);

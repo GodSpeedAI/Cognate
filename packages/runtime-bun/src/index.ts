@@ -114,9 +114,9 @@ export interface RuntimeOptions {
   /** Explicit single-process execution admission; defaults to serial compatibility. */
   readonly execution?: {
     readonly maxConcurrentRuns?: number;
-    /** Required above capacity one. Returning [] explicitly declares independent eligibility.
-  readonly execution?: {
-    readonly maxConcurrentRuns?: number;
+    /** The agents that may use the recording lane, by id. An agent that says `records: true` and is not named here, or is
+     * named here and does not say it, is refused at startup: the lane is the host's to give, never an agent's to take. */
+    readonly recorders?: readonly string[];
     /** Required above capacity one. Returning [] explicitly declares independent eligibility.
      * This trusted, side-effect-free policy may asynchronously resolve canonical resource identities
      * from authoritative application metadata. Its signal is aborted when the run is cancelled or the runtime closes.
