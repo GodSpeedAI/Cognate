@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.1](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.32.0...cognate-events-v0.32.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **runtime:** idle ends on slow machines, and finished work is settled although the store is busy ([#188](https://github.com/GodSpeedAI/Cognate/issues/188)) ([09f9560](https://github.com/GodSpeedAI/Cognate/commit/09f9560323a7e7c1315611344fcc0f13aeecdebd))
+
 ## [0.32.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-events-v0.31.0...cognate-events-v0.32.0) (2026-12-26)
 
 
