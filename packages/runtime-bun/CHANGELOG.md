@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.30.0...cognate-runtime-bun-v0.31.0) (2026-12-26)
+
+
+### Features
+
+* **runtime:** recordings have a lane of their own ([#184](https://github.com/GodSpeedAI/Cognate/issues/184)) ([b6c7881](https://github.com/GodSpeedAI/Cognate/commit/b6c7881c228ac55cb68446476ea57d257282140f))
+
 ## [0.30.0](https://github.com/GodSpeedAI/Cognate/compare/cognate-runtime-bun-v0.29.0...cognate-runtime-bun-v0.30.0) (2026-12-25)
 
 
