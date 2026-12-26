@@ -125,12 +125,22 @@ export class OutboxDispatcher {
         }
       }
 
-      if (fenced && lease && this.store.settleOutboxLease) {
-        const settled = await this.store.settleOutboxLease({ id: item.id, ownerId: lease.ownerId, generation: lease.generation, now: now() }, settlement);
-        return settled ? report : { lost: item.id };
+      // The work is done. A store that is busy for a moment must not leave it claimed until the lease runs out: nobody could
+      // take it before that, and nothing would say so. To settle twice changes nothing. Two thirds of the lease are left here.
+      const giveUpAt = performance.now() + (this.options.leaseMs ?? 30_000) / 3;
+      for (let wait = 5; ; wait = Math.min(wait * 2, 500)) {
+        try {
+          if (fenced && lease && this.store.settleOutboxLease) {
+            const settled = await this.store.settleOutboxLease({ id: item.id, ownerId: lease.ownerId, generation: lease.generation, now: now() }, settlement);
+            return settled ? report : { lost: item.id };
+          }
+          await this.store.settleOutbox(item.id, settlement);
+          return report;
+        } catch (error) {
+          if (performance.now() + wait >= giveUpAt) throw error;
+          await new Promise((resolve) => setTimeout(resolve, wait));
+        }
       }
-      await this.store.settleOutbox(item.id, settlement);
-      return report;
     };
 
     // Each worker reserves before awaiting the store. Overlapping drains therefore share

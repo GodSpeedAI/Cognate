@@ -28,6 +28,25 @@ for (const storeCase of storeCases) {
       expect((await store.listOutbox({ status: "delivered" })).map((i) => i.receipt)).toEqual([{ accepted: "m1" }, { accepted: "m2" }]);
     });
 
+    test("work that is done is settled although the store fails for a moment, and is not done again", async () => {
+      const { store } = await open();
+      await intents(store, "m1", "m2");
+      let failures = 0, delivered = 0;
+      const busy = new Proxy(store, { get(target, key) {
+        const value = Reflect.get(target, key, target) as unknown;
+        if (key !== "settleOutboxLease" && key !== "settleOutbox") return typeof value === "function" ? value.bind(target) : value;
+        return value && (async (...given: unknown[]) => { if (failures++ < 2) throw new Error("busy"); return (value as (...a: unknown[]) => unknown).apply(target, given); });
+      } }) as DurableStore;
+      const dispatcher = new OutboxDispatcher(busy, { topic: "mail", backoff: { baseMs: 10, maxMs: 100, maxAttempts: 3 }, deliver: async () => { delivered++; return null; } });
+      expect(await dispatcher.drain()).toEqual({ delivered: ["m1", "m2"], retried: [], poisoned: [] });
+      expect([failures, delivered]).toEqual([4, 2]);
+      // One that does not recover is reported, well before the lease is over.
+      await intents(store, "m3");
+      failures = -Infinity;
+      const broken = new Proxy(busy, { get: (target, key) => (key === "settleOutboxLease" || key === "settleOutbox" ? async () => { throw new Error("gone"); } : Reflect.get(target, key, target)) }) as DurableStore;
+      await expect(new OutboxDispatcher(broken, { topic: "mail", leaseMs: 150, backoff: { baseMs: 10, maxMs: 100, maxAttempts: 3 }, deliver: async () => null }).drain()).rejects.toThrow("gone");
+    });
+
     test("retains serial delivery with an older adapter that lacks fenced methods", async () => {
       const { store } = await open();
       await intents(store, "legacy");

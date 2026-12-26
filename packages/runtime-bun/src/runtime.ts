@@ -701,21 +701,26 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     approvalTimer = setInterval(() => void pollApprovals().catch(() => {}), options.governance.approvalPollMs);
   }
 
-  async function quiescent(): Promise<boolean> {
-    if (ticking || pending.size > 0 || chains.size > 0 || deliveries.size>0) return false;
+  /** What is still to be done, or undefined when nothing is. */
+  async function unfinished(): Promise<string | undefined> {
+    if (ticking) return "a pass over the queue";
+    if (pending.size > 0) return `runs to take up again: ${[...pending].join(", ")}`;
+    if (chains.size > 0) return `runs: ${[...chains.keys()].join(", ")}`;
+    if (deliveries.size > 0) return `${deliveries.size} deliveries`;
     const now = Date.now();
     for (const topic of TOPICS) {
       const items = await store.listOutbox({ topic, status: "pending" });
       // Items waiting out a retry backoff do not count as queued work.
-      if (items.some((item) => item.availableAt <= now || item.lastError === null)) return false;
+      const queued = items.filter((item) => item.availableAt <= now || item.lastError === null);
+      if (queued.length > 0) return `queued in ${topic}: ${queued.map((item) => (item.availableAt > now ? `${item.id} (claimed for ${item.availableAt - now} ms more)` : item.id)).join(", ")}`;
     }
     for (const name of names) {
       const checkpoint = await store.getProjection(name);
       if (checkpoint?.status === "error") continue;
       const behind = await store.readAll({ afterPosition: checkpoint?.position ?? 0, limit: 1 });
-      if (behind.length > 0) return false;
+      if (behind.length > 0) return `the view ${name}, at ${checkpoint?.position ?? 0}`;
     }
-    return true;
+    return undefined;
   }
 
   const built = createService(core, new Set((options.projections ?? []).filter((p) => p.public).map((p) => p.projection.name)));
@@ -746,8 +751,9 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       const deadline = Date.now() + timeoutMs;
       for (;;) {
         // Two consecutive quiet observations, so work kicked off between checks is not missed.
-        if ((await quiescent()) && (await Bun.sleep(1), await quiescent())) return;
-        if (Date.now() > deadline) throw new Error(`runtime-bun: idle() timed out after ${timeoutMs}ms`);
+        const left = (await unfinished()) ?? (await Bun.sleep(1), await unfinished());
+        if (left === undefined) return;
+        if (Date.now() > deadline) throw new Error(`runtime-bun: idle() timed out after ${timeoutMs}ms, waiting for ${left}`);
         kick();
         await Bun.sleep(2);
       }
