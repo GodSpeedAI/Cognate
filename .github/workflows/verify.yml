@@ -72,12 +72,29 @@ jobs:
           just db-setup
           just db-up
       # The regression baseline: substrate check, typecheck, gate-runner tests and
-      # every gate claimed implemented. Live gates that need a real SEA-Forge,
-      # sshd or WSL stay out of CI and are run locally (`just sea-forge-live`).
+      # every gate claimed implemented. Live gates that need sshd or WSL stay out
+      # of CI and are run locally.
       - name: just verify
         run: |
           export PATH="$HOME/.cargo/bin:$PWD/.tmp/realitytrace/bin:$PATH"
           just verify
+      # One piece of work through all five real programs: DomainForge, SEA-Forge,
+      # RealityTrace, CEP and Cognate, and what happens once authority is withdrawn.
+      - name: Check out CEP
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: GodSpeedAI/canonical-evaluation-protocol
+          ref: 96c298bfb15b4caca6f3dda7cee76e1d0c2fa89b
+          path: .tmp/cep
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: just sea-forge-live
+        env:
+          CEP_REPO: ${{ github.workspace }}/.tmp/cep
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          just setup-sea-forge
+          just sea-forge-live
       - name: Provider and agent interoperability conformance
         run: |
           bun test packages/hook-interoperability packages/agent-discovery packages/provider-auth packages/provider-openai-responses packages/provider-anthropic-compatible packages/provider-typesafe packages/provider-wire packages/provider-openai-oauth
