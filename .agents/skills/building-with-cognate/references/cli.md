@@ -1,33 +1,47 @@
 # Cognate CLI
 
-This file is the only place in the skill that says how the Cognate CLI is installed and invoked. Everything else says `cognate <command>`. When the CLI's distribution changes, update this file only.
+This file is the only place in the skill that says how the Cognate CLI is installed and invoked.
+Everything else says `cognate <command>`. Source: `packages/cli/src/bin.ts` and `index.ts`.
 
-## Distribution mode
+## Install
 
-**Current mode: published.** The CLI ships as the [`@godspeedai/cognate-cli`](https://www.npmjs.com/package/@godspeedai/cognate-cli) npm package (current line: 0.8.x). All SDK packages publish under the `@godspeedai/cognate-*` convention ([ADR-0012](../../../docs/decisions/ADR-0012-cognate-package-naming.md)).
-
-| Setting | Registry (current) | Local checkout (`--source`, DEBT-016) |
-| --- | --- | --- |
-| `cognate` means | `bunx @godspeedai/cognate-cli` (or `cognate` after `bun add -g @godspeedai/cognate-cli`) | same |
-| `create` package source | npm registry, pinned to the CLI's version — no checkout needed | `--source $COGNATE_CHECKOUT` vendors the profile's packages from a Cognate checkout and pins them with `file:` tarballs (unreleased local changes only) |
-| Upgrade the app | `bun update @godspeedai/*` | re-run `create` against the newer checkout, or re-vendor |
-
-Pin the minor line in scripts (`bunx @godspeedai/cognate-cli@0.8`) so generated apps stay reproducible.
+The CLI is the npm package
+[`@godspeedai/cognate-cli`](https://www.npmjs.com/package/@godspeedai/cognate-cli); it needs Bun.
+`cognate` means `bunx @godspeedai/cognate-cli`, or the binary after
+`bun add -g @godspeedai/cognate-cli`. Pin a version in scripts
+(`bunx @godspeedai/cognate-cli@<version>`) so generated apps stay reproducible.
 
 ## Commands
 
-Verify the live usage string with `cognate` (no arguments) before relying on this list; the same text ships in the installed package's `src/bin.ts`.
-
 ```bash
-# Generate a starter app. The profile is copilot or harness; --with adds optional adapters (comma-separated).
-cognate create <dir> --profile copilot|harness [--source "$COGNATE_CHECKOUT"] [--with a,b]   # registry by default; --source vendors a checkout
-
-# Run the app: runtime + Connect + AG-UI + UI server.
+cognate create <dir> --profile copilot|harness [--source <checkout>] [--with a,b]
 cognate dev [--port N]
 ```
 
-The starter's `domain/` directory holds the app's `.sea` files. `cognate dev` loads them with `loadSemanticProjection`, so put the validated interaction model there (or have `domain/` reference `.sea/interaction/`) rather than keeping a second copy.
+Running `cognate` with no command prints the usage string.
 
-## Registry mode is current (0.8.0)
+`create`:
 
-`create` resolves the profile's packages from npm, pinned to the CLI version, and needs no checkout (DEBT-016, closed). `--source` survives only for unreleased local changes. Verify with `cognate create /tmp/x --profile copilot` (no flags), then `cognate dev` in `/tmp/x` and confirm the UI serves.
+- `--profile` is required.
+- Without `--source`, `@godspeedai/cognate-*` dependencies come from npm, pinned to the CLI's own
+  version. With `--source`, packages are packed from that checkout into `.cognate/vendor/` and
+  pinned with `file:` dependencies (for unreleased changes).
+- `--with` currently wires up nothing: every name is reported as `unsupported`.
+
+`dev` runs in the app directory (default port 3000, bound to 127.0.0.1):
+
+- reads `cognate.config.ts` (`profile`, `instructions?`,
+  `semanticWorld?: { entry, name, registryContentHash? }`);
+- loads `domain/**/*.sea`. With more than one file you must set `semanticWorld`
+  (`entry` is a path such as `domain/organization.sea`);
+- keeps state in `.cognate/app.sqlite`;
+- serves `GET /health`, Connect at `/cognate.v1.RuntimeService/*`, and for `copilot` also
+  `POST /agui` and a chat UI at `/` (`harness` serves health JSON there);
+- uses a scripted local model provider and a development-only authenticator. Neither is for
+  production.
+
+Both profiles are agent loops. For an application with no agent or model, skip the CLI and call
+`createRuntime` yourself (`cognate-api.md` §2).
+
+Put the validated interaction model in `domain/` (or import it from there) rather than keeping a
+second, diverging copy.
