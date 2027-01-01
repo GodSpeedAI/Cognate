@@ -122,7 +122,7 @@ const context: Record<keyof RunContext, string> = {
   correlationId: "constant",
   actor: "constant",
   signal: "aborted on cancellation",
-  step: "record a nondeterministic unit once",
+  step: "record a nondeterministic unit's result once; the callback is at-least-once",
   emit: "record a run fact; run.*, assignment.* and observation.* are reserved",
   invoke: "call a capability through policy; recorded",
   artifact: "durable artifact, returns its id",
@@ -162,11 +162,17 @@ export const agent: AgentDefinition = {
 };
 ```
 
+`step` replays a recorded result, but a crash after the callback and before that record runs the
+callback again. Give an external effect inside it an idempotent target, or send it through
+`CommitmentService`.
+
 A failed `invoke` throws `InvocationFailedError`; a cancelled or expired wait throws
 `ContinuationClosedError`.
 
-Subagents need the harness profile (`createHarness` starts the watcher that completes the wait;
-`profiles/harness/src/index.ts`):
+`spawnSubagent` needs `subagent.start` mounted and a watcher that completes the wait. `createHarness`
+does both. A hand-composed `createRuntime` app calls
+`runtime.kernel.mount(subagentStartComponent(runtime))` and `watchSubagentCompletions(runtime, caller)`,
+both from `@godspeedai/cognate-profile-harness` (`profiles/harness/src/index.ts`). With the harness:
 
 ```ts
 import { createHarness, LOCAL_OPERATOR, spawnSubagent } from "@godspeedai/cognate-profile-harness";
@@ -180,7 +186,13 @@ const parent: AgentDefinition = {
 const child: AgentDefinition = { id: "agent.child", version: "1.0.0", run: async (input) => input };
 
 const harness = await createHarness({ store: ":memory:", agents: [parent, child] });
-await harness.runtime.service.startRun(LOCAL_OPERATOR, { agent: "agent.parent", input: {}, idempotencyKey: "k1" });
+const { runId } = await harness.runtime.service.startRun(LOCAL_OPERATOR, { agent: "agent.parent", input: {}, idempotencyKey: "k1" });
+// `startRun` returns while the run is still going; closing now would stop the watcher.
+let view = await harness.runtime.service.getRun(LOCAL_OPERATOR, { runId });
+while (view.status === "running" || view.status === "waiting") {
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  view = await harness.runtime.service.getRun(LOCAL_OPERATOR, { runId });
+}
 await harness.close();
 ```
 

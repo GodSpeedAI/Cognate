@@ -32,8 +32,9 @@ Running `cognate` with no command prints the usage string.
 
 - reads `cognate.config.ts` (`profile`, `instructions?`,
   `semanticWorld?: { entry, name, registryContentHash? }`);
-- loads `domain/**/*.sea`. With more than one file you must set `semanticWorld`
-  (`entry` is a path such as `domain/organization.sea`);
+- reads `domain/**/*.sea`. With more than one file you must set `semanticWorld`
+  (`entry` is a path such as `domain/organization.sea`). Only `entry` and what it imports, directly
+  or indirectly, is in the world; any other file is left out without an error;
 - keeps state in `.cognate/app.sqlite`;
 - serves `GET /health`, Connect at `/cognate.v1.RuntimeService/*`, and for `copilot` also
   `POST /agui` and a chat UI at `/` (`harness` serves health JSON there);

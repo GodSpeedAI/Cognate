@@ -19,7 +19,9 @@ for await (const doc of new Bun.Glob("**/*.md").scan({ cwd: skill })) {
     const [, indent, marker, language] = fence;
     const start = i + 1;
     let end = start;
-    while (end < lines.length && !lines[end]!.trim().startsWith(marker!)) end += 1;
+    // CommonMark: the closing fence repeats the opening character, is at least as long, and carries no text.
+    const closing = new RegExp(`^\\s*${marker![0]}{${marker!.length},}\\s*$`);
+    while (end < lines.length && !closing.test(lines[end]!)) end += 1;
     if (end === lines.length) throw new Error(`${doc}:${i + 1}: unterminated fence`);
     const name = `${doc.replaceAll("/", "-").replace(/\.md$/, "")}-${start}.${language === "tsx" ? "tsx" : "ts"}`;
     const body = lines.slice(start, end).map((line) => line.slice(indent!.length));
