@@ -1,11 +1,13 @@
 ---
 name: building-with-cognate
-description: Model-first software engineering on the Cognate framework (Bun/TypeScript semantic application substrate). Use when building, extending, reconstructing, or reviewing an application, agent, capability, UI, or protocol surface on Cognate — for example "build X with Cognate", recreating an existing product on Cognate, adding agents/capabilities/shared state/human approval/AG-UI/Connect/MCP/A2A surfaces, or checking an implementation against its domain model. Derives an Interaction Domain Model in DomainForge `.sea` first (via the deriving-interaction-domain-models and domainforge-sea skills), then realises each canonical journey with Cognate runtime, capability, state, artifact, and evidence constructs, with tests traced back to the model.
+description: Model-first software engineering on the Cognate framework (Bun/TypeScript semantic application substrate). Use when building, extending, reconstructing, or reviewing an application (with or without any agent or LLM), agent, capability, UI, or protocol surface on Cognate — for example "build X with Cognate", recreating an existing product on Cognate, adding agents/capabilities/shared state/human approval/AG-UI/Connect/MCP/A2A surfaces, or checking an implementation against its domain model. Derives an Interaction Domain Model in DomainForge `.sea` first (via the deriving-interaction-domain-models and domainforge-sea skills), then realises each canonical journey with Cognate runtime, capability, state, artifact, and evidence constructs, with tests traced back to the model.
 ---
 
 # Building with Cognate
 
-Build software as: **validated interaction model → explicit bindings → deterministic agents and capabilities → journey tests → recorded evidence**. The `.sea` model owns domain meaning; Cognate owns execution and durable truth. Never let routes, screens, or the source product's code structure define the domain.
+Build software as: **validated interaction model → explicit bindings → capabilities and deterministic programs → journey tests → recorded evidence**. The `.sea` model owns domain meaning; Cognate owns execution and durable truth. Never let routes, screens, or the source product's code structure define the domain.
+
+Cognate is not only for agents. An application may have no agent loop and no model: capabilities called through `RuntimeService.invoke`, and durable workflows with approvals, state, artifacts and projections. An `AgentDefinition` is just a durable, deterministic program. See `references/cognate-api.md` §2.
 
 ## Required companion skills
 
@@ -18,18 +20,17 @@ Invoke the Cognate CLI only as `cognate <command>`. Resolve what `cognate` means
 
 ## References (load as needed)
 
-- [references/cli.md](references/cli.md): how to install and invoke `cognate` (`create`, `dev`) in the current distribution mode, and where the starter's `domain/` `.sea` files go.
+- [references/cli.md](references/cli.md): installing and invoking `cognate` (`create`, `dev`).
+- [references/cognate-api.md](references/cognate-api.md): application with no agent, `RunContext`, components and policy, `createRuntime`, `RuntimeService`, client and React, protocols, projections, testing, pitfalls. Read before writing Cognate code.
+- [references/idm-to-cognate.md](references/idm-to-cognate.md): how `.sea` is consumed, the IDM-to-Cognate mapping, traceability. Read before step 3.
 
-- [references/cognate-api.md](references/cognate-api.md): package map, import paths, agent/RunContext, RuntimeService, capabilities, shared state, client/React, protocol surfaces, stores, testing, pitfalls. Read before writing Cognate code.
-- [references/idm-to-cognate.md](references/idm-to-cognate.md): how `@godspeedai/domainforge` consumes `.sea`, the IDM-concept → Cognate-construct mapping, and traceability rules. Read before step 3.
-
-Inside the Cognate repo, `docs/documentation-map.md` routes to deeper docs, and `examples/` holds runnable idiomatic code; prefer copying an example's shape over inventing one. If the code and a reference disagree, trust the code.
+Inside the Cognate repo, `docs/documentation-map.md` routes to deeper docs and `examples/` holds runnable code; prefer copying an example's shape over inventing one. If the code and a reference disagree, trust the code. This copy in the Cognate repository is canonical; its TypeScript examples are typechecked by `bun run typecheck`.
 
 ## Workflow
 
 ### 1. Plan in tranches
 
-Before coding, write a plan that decomposes the work into tranches. Each tranche is a vertical slice that covers one or more canonical journeys end to end: model, agent and capabilities, surface, and test. Order the tranches by dependency and risk. The first tranche proves the thinnest complete journey. Record the plan where the host repository keeps plans; a Cognate checkout uses `.agents/plans/`.
+Before coding, write a plan that decomposes the work into tranches. Each tranche is a vertical slice that covers one or more canonical journeys end to end: model, capabilities and programs, surface, and test. Order the tranches by dependency and risk. The first tranche proves the thinnest complete journey. Record the plan where the host repository keeps plans; a Cognate checkout uses `.agents/plans/`.
 
 ### 2. Model the domain (IDM in `.sea`)
 
@@ -37,15 +38,15 @@ Run the deriving-interaction-domain-models workflow over the available evidence,
 
 ### 3. Scaffold, project, and bind
 
-For a new app, generate a starter with `cognate create` using the profile closest to the product (see `cli.md`), and place the validated model where the starter loads `.sea` from. Load the model with `@godspeedai/domainforge` (`loadSemanticProjection`), and treat the resulting semantic objects as read-only. Nothing becomes a capability implicitly. Bind semantic IDs to capability contracts explicitly with `bindCapabilities`, and record every binding in the handoff so names stay traceable. Use the mapping in `idm-to-cognate.md` to decide what each IDM element becomes. With the installed DomainForge 0.19.0 binding, Entity, Resource, Flow, Role, Relation, the programmatic ResourceInstance collection, SEA entity instances, policies, metrics, patterns, concept changes, dimensions, units, mappings, and projections all reach the projection as read-only objects (DEBT-003 closed). Policies remain read-only referenced constraints: Cognate does not evaluate them or turn them into capabilities or permissions. Hand-implement any runtime checks the app needs, and name them after their `.sea` declarations.
+For a new agent app, generate a starter with `cognate create` using the profile closest to the product (see `cli.md`); for an app without a model, compose `createRuntime` directly. Put the validated model where the app loads `.sea` from. Load it with `loadSemanticProjection` (or `loadSemanticWorld` for multiple modules) from `@godspeedai/cognate-domainforge`, and treat the semantic objects as read-only. Nothing becomes a capability implicitly: bind semantic IDs with `bindCapabilities` and record every binding in the handoff. Policies stay read-only referenced constraints; Cognate does not evaluate them or turn them into permissions. Hand-implement the runtime checks the app needs and name them after their `.sea` declarations.
 
 ### 4. Implement journey by journey
 
 For each canonical journey in the current tranche:
 
-- **Actors and roles:** map them to principals and authorization. The default is no authority. Grant it explicitly, and check it at invocation.
-- **Intentions and journeys:** map them to agent runs. Keep agent code deterministic. Put all I/O, time, randomness, and model calls in recorded steps or capabilities, so replay reproduces the run.
-- **Capabilities and actions:** map them to capability contracts plus providers. Eligibility rules express policy and authority. The ranker only orders the providers that are already eligible.
+- **Actors and roles:** map them to principals and authorization. The default is no authority. Grant it explicitly in the kernel `policy` and the `actions` policy.
+- **Intentions and journeys:** map them to runs of an `AgentDefinition` (a model is optional). Keep that code deterministic. Put all I/O, time, randomness, and model calls in recorded steps or capabilities, so replay reproduces the run.
+- **Capabilities and actions:** map them to capability contracts plus providers. Policy decides authority at invocation; eligibility rules filter providers; a ranker only orders the eligible ones.
 - **State transitions:** map them to events and shared state. Use `state.changed` snapshots or patches, and `updateState` with idempotency keys and `expectedVersion`.
 - **Artifacts:** map them to artifacts. **Human decisions and approval gates:** map them to continuations.
 - **Outcomes, evidence, and settlement:** map them to emitted events, projections, and RealityTrace records. Carry correlation IDs through all of them.

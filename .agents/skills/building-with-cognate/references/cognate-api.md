@@ -1,432 +1,529 @@
-# Cognate API Reference (for application developers)
+# Cognate API reference (for application developers)
 
-Dense, code-verified reference for building an application ON Cognate. Every name below exists in
-the cited source file; where docs and code disagreed, code wins (noted inline). CLI install/invoke
-details live only in `cli.md` — this file just says `cognate create` / `cognate dev`.
+Read from source. Paths are relative to the Cognate repository: `packages/<name>/src/` is npm
+`@godspeedai/cognate-<name>`, and `profiles/<name>/src/` is `@godspeedai/cognate-profile-<name>`.
+Installed packages ship the same files under `node_modules/@godspeedai/cognate-<name>/src/`. If a
+reference and the source disagree, the source wins.
 
-**Reading source citations:** paths like `@godspeedai/cognate-runtime-api/src/types.ts` point into
-the *installed* npm package (published as `@godspeedai/cognate-*`, [ADR-0012](../../../docs/decisions/ADR-0012-cognate-package-naming.md)) —
-look in `node_modules/@godspeedai/cognate-runtime-api/src/types.ts`, or on npm for the versioned
-package page. No Cognate checkout is needed; the same files ship inside every published tarball.
-
-**`docs/*.md` links** point into the Cognate repository's documentation tree (private repo):
-they are supplementary; this file plus the npm package READMEs carry the operational content.
-
-## Contents
-
-1. Mental model (10 lines)
-2. Starting an app
-3. Defining agents: `AgentDefinition`, `RunContext`
-4. Capabilities: `Component`, contracts, policy
-5. `RuntimeService` methods
-6. Capability selection: eligibility, ranking, UCB1
-7. Shared state
-8. Client (`@godspeedai/cognate-client`) and React hooks
-9. AG-UI, Connect, MCP, A2A
-10. Stores: memory vs sqlite
-11. Projections
-12. Artifacts
-13. RealityTrace evidence (optional)
-14. Testing
-15. Pitfalls
-
----
+Every `ts` block here is typechecked against the workspace packages
+(`scripts/check-skill-examples.ts`, part of `bun run typecheck`). The `Record<keyof X, string>`
+blocks are member tables: they stop compiling when a member is added or removed.
 
 ## 1. Mental model
 
-An append-only event log (SQLite, one writer process) is the only truth; every run status, UI
-view, and cognitive index is a fold/projection over it — delete a projection and rebuild it, lose
-nothing. A **run** is the durable execution of one `AgentDefinition`; it is not a coroutine. Every
-re-entry (after suspend, crash, or retry) re-reads the run's stream from position 0 and re-executes
-the agent function from the top. Each `RunContext` call (`step`, `emit`, `invoke`, `artifact`,
-`waitFor`, `recall`, `state`) is keyed by a deterministic step id (`invoke:1`, `wait:approve`,
-`state:cart`); if a recorded result exists, it is returned instead of redoing the work. **Rule for
-agent authors: anything non-deterministic (clock, `Math.random()`, model output) must go through
-one of those calls — never call it bare.** A `Component` declares an id, `requires`, `provides`
-(capability contracts), and `activate`; mounting it produces a live **fiber** owning its effects,
-unwound in reverse on unload. Eligibility (`isCompatible`: same capability id, compatible semver,
-matching required attributes) is deterministic and separate from authorization (`Policy`,
-default-deny, checked at invocation time) and from ranking (adaptive, can narrow the eligible set,
-never widen it). Unfinished work is a durable `Continuation`, not an in-memory promise — human
-approval is one specialization of it, not a separate mechanism. `correlationId` threads a whole
-causal chain (AG-UI uses `agui-thread:<id>`, harness sessions use `session:<id>`); pass one
-explicitly when an app-level concept (a thread, a ticket) should tie multiple runs together.
-Source: `docs/mental-model.md`, `docs/concepts.md`.
+The durable event log is the truth; run status, UI views and cognitive indexes are derived from it.
+A **run** is the durable execution of one `AgentDefinition`. On every re-entry (resume, crash,
+retry) the function runs again from the top, and each `RunContext` call returns its recorded result
+instead of repeating the work. So clocks, randomness, I/O and model output must go through a
+`RunContext` call.
 
-## 2. Starting an app
+**No model or agent loop is required.** `AgentDefinition` is a durable, deterministic program, not
+necessarily an LLM agent. Model providers are ordinary optional capabilities
+(`packages/capabilities/src/model.ts`), and `packages/runtime-bun` depends on no provider package.
+An application can be:
 
-CLI usage (`cognate create`, `cognate dev`, flags, distribution mode) is documented once, in
-`cli.md` — read that before scaffolding anything. Do not duplicate its install steps here.
+- capabilities only (`agents: []`, call `runtime.service.invoke`),
+- durable workflows with approvals and no model,
+- or LLM agents (the `copilot` and `harness` profiles).
 
-What matters for application code:
-
-- A generated app has `cognate.config.ts` (`export default { profile: "copilot" | "harness",
-  instructions?: string }`) and a `domain/*.sea` directory. `cognate dev` parses `domain/*.sea`
-  through the DomainForge adapter (§13, `idm-to-cognate.md`) before serving anything.
-- State persists at `.cognate/app.sqlite`. Routes: `GET /health`, Connect `RuntimeService` at
-  `/cognate.v1.RuntimeService/*`, `POST /agui` (copilot only), `GET /` (Astryx chat shell for
-  copilot, health JSON for harness). Source: the generated app itself and the installed
-  `@godspeedai/cognate-cli` (`src/index.ts`).
-- To compose a runtime by hand instead of through a profile, call `createRuntime(options)` from
-  `@godspeedai/cognate-runtime-bun` directly — see §3's worked example and the [`@godspeedai/cognate`](https://www.npmjs.com/package/@godspeedai/cognate) umbrella package's README.
-
-## 3. Defining agents: `AgentDefinition`, `RunContext`
+## 2. An application with no agent or LLM
 
 ```ts
-// @godspeedai/cognate-runtime-api/src/types.ts
-interface AgentDefinition {
-  readonly id: string;        // the capability id, e.g. "agent.refund"
-  readonly version: string;
-  run(input: Json, context: RunContext): Promise<Json>;
-}
-```
-
-`RunContext` members (`@godspeedai/cognate-runtime-api/src/types.ts`; replay behavior in
-`docs/reference/runtime-service-and-agents.md`):
-
-| Member | Records | Replay behavior |
-|---|---|---|
-| `runId`, `agent`, `tenant`, `scopeId`, `correlationId`, `actor` | — | constants |
-| `signal` | — | aborted on cancellation; the only non-durable member |
-| `step<T>(id, fn)` | `run.step.completed` under `step:<id>` | returns recorded result |
-| `emit(eventType, payload)` | that event under `emit:<n>` | skipped on replay |
-| `invoke(capability, input, { version? })` | `run.invocation` under `invoke:<n>` | returns recorded result, or throws `InvocationFailedError` |
-| `artifact(input)` | `run.artifact` under `artifact:<n>` | returns recorded artifact id |
-| `waitFor(id, spec)` | `run.waiting` → `run.resumed`/`run.wait.closed` under `wait:<id>` | returns resume input, or throws `ContinuationClosedError` |
-| `recall(id, { text, k })` | `run.recall` under `recall:<id>` | returns recorded result |
-| `state(id)` | `run.step.completed` under `state:<id>` | returns value read at that point |
-
-`emit` rejects an `eventType` starting with `run.` (reserved for the runtime).
-
-Minimal worked example (adapted from `docs/tutorials/run-your-first-agent.md`,
-`examples/shared-state/index.ts`):
-
-```ts
+import { allowCapabilities, type CapabilityContract, type Component } from "@godspeedai/cognate-kernel-api";
 import type { AgentDefinition } from "@godspeedai/cognate-runtime-api";
-import type { CapabilityContract, Component } from "@godspeedai/cognate-kernel-api";
-import { createRuntime } from "@godspeedai/cognate-runtime-bun";
 import { createClient } from "@godspeedai/cognate-client";
-import { allowCapabilities } from "@godspeedai/cognate-kernel-api";
+import { createRuntime } from "@godspeedai/cognate-runtime-bun";
 
-const contract: CapabilityContract = { id: "billing.quote", version: "1.0.0", attributes: { currency: "usd" } };
-const billingQuote: Component = {
-  id: "billing", version: "1.0.0", provides: [contract],
+const rate: CapabilityContract = { id: "tax.rate", version: "1.0.0" };
+const quote: CapabilityContract = { id: "billing.quote", version: "1.0.0", attributes: { currency: "usd" } };
+
+const tax: Component = {
+  id: "tax",
+  provides: [rate],
   activate(fiber) {
-    fiber.provide(contract, async (input, ctx) => {
+    fiber.provide(rate, () => ({ rate: 0.2 }));
+  },
+};
+
+const billing: Component = {
+  id: "billing",
+  requires: { tax: { capability: "tax.rate", version: "1.0.0" } }, // a record keyed by dependency name
+  provides: [quote],
+  activate(fiber) {
+    fiber.provide(quote, async (input, context) => {
+      const result = await fiber.dependencies.tax!.invoke({}, context);
+      if (!result.ok) throw new Error(`tax unavailable: ${result.failure.kind}`);
       const { amount } = input as { amount: number };
-      if (amount <= 0) throw new Error("amount must be positive"); // -> InvocationFailure{kind:"failed"}
-      return { total: Math.round(amount * 1.2), currency: "usd", by: ctx.actor.id };
+      const { rate } = result.value as { rate: number };
+      return { total: amount * (1 + rate) };
     });
   },
 };
 
-const refundAgent: AgentDefinition = {
-  id: "agent.refund", version: "1.0.0",
+// A durable workflow with a human decision. No model anywhere.
+const refund: AgentDefinition = {
+  id: "workflow.refund",
+  version: "1.0.0",
   async run(input, ctx) {
-    await ctx.emit("message.delta", { text: "Looking into your refund…\n" });
-    const amount = (input as { amount: number }).amount;
-    const quote = (await ctx.invoke("billing.quote", { orderId: 7, amount })) as { total: number };
-    const ticket = await ctx.step("ticket", () => `REF-${Math.floor(Math.random() * 1e6)}`); // non-determinism boxed
-    return { ticket, total: quote.total };
+    const { amount } = input as { amount: number };
+    const priced = (await ctx.invoke("billing.quote", { amount })) as { total: number };
+    const decision = (await ctx.waitFor("approve", {
+      type: "refund-approval",
+      condition: { kind: "human_approval" },
+      payload: { total: priced.total },
+    })) as { approved: boolean };
+    return { approved: decision.approved, total: priced.total };
   },
 };
 
 const runtime = await createRuntime({
-  store: "./app.sqlite",
-  policy: allowCapabilities("app", ["billing.quote"]),
-  actions: { authorize: () => ({ allow: true, reason: "local" }) },
-  agents: [refundAgent],
-  components: [billingQuote],
+  store: ":memory:", // use a file path, e.g. "./app.sqlite", to keep state
+  policy: allowCapabilities("app", ["billing.quote", "tax.rate"]),
+  actions: { authorize: () => ({ allow: true, reason: "local development only" }) },
+  agents: [refund],
+  components: [tax, billing],
 });
-const client = createClient({ service: runtime.service, caller: { actor: { id: "alice", kind: "user" }, tenant: "tenant-a" } });
-const { runId } = await client.startRun("agent.refund", { amount: 100 });
+const caller = { actor: { id: "alice", kind: "user" }, tenant: "tenant-a" } as const;
+const client = createClient({ service: runtime.service, caller });
+
+const direct = await client.invoke("billing.quote", { amount: 100 }); // no run, no run events
+const { runId } = await client.startRun("workflow.refund", { amount: 100 });
+await runtime.idle();
+const [open] = await runtime.service.listContinuations(caller, { runId, status: "OPEN" });
+if (open) await client.resolveContinuation(open.id, "resume", { approved: true });
+await runtime.idle();
+console.log(direct, (await runtime.service.getRun(caller, { runId })).status);
+await client.close();
+await runtime.close();
 ```
 
-Human approval and continuations (`docs/tutorials/human-in-the-loop.md`):
+The `ui-astryx` `Approvals` component lists continuations whose condition kind is `human_approval`
+or whose type contains `approval`, and resolves them with `{ approved }`.
+
+## 3. `AgentDefinition` and `RunContext`
+
+`packages/runtime-api/src/types.ts`; replay keys in `packages/runtime-bun/src/executor.ts`.
 
 ```ts
-const decision = (await ctx.waitFor("approve", {
-  type: "refund-approval",
-  condition: { kind: "human_approval" },
-  payload: { amount, account },
-})) as { approved: boolean; by?: string };
+import type { AgentDefinition, RunContext } from "@godspeedai/cognate-runtime-api";
+
+const definition: Record<keyof AgentDefinition, string> = {
+  id: "capability id, e.g. agent.refund",
+  version: "string",
+  records: "optional true: recorder lane, no steps/capabilities/waits; host lists it in execution.recorders",
+  run: "(input: Json, context: RunContext) => Promise<Json>",
+};
+
+const context: Record<keyof RunContext, string> = {
+  runId: "constant",
+  agent: "constant",
+  tenant: "constant",
+  scopeId: "constant",
+  correlationId: "constant",
+  actor: "constant",
+  signal: "aborted on cancellation",
+  step: "record a nondeterministic unit's result once; the callback is at-least-once",
+  emit: "record a run fact; run.*, assignment.* and observation.* are reserved",
+  invoke: "call a capability through policy; recorded",
+  artifact: "durable artifact, returns its id",
+  waitFor: "suspend on a continuation, returns the resolution input",
+  recall: "cognitive recall; status 'degraded' when unavailable or not configured",
+  state: "run shared state, recorded at read",
+  sharedState: "state shared by the runs of one correlation id",
+  updateSharedState: "atomic write to it",
+  remoteOffers: "live remote capability offers",
+  invokeRemoteOffer: "call one, as a durable continuation",
+};
 ```
 
-Resolve from a client: `client.resolveContinuation(continuationId, "resume", { approved: true, by: "alice" })`
-(mints its own idempotency key, returns the unwrapped `ContinuationView`); for the
-`{outcome, continuation}` envelope or your own idempotency key/`expectedVersion`, call
-`runtime.service.resolveContinuation(caller, { continuationId, action, input, idempotencyKey, expectedVersion? })`.
+The methods in use:
 
-Artifacts from an agent: `const id = await ctx.artifact({ name, mediaType, bytes, readers?, representations? })`
-(`ArtifactInput` in `@godspeedai/cognate-runtime-api/src/types.ts`); read with `client.artifact(id)`.
+```ts
+import type { AgentDefinition } from "@godspeedai/cognate-runtime-api";
 
-Child/multi-agent (durable subagent spawning, harness profile only —
-`examples/multi-agent/index.ts`):
+export const agent: AgentDefinition = {
+  id: "agent.tour",
+  version: "1.0.0",
+  async run(_input, ctx) {
+    const ticket = await ctx.step("ticket", () => `T-${Math.floor(Math.random() * 1e6)}`);
+    await ctx.emit("state.changed", { snapshot: { ticket } });
+    await ctx.invoke("billing.quote", { amount: 1 }, { version: "1.0.0", authorityClaims: { ticket } });
+    const artifactId = await ctx.artifact({ name: "r.txt", mediaType: "text/plain", bytes: new TextEncoder().encode(ticket), readers: [ctx.actor.id] });
+    await ctx.waitFor("approve", { type: "approval", condition: { kind: "human_approval" }, payload: { artifactId }, expiresAt: 4_102_444_800_000 });
+    const memory = await ctx.recall("prior", { text: "refunds", k: 3 });
+    const own = await ctx.state("now");
+    const shared = await ctx.sharedState("thread");
+    const updated = await ctx.updateSharedState("thread-write", { patch: [{ op: "add", path: "/ticket", value: ticket }] });
+    const offers = await ctx.remoteOffers("offers");
+    const first = offers[0];
+    if (first) await ctx.invokeRemoteOffer("open", first.id, {}, { expiresAt: first.expiresAt });
+    return { own, shared, version: updated.version, memory: memory.status };
+  },
+};
+```
+
+`step` replays a recorded result, but a crash after the callback and before that record runs the
+callback again. Give an external effect inside it an idempotent target, or send it through
+`CommitmentService`.
+
+A failed `invoke` throws `InvocationFailedError`; a cancelled or expired wait throws
+`ContinuationClosedError`.
+
+`spawnSubagent` needs `subagent.start` mounted and a watcher that completes the wait. `createHarness`
+does both. A hand-composed `createRuntime` app calls
+`runtime.kernel.mount(subagentStartComponent(runtime))` and `watchSubagentCompletions(runtime, caller)`,
+both from `@godspeedai/cognate-profile-harness` (`profiles/harness/src/index.ts`). With the harness:
 
 ```ts
 import { createHarness, LOCAL_OPERATOR, spawnSubagent } from "@godspeedai/cognate-profile-harness";
-// inside a parent agent's run(input, ctx):
-const childOutput = await spawnSubagent(ctx, "child-1", "agent.child", { n });
+import type { AgentDefinition } from "@godspeedai/cognate-runtime-api";
+
+const parent: AgentDefinition = {
+  id: "agent.parent",
+  version: "1.0.0",
+  run: (input, ctx) => spawnSubagent(ctx, "child-1", "agent.child", input),
+};
+const child: AgentDefinition = { id: "agent.child", version: "1.0.0", run: async (input) => input };
+
+const harness = await createHarness({ store: ":memory:", agents: [parent, child] });
+const { runId } = await harness.runtime.service.startRun(LOCAL_OPERATOR, { agent: "agent.parent", input: {}, idempotencyKey: "k1" });
+// `startRun` returns while the run is still going; closing now would stop the watcher.
+let view = await harness.runtime.service.getRun(LOCAL_OPERATOR, { runId });
+while (view.status === "running" || view.status === "waiting") {
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  view = await harness.runtime.service.getRun(LOCAL_OPERATOR, { runId });
+}
+await harness.close();
 ```
 
-`spawnSubagent` durably resumes across restarts — it is not a bare async call.
+## 4. Components, contracts and policy
 
-## 4. Capabilities: the extension surface
-
-There is one extension mechanism: publish a `CapabilityContract` from a `Component.activate`.
-See `docs/how-to/add-a-capability.md` (full walkthrough with symptoms table) and
-`docs/reference/capability-and-architecture-contracts.md` (types below).
+`packages/kernel-api/src/types.ts`, `compat.ts`, `policy.ts`. A `Component` has **no version**;
+versions belong to the `CapabilityContract`s it provides.
 
 ```ts
-// @godspeedai/cognate-kernel-api/src/types.ts
-interface CapabilityContract { id: string; version: string; attributes?: Attributes; semanticRef?: SemanticRef }
-interface Requirement       { capability: string; version?: string; attributes?: Attributes }
-interface Component {
-  id: string; version?: string;
-  requires?: readonly Requirement[];
-  provides?: readonly CapabilityContract[];
-  activate(fiber: FiberContext): ...;   // fiber.provide(contract, handler) IS the publication
-  retry?: { maxAttempts?: number; timeoutMs?: number; backoffMs?: number };
+import type { CapabilityContract, Component, InvocationFailure, Requirement } from "@godspeedai/cognate-kernel-api";
+import { denyAll, isCompatible, rulePolicy } from "@godspeedai/cognate-kernel-api";
+
+const component: Record<keyof Component, string> = {
+  id: "string",
+  requires: "Record<name, Requirement>; leases appear as fiber.dependencies[name]",
+  provides: "CapabilityContract[]; publish each with fiber.provide(contract, handler)",
+  semanticRef: "SemanticRef",
+  retry: "{ maxAttempts, baseDelayMs, maxDelayMs }",
+  activationTimeoutMs: "default 30000",
+  activate: "(fiber: FiberContext) => void | Promise<void>",
+};
+const failures: Record<InvocationFailure["kind"], string> = {
+  unavailable: "no provider",
+  denied: "policy refused",
+  deadline_exceeded: "deadline",
+  cancelled: "cancelled",
+  failed: "handler threw",
+};
+
+const need: Requirement = { capability: "billing.quote", version: "1.2.0", attributes: { currency: "usd" } };
+const offered: CapabilityContract = { id: "billing.quote", version: "1.3.0", attributes: { currency: "usd" } };
+const eligible: boolean = isCompatible(need, offered); // same major, minor/patch >= required, attributes equal
+
+const policy = rulePolicy("app", [
+  (request) => (request.actor.kind === "user" ? { allow: true, policyId: "app", reason: "users" } : undefined),
+]);
+void [denyAll, policy, eligible, component, failures];
+
+// @ts-expect-error a Component has no version
+const wrong: Component = { id: "x", version: "1.0.0", activate() {} };
+```
+
+Two separate gates, both required options of `createRuntime`:
+
+- `policy` (kernel `Policy`) decides every capability invocation. Start from default deny.
+- `actions` (`ActionPolicy`, `packages/runtime-bun/src/index.ts`) decides run, continuation, state,
+  observation, remote offer, assignment and event actions.
+
+Resolving a capability grants no authority.
+
+## 5. `createRuntime` and `Runtime`
+
+`packages/runtime-bun/src/index.ts` (also re-exported by `@godspeedai/cognate`).
+
+```ts
+import type { Runtime, RuntimeOptions } from "@godspeedai/cognate-runtime-bun";
+
+const options: Record<keyof RuntimeOptions, string> = {
+  store: "path | ':memory:' | { store } | { sqlite: { path } } | { postgres: { url, schema? } } | { postgresPg0 }",
+  policy: "required",
+  actions: "required",
+  agents: "required, may be empty",
+  components: "providers mounted in the root scope",
+  cognition: "{ index, embedder, extract?, persistent }",
+  projections: "[{ projection, public }]",
+  outboxFor: "extra outbox intents per run event",
+  eventAuthority: "'enforce' gates every run append through actions",
+  governance: "default { mode: 'off' }",
+  criterionBindingResolver: "approved criterion bindings for managed starts",
+  seaAssignmentAdmission: "verifies assigned starts",
+  assignmentPacing: "test seam",
+  tickMs: "safety-net interval, default 250",
+  execution: "maxConcurrentRuns (default 1; >1 needs resourceKeys), recorders, runOwnership",
+  system: "system Principal",
+};
+
+const runtime: Record<keyof Runtime, string> = {
+  service: "RuntimeService",
+  eventAuthority: "'enforce' | 'off'",
+  assignments: "interrupt, resume, spend",
+  kernel: "mount, resolve, observe",
+  store: "DurableStore",
+  startRlmChild: "runtime-internal",
+  admitAndStartRlmChild: "runtime-internal",
+  inspect: "causal chain of a correlation id",
+  rebuildCognition: "rebuild the index from events",
+  erase: "erase an event payload",
+  pollApprovals: "check governance approval waits",
+  idle: "wait for queued work (tests, shutdown)",
+  close: "close",
+};
+```
+
+Stores: `packages/store-memory`, `store-sqlite` (`openSqliteStore({ path })`; triggers reject
+`UPDATE`/`DELETE` on events; one runtime process per database file) and `store-postgres`
+(`openPostgresStore({ url })`; several processes may share a database).
+
+## 6. `RuntimeService`
+
+`packages/runtime-api/src/types.ts`; implementation `packages/runtime-bun/src/service.ts`.
+
+```ts
+import type { RuntimeService, ServiceErrorCode } from "@godspeedai/cognate-runtime-api";
+
+const service: Record<keyof RuntimeService, string> = {
+  startRun: "agent, input, idempotencyKey; optional correlationId, state, scopeId, caseContext, assignment, traceparent",
+  getRun: "RunView",
+  cancelRun: "aborts ctx.signal, cancels open continuations",
+  events: "AsyncIterable<StoredEvent>; resume with afterPosition",
+  headPosition: "newest committed position",
+  listContinuations: "by runId and/or status",
+  resolveContinuation: "resume | cancel; outcome transitioned | duplicate | already_terminal",
+  invoke: "call a capability outside a run",
+  getArtifact: "bytes; denied, deleted and absent all read as not_found",
+  readProjection: "{ rows, checkpoint } of a public projection",
+  updateState: "write a non-terminal run's state",
+  listRuns: "by correlationId and/or agent",
+  readSharedState: "thread state",
+  updateSharedState: "write thread state",
+  observe: "record an observation; not on the Connect surface",
+  publishRemoteOffer: "leased remote capability offer",
+  listRemoteOffers: "offers for an agent",
+  revokeRemoteOffer: "withdraw an offer",
+};
+const errors: Record<ServiceErrorCode, string> = {
+  not_found: "",
+  permission_denied: "",
+  invalid_argument: "",
+  failed_precondition: "",
+  unavailable: "",
+  deadline_exceeded: "",
+  already_exists: "idempotency key reused for a different request",
+  unauthenticated: "",
+  resource_exhausted: "",
+  invalid_cursor: "terminal; do not reconnect",
+};
+
+export async function calls(s: RuntimeService) {
+  const caller = { actor: { id: "alice", kind: "user" }, tenant: "tenant-a" } as const;
+  const { runId } = await s.startRun(caller, { agent: "a", input: {}, idempotencyKey: "k1", state: {}, correlationId: "thread-1" });
+  await s.updateState(caller, { runId, update: { snapshot: {} }, idempotencyKey: "k2", expectedVersion: 0 });
+  await s.resolveContinuation(caller, { continuationId: "c", action: "resume", input: {}, idempotencyKey: "k3" });
+  await s.cancelRun(caller, { runId, reason: "done", idempotencyKey: "k4" });
+  await s.updateSharedState(caller, { threadId: "thread-1", update: { snapshot: {} }, idempotencyKey: "k5" });
+  await s.invoke(caller, { capability: "billing.quote", input: {}, deadline: 4_102_444_800_000 });
+  await s.getArtifact(caller, { artifactId: "id" });
+  const { rows, checkpoint } = await s.readProjection(caller, { name: "orders" });
+  for await (const event of s.events(caller, { runId, afterPosition: 0, follow: false })) void event.position;
+  return { rows, checkpoint, service, errors };
 }
 ```
 
-`isCompatible(requirement, contract)` (`@godspeedai/cognate-kernel-api/src/compat.ts`): same id; same major
-version with minor/patch ≥ required; every required attribute equal.
+`Caller` comes from the transport's authenticator, never from the request body.
+`expectedVersion` on `updateState` counts caller writes only; `ctx.emit` does not advance it.
 
-Policies (`@godspeedai/cognate-kernel-api`, `@godspeedai/cognate-kernel-api/src/policy.ts`):
+## 7. Client and React
 
-```ts
-const denyAll: Policy;                                          // the default — no authority
-function rulePolicy(policyId, rules): Policy;                    // first matching rule decides
-function allowCapabilities(policyId, capabilities): Policy;      // tests/profiles
-```
-
-Two separate gates exist and both must be configured: `ctx.invoke` / `RuntimeService.invoke` go
-through the kernel `Policy`; `run.start`, `run.cancel`, `continuation.resume`,
-`continuation.cancel`, `run.state.update` go through the `ActionPolicy` passed to `createRuntime`.
-
-Mount in a hand-composed runtime via `createRuntime({ components: [...] })`; in a profile, add a
-`ComponentEntry` to its registry (`@godspeedai/cognate-profile`, §"Profiles" below).
-
-Call it: `ctx.invoke(capability, input, { version? })` from an agent (recorded, replayable), or
-`client.invoke(capability, input)` / `runtime.service.invoke(caller, { capability, input })` from
-outside a run (not recorded as an event).
-
-## 5. `RuntimeService` methods
-
-`@godspeedai/cognate-runtime-api/src/types.ts` (contract), `@godspeedai/cognate-runtime-bun/src/service.ts` (reference
-impl), full reference: `docs/reference/runtime-service-and-agents.md`.
-
-| Method | Signature | Notes |
-|---|---|---|
-| `startRun` | `(caller, { agent, input, idempotencyKey, correlationId?, state? })` → `RunView` | one transaction: `run.started`, optional seeded `state.changed`, `runs` record, `run.execute` outbox intent |
-| `getRun` | `(caller, { runId })` → `RunView` | `not_found` cross-tenant |
-| `cancelRun` | `(caller, { runId, reason, idempotencyKey })` → `RunView` | aborts `ctx.signal`, cancels open continuations |
-| `events` | `(caller, { afterPosition?, runId?, signal?, follow? })` → `AsyncIterable<StoredEvent>` | resume by position; no gaps/dupes |
-| `listContinuations` | `(caller, { runId?, status? })` → `ContinuationView[]` | tenant-scoped |
-| `resolveContinuation` | `(caller, { continuationId, action, input?, reason?, idempotencyKey, expectedVersion? })` → `{ outcome, continuation }` | `outcome`: `transitioned \| duplicate \| already_terminal` |
-| `invoke` | `(caller, { capability, input, correlationId?, idempotencyKey?, deadline? })` → `Json` | no event recorded |
-| `getArtifact` | `(caller, { artifactId, representation? })` → `{ id, name, mediaType, contentHash, bytes }` | denied/tombstoned/absent all → `not_found` |
-| `readProjection` | `(caller, { name })` → `{ key, value }[]` | only `public` projections; tenant-prefix stripped |
-| `listRuns` | `(caller, { correlationId?, agent? })` → `RunView[]` | served from the indexed `runs` collection |
-| `updateState` | `(caller, { runId, update, idempotencyKey, expectedVersion? })` → `{ state, version }` | see §7 |
-
-`Caller { actor: Principal; tenant: string }` is set by the transport authenticator — never read
-from a request body. `ServiceError` codes: `not_found | permission_denied | invalid_argument |
-failed_precondition | unavailable | deadline_exceeded | already_exists | unauthenticated |
-resource_exhausted` (`@godspeedai/cognate-runtime-api/src/types.ts`).
-
-`createRuntime(options)` (`@godspeedai/cognate-runtime-bun`, `@godspeedai/cognate-runtime-bun/src/index.ts`):
-`store` (path | `":memory:"` | `{ store }`), `policy`, `actions: ActionPolicy`, `agents`,
-`components`, `cognition?`, `projections?`, `outboxFor?`, `tickMs` (default 10), `system?`.
-
-Conformance: `runtimeServiceConformance(name, factory, { persistent })` from
-`@godspeedai/cognate-runtime-api/conformance`, plus fixtures `alice`, `mallory`, `bob`, `kitAgents(counters)`.
-Any `RuntimeService` implementation (in-process, Connect remote) must pass it unchanged.
-
-## 6. Capability selection: eligibility, ranking, UCB1
-
-`@godspeedai/cognate-capabilities` (`@godspeedai/cognate-capabilities/src/index.ts`, `selector.ts`). Two phases —
-eligibility never widened by ranking (`CG-CAP-002`, "adaptive containment"):
+`packages/client/src/index.ts` (no React dependency), `packages/react/src/index.tsx`.
 
 ```ts
-createSelector(options).select(request)   // runs every EligibilityRule against every Candidate first
-compatibilityRule                          // the standard isCompatible-based rule
-recordSelection(...) / recordOutcome(...)  // durable facts: capability.selected / capability.outcome
-outcomeProjection()                        // per-(capability, provider) success/total counters
-createOutcomeRanker(store)                 // UCB1: successRate + sqrt(2 ln N / n); untried first, ties by providerId
+import type { CognateClient } from "@godspeedai/cognate-client";
+import * as react from "@godspeedai/cognate-react";
+
+const client: Record<keyof CognateClient, string> = {
+  status: "Readable connection status",
+  terminalError: "Readable stream error that stopped the event loop",
+  startRun: "(agent, input, options?)",
+  cancelRun: "(runId, reason)",
+  updateState: "(runId, update, options?)",
+  run: "(runId) => Readable<RunState>",
+  threadSharedState: "(threadId)",
+  updateThreadSharedState: "(threadId, update, options?)",
+  subscribe: "({ afterPosition?, runId? }, listener) => unsubscribe",
+  projection: "(name) => Readable rows with refresh()",
+  resolveContinuation: "(id, 'resume' | 'cancel', input?, options?)",
+  provideCapability: "(name, handler) => unregister",
+  offerCapability: "(offer, handler) => Promise<revoke>",
+  invoke: "(capability, input)",
+  artifact: "(id, representation?)",
+  close: "",
+};
+const hooks: Record<keyof typeof react, string> = {
+  CognateProvider: "",
+  useCognate: "",
+  useRun: "",
+  useAgent: "{ start, runId, state }",
+  useSharedState: "",
+  useThreadSharedState: "",
+  useProjection: "",
+  useCapability: "frontend capability for the component's lifetime",
+  useRemoteCapability: "",
+  useRemoteCapabilityHistory: "",
+  useContinuations: "{ open, resolve }",
+  useArtifact: "",
+  useConnectionStatus: "",
+};
 ```
 
-An entry that is unknown, ineligible, duplicated, or non-finite is dropped from ranking; a missing
-or throwing ranker falls back to deterministic `providerId` order. `ModelProvider` (from
-`@godspeedai/cognate-capabilities/src/model.ts`) is a capability contract like any other:
-`modelContract(provider)` derives its `CapabilityContract`; features are boolean flags `generate`,
-`stream`, `tool_use`, `structured_output`, `multimodal_input`, `context_limit`.
+`packages/ui-astryx/src/index.tsx` is the reference renderer (`CognateShell`, `ChatPanel`,
+`ApprovalCard`, `Approvals`, `ArtifactViewer`, `RunInspector`, `StateInspector`).
 
-Hot-swap a provider live (`examples/capability-hot-swap/index.ts`): mount provider A, dispose it,
-mount provider B — no agent or caller code changes, in-flight callers see the new provider on the
-next invocation.
+## 8. Protocol surfaces
 
-## 7. Shared state
-
-Bidirectional: an agent writes state via `ctx.emit("state.changed", { snapshot })` or
-`{ patch: [...] }` (RFC 6902); a caller writes it via `RuntimeService.updateState(caller, {
-runId, update, idempotencyKey, expectedVersion? })`, which appends to the **separate**
-`run-state-<id>` stream so a caller write cannot race the executor. `expectedVersion` is the count
-of caller writes so far (not agent emits). `startRun(..., { state })` seeds a run's initial state.
-A suspended agent observes a caller write on resume through `ctx.state(id)`. Client-side:
-`client.updateState(runId, update, options?)`; React: `useSharedState(runId)`. See
-`docs/workflows/shared-state.md`, `examples/shared-state/index.ts`.
-
-## 8. Client (`@godspeedai/cognate-client`) and React
-
-`@godspeedai/cognate-client` (`@godspeedai/cognate-client/src/index.ts`) is a headless client over any `RuntimeService`,
-no React dependency:
+All of them call `RuntimeService` with an authenticated caller.
 
 ```ts
-createClient(options: ClientOptions): CognateClient
+import { createAgUiHandler, threadCorrelationId } from "@godspeedai/cognate-ag-ui";
+import { createMcpServer } from "@godspeedai/cognate-mcp";
+import { createA2AHandler } from "@godspeedai/cognate-a2a";
+import { createRemoteRuntimeService } from "@godspeedai/cognate-protocol-connect";
+import { connectTransport, devToken, devTokenAuthenticator, serveRuntime } from "@godspeedai/cognate-protocol-connect-bun";
+import type { RuntimeService } from "@godspeedai/cognate-runtime-api";
+
+export function surfaces(service: RuntimeService) {
+  const caller = { actor: { id: "alice", kind: "user" }, tenant: "local" } as const;
+  const server = serveRuntime({ service, authenticate: devTokenAuthenticator, port: 0 }); // dev-only authenticator
+  const remote = createRemoteRuntimeService(connectTransport(server.url), () => devToken(caller));
+  const agUi = createAgUiHandler({ service, authenticate: devTokenAuthenticator, defaultAgent: "agent.copilot" });
+  const mcp = createMcpServer({ service, caller, tools: [{ capability: "billing.quote", description: "Quote", inputSchema: { type: "object" } }] });
+  const a2a = createA2AHandler({
+    service,
+    agent: "agent.copilot",
+    baseUrl: server.url,
+    authenticate: devTokenAuthenticator,
+    card: { name: "App", description: "App", version: "1.0.0", skills: [] },
+  });
+  return { remote, agUi, mcp, a2a, thread: threadCorrelationId("t1") };
+}
 ```
 
-`CognateClient` surface: `run(runId)` → live `RunState` (`{ text, state, status, openContinuations,
-artifacts, output, position }`, a fold over durable events — `message.delta`, `state.changed`,
-etc.), `updateState`, `subscribe({ afterPosition })` (resumable, `status`:
-`connecting|live|reconnecting|closed`), `provideCapability(name, handler)` (serves a frontend
-capability by resolving an open `frontend_capability` continuation locally; returns an unregister
-function — a reversible effect), `projection(name)`, `invoke`, `artifact`, `startRun`, `cancelRun`,
-`resolveContinuation`, `close`.
+## 9. Capability selection
 
-`@godspeedai/cognate-react` (`@godspeedai/cognate-react/src/index.tsx`) wraps it via `useSyncExternalStore`:
-`CognateProvider`, `useCognate`, `useRun`, `useAgent`, `useProjection`, `useCapability` (registers
-a frontend capability for the component's lifetime, unregistered on unmount), `useSharedState`,
-`useContinuations`, `useArtifact`, `useConnectionStatus`. No Astryx dependency.
-
-`@godspeedai/cognate-ui-astryx` (`@godspeedai/cognate-ui-astryx/src/index.tsx`) is the reference renderer:
-`CognateShell`, `ChatPanel`, `ApprovalCard`, `Approvals` (renders every open approval continuation
-of a run), `ArtifactViewer`, `RunInspector`, `StateInspector`. Astryx types never cross into
-`client`/`react` (`CG-UI-003`, enforced by an architecture test).
-
-## 9. AG-UI, Connect, MCP, A2A
-
-**AG-UI** (`@godspeedai/cognate-ag-ui`, `@godspeedai/cognate-ag-ui/src/index.ts`): `createProjector({ threadId, runId,
-continuation? })` — stateful per-run projector, feed it `StoredEvent`s in order, get schema-valid
-AG-UI events; `matrix` documents all 31 AG-UI event types and support level (never silent
-reinterpretation). `createAgUiHandler(options: EndpointOptions)` is an HTTP handler: POST
-`RunAgentInput` → SSE. Inbound actions go through `RuntimeService` with the authenticated caller —
-same authorization path as native clients. `forwardedProps.cognate.cursor` resumes from a durable
-position. `threadCorrelationId(threadId)` builds the `agui-thread:<id>` correlation id.
-
-**Connect** (`@godspeedai/cognate-protocol-connect`, `-bun`): `registerRuntimeService(router, service, {
-authenticate, maxJsonDepth })` (server routes; caller from headers only, never the body),
-`createRemoteRuntimeService(transport, tokenFor)` (a `RuntimeService` over any Connect transport),
-`errorCodes` (the `ServiceError` ↔ Connect code table). `-bun`: `serveRuntime(options)`,
-`connectTransport(baseUrl, options?)`, `devTokenAuthenticator` (dev-only `Bearer
-<tenant>:<user>`), `devToken(caller)`.
-
-**MCP** (`@godspeedai/cognate-mcp`, `@godspeedai/cognate-mcp/src/index.ts`): `createMcpServer({ service, caller, tools
-})` — one MCP tool per `McpToolBinding` (name defaults to the capability id, `.` → `_`), calls go
-through `RuntimeService.invoke` as the connection's authenticated caller; a `ServiceError` becomes
-`isError: true` with `<code>: <message>`.
-
-**A2A** (`@godspeedai/cognate-a2a`, `@godspeedai/cognate-a2a/src/index.ts`): `createA2AHandler(options:
-A2AAdapterOptions)` serves the agent card at `/.well-known/agent-card.json` and JSON-RPC at
-`/a2a`. `message/send` starts (or, with a `taskId`, resumes) a durable run — the A2A task id
-equals the Cognate run id; an open continuation surfaces as `TASK_STATE_INPUT_REQUIRED`.
-
-## 10. Stores: memory vs sqlite
-
-`@godspeedai/cognate-store-memory` and `@godspeedai/cognate-store-sqlite` both implement `DurableStore` with identical
-semantics. `openSqliteStore({ path })` (`@godspeedai/cognate-store-sqlite/src/index.ts`); `path: ":memory:"`
-for an ephemeral database. One writer process (DEBT-011 — do not run two processes against the
-same file). Append-only triggers in the schema reject `UPDATE`/`DELETE` on `events` even via raw
-SQL. Pass `store: "<path>" | ":memory:" | { store: yourDurableStore }` to `createRuntime`.
-
-## 11. Projections
+`packages/capabilities/src/selector.ts`: every eligibility rule filters first, then an optional
+ranker orders only the eligible providers. Ranker failure falls back to `providerId` order.
 
 ```ts
-// @godspeedai/cognate-projections/src/types.ts
-interface Projection { name: string; version: string; apply(event: StoredEvent, state: ProjectionState): readonly ProjectionWrite[] }
+import { compatibilityRule, createOutcomeRanker, createSelector, outcomeProjection } from "@godspeedai/cognate-capabilities";
+import type { DurableStore } from "@godspeedai/cognate-events";
+
+export function select(store: DurableStore) {
+  const selector = createSelector({ rules: [compatibilityRule], ranker: createOutcomeRanker(store) }); // UCB1
+  void outcomeProjection(); // register it so the ranker has counts; write them with recordSelection / recordOutcome
+  return selector.select({
+    requirement: { capability: "billing.quote" },
+    candidates: [{ providerId: "a", contract: { id: "billing.quote", version: "1.0.0" } }],
+    principal: { id: "alice", kind: "user" },
+    tenant: "local",
+  });
+}
 ```
 
-`apply` is pure — return writes, don't commit them; the `ProjectionRunner` commits them with the
-checkpoint atomically, in `position` order. A version bump yields `rebuild_required`; `rebuild()`
-replays from 0. Register with `createRuntime({ projections: [{ projection, public: true }] })` —
-`public: true` makes it readable via `RuntimeService.readProjection` and `client.projection(name)`
-/ React `useProjection(name)`; a public projection **must** key state `${event.tenant}/${key}`
-(the service strips the tenant prefix). `null` as a write value deletes the key. Handle erasure
-explicitly: return `{ key, value: null }` on `erasure.recorded` for any projection that copies
-event content. See `docs/how-to/add-a-projection.md` for the full walkthrough and symptoms table.
+Replace a provider live with `runtime.kernel.mount(component)` and `handle.dispose(reason)`
+(`examples/capability-hot-swap/index.ts`).
 
-## 12. Artifacts
+## 10. Projections
 
-`ArtifactService` (`@godspeedai/cognate-artifacts`, `@godspeedai/cognate-artifacts/src/index.ts`) writes content-addressed
-bytes before the record and `artifact.created` event commit — never claims availability before
-bytes exist. From an agent: `ctx.artifact({ name, mediaType, bytes, readers?, representations?,
-metadata? })` (`ArtifactInput`). Read: `client.artifact(artifactId)` or
-`RuntimeService.getArtifact(caller, { artifactId, representation? })` → bytes, or `not_found`
-(deliberately indistinguishable for denied/tombstoned/absent), or `unavailable` (record present,
-bytes gone). `ArtifactViewer` in `@godspeedai/cognate-ui-astryx` renders text/markdown as text, JSON as a
-table, other media as a download link.
+`packages/projections/src/types.ts`, `runner.ts`.
 
-## 13. RealityTrace evidence (optional)
+```ts
+import type { Projection } from "@godspeedai/cognate-projections";
 
-`@godspeedai/cognate-realitytrace` implements `ObservationPort.record(observation) → DeliveryReceipt`
-(`accepted | duplicate`). **A receipt is not evidence and not settlement** — those are separate,
-later SXR commands (`evidence create`, `settlement register`) outside this adapter's scope.
-Framework execution never blocks on SXR by default (normal mode: outbox delivery,
-at-least-once, backoff, then poison for operator reconciliation). Strict mode gates a specific
-operation on `isRecorded(eventId)`. Correlation ids round-trip through `realitytrace ingest
---extensions <json>` and are read back with `readCorrelation(targetRef)`. Requires
-`SXR_BIN` / `just setup-realitytrace`. See `docs/evidence.md`.
+const members: Record<keyof Projection, string> = {
+  name: "",
+  version: "a change requires a rebuild",
+  apply: "(event, state, standing?) => writes, or a Promise of writes",
+  record: "optional; evidence rows for claim-standing events under enforcement",
+};
 
-## 14. Testing
+export const orders: Projection = {
+  name: "orders",
+  version: "1",
+  async apply(event, state, standing) {
+    if (event.eventType === "erasure.recorded") return [];
+    // Refuse to establish state from a claim. `standing` is undefined for events without authority context.
+    if (standing === "claim") return [];
+    if (event.eventType !== "run.completed") return [];
+    const key = `${event.tenant}/completed`; // public projections must be keyed by tenant
+    return [{ key, value: Number(state.get(key) ?? 0) + 1 }]; // a null value deletes the key
+  },
+  record(event, _state, standing) {
+    return [{ key: `${event.tenant}/claim/${event.eventId}`, value: { standing: standing ?? null, members } }];
+  },
+};
+```
 
-- In a Cognate checkout: `bun test` runs every workspace test; `bun test ./packages/<name>`
-  scopes to one package (`docs/getting-started.md`). In a generated or consumer app: `bun test`
-  runs the app's own suite the same way.
-- The **conformance kit** pattern: a framework-owned interface (`RuntimeService`, `KernelFactory`,
-  `CognitiveIndex`) ships a reusable test suite that every implementation must pass unchanged —
-  `runtimeServiceConformance` (`@godspeedai/cognate-runtime-api/conformance`), `contractSuite` /
-  `lifecycleSuite` / `effectsSuite` / `dependenciesSuite` / `scopesSuite` / `authoritySuite`
-  (`@godspeedai/cognate-kernel-api/conformance`, plus `fixtures` from `harness.ts`: `system`, `alice`,
-  `contract()`, `provider()`, `consumer()`, `until()`). This is how `CG-WIR-003` (transport
-  replaceability) and the kernel engine boundary are proven — not by writing new tests per engine.
-- Application tests: write against a hand-composed `createRuntime({ store: ":memory:", ... })`
-  plus `createClient`, same shape as every example under `examples/*/index.ts` — each one is a
-  runnable `bun run example:<name>` script asserting `ok: ...` on exit 0
-  (`tests/examples.test.ts`, `CG-EXM-001`).
-- `just verify` — the repo's own regression baseline (`check` + `typecheck` +
-  `bun scripts/gate.ts --implemented`); relevant when contributing to Cognate itself, not
-  required for an app built on it.
+`apply` must depend only on the event and state. Register with
+`projections: [{ projection: orders, public: true }]`; read with `client.projection("orders")`.
+Standings are `decision`, `enforcement`, `observation`, `claim`, `legacy`. With `eventAuthority:
+"enforce"`, a projection that establishes state should accept only `decision` and `enforcement`.
+A projection that copies event content must delete its rows on `erasure.recorded`.
 
-## 15. Pitfalls
+## 11. Artifacts, commitments, evidence
 
-- **Non-determinism inside an agent.** A bare `Date.now()`, `Math.random()`, or direct model call
-  inside `AgentDefinition.run` breaks replay. Always go through `ctx.step`, `ctx.invoke`, or
-  `ctx.recall`.
-- **Idempotency keys are required, not optional, on `startRun`, `resolveContinuation`, and
-  `updateState`.** The same key with a different fingerprint (different seed state, different
-  patch) is `already_exists` / `IdempotencyMismatchError`, not silently merged.
-- **`expectedVersion` on `updateState`** counts caller writes only — an agent's own `ctx.emit`
-  does not advance it. A stale `expectedVersion` is `failed_precondition` naming the current
-  version, not a silent overwrite.
-- **`denyAll` is the default kernel `Policy`.** A newly mounted capability is unreachable until
-  you explicitly grant it via `allowCapabilities` or `rulePolicy`. Separately, `run.start`,
-  `run.cancel`, `continuation.resume/cancel`, `run.state.update` are gated by the `ActionPolicy`
-  you pass to `createRuntime` — configuring the kernel `Policy` alone is not enough.
-- **Resolution is not authorization.** `kernel.resolve` / eligibility only finds a compatible
-  provider; it grants no authority. Every invocation is still checked against `Policy` at call
-  time.
-- **Tenancy is implicit and load-bearing.** `Caller.tenant` scopes `listRuns`, `readProjection`,
-  `run-state-<id>` writes, and artifact access. A public projection that forgets to key
-  `${tenant}/${key}` leaks across tenants (see `docs/how-to/add-a-projection.md`'s symptom table).
-- **One writer process for SQLite** (DEBT-011) and **serial run execution** (DEBT-015, current
-  runtime-bun limits) — do not assume horizontal scaling without checking current status in
-  `.agents/CURRENT_STATUS.yaml` / `requirements/ledger.yaml`.
+- Artifacts (`packages/artifacts/src/index.ts`): content-addressed bytes are stored before the
+  record. From a run use `ctx.artifact`; read with `client.artifact(id)`.
+- External effects (`packages/continuations/src/commitments.ts`): `CommitmentService` moves
+  `INTENDED → DISPATCHING → SUCCEEDED | FAILED | UNKNOWN_RECONCILIATION_REQUIRED`, idempotent by
+  key, with `reconcile` and `compensate`. State lives in the commitment record; it emits no
+  `commitment.*` events.
+- RealityTrace (`packages/realitytrace/src/index.ts`, optional): `observationIntent` plus
+  `ObservationDelivery` through the outbox. A delivery receipt is neither evidence nor settlement.
+  Its CLI comes from `just setup-realitytrace` (or set `SXR_BIN`).
 
-## Gaps
+## 12. Testing
 
-- `@godspeedai/cognate-*` packages publish to npm and `create` resolves them without a checkout
-  (DEBT-016, closed); `--source <path>` vendors a local checkout — see `cli.md`.
-- `docs/getting-started.md` and `docs/reference/commands-and-configuration.md` both describe
-  `cognate create --source <path>`; do not add a second description of that flag here — `cli.md`
-  owns it.
+- Application journeys: `createRuntime({ store: ":memory:", ... })` plus `createClient`, as in §2
+  and `examples/`. Use SQLite on disk where restart behaviour matters.
+- Your own `RuntimeService` or kernel must pass the shipped suites:
+  `runtimeServiceConformance(name, factory, { persistent })` from
+  `@godspeedai/cognate-runtime-api/conformance`; `contractSuite`, `lifecycleSuite`, `effectsSuite`,
+  `dependenciesSuite`, `scopesSuite`, `authoritySuite` from
+  `@godspeedai/cognate-kernel-api/conformance`; `storeConformance` in
+  `packages/events/src/conformance.ts`.
+
+```ts
+import { alice, bob, kitAgents, mallory, runtimeServiceConformance } from "@godspeedai/cognate-runtime-api/conformance";
+import { authoritySuite, contractSuite, fixtures } from "@godspeedai/cognate-kernel-api/conformance";
+import { createMemoryStore } from "@godspeedai/cognate-store-memory";
+import { openSqliteStore } from "@godspeedai/cognate-store-sqlite";
+
+void [alice, bob, mallory, kitAgents, runtimeServiceConformance, authoritySuite, contractSuite, fixtures];
+void [createMemoryStore, openSqliteStore];
+```
+
+## 13. Pitfalls
+
+- A bare `Date.now()`, `Math.random()`, network or model call inside `run` breaks replay.
+- `startRun`, `cancelRun`, `resolveContinuation`, `updateState` and `updateSharedState` require an
+  idempotency key on the service (the client mints one).
+- A new capability is unreachable until `policy` allows it, including capabilities that only other
+  components call.
+- A public projection not keyed `<tenant>/<key>` is unreadable by its tenant, and a shared key
+  leaks across tenants.
+- `dev*` authenticators trust the token text. Never use them in production.
